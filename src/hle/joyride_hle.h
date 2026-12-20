@@ -31,6 +31,12 @@ extern float joyride_gta2_lerp_t;
 extern uint32_t joyride_gta2_lerp_step;
 extern int joyride_gta2_lerp_real;
 void joyride_gta2_cheats_apply(void);              /* each frame: the flags as set (gta2.c) */
+/* GTA1 / London's live-toggleable cheats (debug.c) */
+int  joyride_gta1_cheat_count(void);
+const char *joyride_gta1_cheat_key(int i);
+const char *joyride_gta1_cheat_label(int i);
+void joyride_gta1_cheats_apply(int in_play);
+int  joyride_gta1_cycle_car(int dir);              /* new model >= 0, or -1 if not in a car */
 void joyride_overlay_hold_point(void);
 void joyride_gta2_arrows_set(uint32_t bits);
 uint32_t joyride_gta2_arrows_shown(void);           /* the arrows drawn last frame, a bit each (gta2.c) */
@@ -94,7 +100,11 @@ void joyride_gbuf_dims(int *pitch_px, int *rows);
 /* controllers (src/platform/pad.c) and the radio (mss.c) */
 extern int joyride_controls_modern;
 void joyride_pad_init(void);
+void joyride_pad_shutdown(void);                /* silence rumble before exit */
 void joyride_pad_event(const void *sdl_event);
+int  joyride_pad_is_playstation(void);          /* 1: DualShock / DualSense prompts */
+int  joyride_pad_connected(void);               /* 1: gamepad attached */
+void joyride_pad_rumble(uint16_t lo, uint16_t hi, uint32_t ms);
 void joyride_radio_step(int dir);
 void joyride_game_hold(int on);                 /* the game's sound, timers and clock held (the pause) */
 
@@ -140,14 +150,48 @@ int joyride_backdrop(const uint8_t **bgra, int *w, int *h);
 int joyride_movie_playing(void);                /* the intro movie is on the screen (smack.c) */
 void joyride_map_toggle(void);
 int  joyride_map_open(void);
+int  joyride_map_state(float view[3], int *follow, float *zoom);
+void joyride_map_control(float pan_x, float pan_y, float zoom_delta, int recenter);
+void joyride_map_wheel(float ticks);
+const char *joyride_map_city_label(void);
+int  joyride_player_heading(float *angle_rad);
 void joyride_camera_zoom(int dir);
+void joyride_camera_zoom_reset(void);
 float joyride_zoom_level(void);                /* the zoom chosen: how much bigger the street, 1 as the game has it */
+float joyride_autozoom_factor(void);           /* speed-adaptive vehicle zoom multiplier (<= 1.0) */
+void joyride_autozoom_step_speed(float speed_norm);
 uint32_t joyride_zoom_height(uint32_t z);
 void joyride_smooth_offset(float *x, float *y);
 int  joyride_smooth_frame_kind(void);     /* the camera's rounding (smooth.c) */
 void joyride_hw_offset(float *x, float *y);         /* for the draw's quads (hwrender.c) */         /* the play view (display.c) */
 const uint8_t *joyride_map_picture(int *size, int *id);
 int  joyride_map_dots(float player[2], float obj[][2], int max);
+
+/* non-destructive mods folder & PNG texture overrides (hle_path_joyride.c) */
+void joyride_mods_init(const char *install_root, const char *data_dir, const char *profile);
+const char *joyride_mods_dir(void);
+int  joyride_mods_count(void);
+int  joyride_mods_resolve(const char *rel_or_name, char *out, size_t n);
+int  joyride_mods_texture_png(uint64_t hash, char *out, size_t n);
+
+/* mission guidance, briefing log, soft aim-assist & on-screen keyboard (guidance.c) */
+void joyride_guidance_step(void);
+void joyride_guidance_recall(void);
+float joyride_guidance_pulse_boost(void);
+int  joyride_guidance_brief_count(void);
+const char *joyride_guidance_brief(int idx);
+int  joyride_hud_overlay_active(int in_play);
+int  joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play);
+float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad);
+void joyride_gta2_record_ped_sprite(uint32_t sp, uint32_t step);
+float joyride_aim_assist_gta2(uint32_t player_spr, int32_t px, int32_t py, float stick_angle_rad);
+int  joyride_osk_open(void);
+void joyride_osk_toggle(void);
+void joyride_osk_close(void);
+int  joyride_osk_pad(uint32_t buttons, uint32_t pressed, float lx, float ly);
+void joyride_osk_pump(void);
+void joyride_osk_backspace(void);
+void joyride_quicksave_trigger(void);
 
 /* frames between the game's steps (smooth.c) */
 extern int joyride_smooth;
@@ -158,9 +202,25 @@ extern uint64_t joyride_perf_ns[4];             /* screen_sdl3.c: hook, pacing, 
 uint64_t joyride_smooth_target(uint64_t *deadline);   /* the presenter: this flip's slot, or 0 */
 
 /* the in-game settings overlay (src/platform/overlay.c) */
+enum {
+    JOYRIDE_CRT_OFF = 0,
+    JOYRIDE_CRT_SCANLINES = 1,
+    JOYRIDE_CRT_TRINITRON = 2,
+    JOYRIDE_CRT_ARCADE = 3,
+    JOYRIDE_CRT_VOODOO = 4,
+    JOYRIDE_CRT_COUNT = 5
+};
+enum {
+    JOYRIDE_FILTER_SHARP = 0,
+    JOYRIDE_FILTER_BILINEAR = 1,
+    JOYRIDE_FILTER_SHARP_HD = 2,
+    JOYRIDE_FILTER_XBR = 3,
+    JOYRIDE_FILTER_COUNT = 4
+};
+#define JOYRIDE_EXIT_DESKTOP 42
 typedef struct {
     int res_w, res_h;       /* screen size in play, 0 = the game's own (1024x768) */
-    int filter;             /* bilinear texture filtering */
+    int filter;             /* texture filtering (0 sharp, 1 bilinear, 2 sharp-hd, 3 xbr) */
     int scaling;            /* presenter scaling mode, index into its list */
     int fullscreen;
     int smooth;             /* frames between the game's steps (smooth.c) */
@@ -173,8 +233,27 @@ typedef struct {
     char language;          /* GTA2: its text, data/<letter>.gxt (e English, s Spanish, ...) */
     uint32_t cheats;        /* GTA2: the game's debug flags joyride sets, a bit each (gta2.c) */
     int fps;                /* GTA2: frames a second, 30 (the game's steps) or more between them */
+    int crt;                /* CRT / Visuals post-process (0 off, 1 scanlines, 2 trinitron, 3 arcade, 4 voodoo) */
+    int rumble;             /* DualShock 4 haptic rumble + reactive lightbar LED */
+    uint32_t gta1_cheats;   /* GTA1 / London: live cheats bitmask (debug.c) */
+    int radar;              /* live circular corner minimap / radar (0 off, 1 corner, 2 large) */
+    int guidance;           /* prominent mission beacons, target reticles & distance badges */
+    int autozoom;           /* speed-adaptive vehicle camera auto-zoom */
+    int aimassist;          /* narrow +/-15 deg on-foot soft aim-assist */
+    int mods;               /* non-destructive mods/<profile>/ folder overlay */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
+void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
+const char *joyride_crt_key(int mode);
+const char *joyride_crt_label(int mode);
+const char *joyride_filter_key(int mode);
+const char *joyride_filter_label(int mode);
+const char *joyride_radar_key(int mode);
+const char *joyride_radar_label(int mode);
+void joyride_toast(const char *fmt, ...);
+int  joyride_toast_active(void);
+const char *joyride_toast_text(uint8_t *alpha_out);
+int  joyride_toast_draw(uint32_t *bgra, int w, int h);
 void joyride_config_load(const char *path);   /* then the JOYRIDE_* overrides */
 void joyride_config_save(void);
 int  joyride_overlay_open(void);
@@ -191,6 +270,7 @@ void joyride_screen_refresh(void);             /* show the current frame again *
 uint64_t joyride_screen_frame_ns(void);        /* frame time at the cap, 0 = uncapped */
 int  joyride_screen_gpu_filter(void);          /* the presenter can filter on the GPU */
 int  joyride_screen_hwrender(void);
+int  joyride_screen_crt_ok(void);              /* native Metal CRT post-process available */
 int  joyride_screen_hud_scale(int h);          /* the HUD's size for a picture h rows high */            /* ... and draw the world (hardware renderer) */       /* when a paced flip can next show (SDL ns) */
 void joyride_screen_key(int sdl_scancode, int down);   /* as if from the keyboard */
 

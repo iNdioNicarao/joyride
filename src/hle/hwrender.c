@@ -165,6 +165,7 @@ int joyride_hw_polygon(void) {
         int sw, sh;
         joyride_display_current(&sw, &sh);
         float k = (float)joyride_screen_hud_scale(sh ? sh : 768);
+        if (joyride_cfg.guidance) k *= 1.4f;
         if (k > 1.0f) {
             float cx = 0, cy = 0;
             for (int i = 0; i < 4; i++) cx += q->x[i] * 0.25f, cy += q->y[i] * 0.25f;

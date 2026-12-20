@@ -291,8 +291,10 @@ void Backend::prepare() {
         // what the build needs on this computer (the libraries' development
         // files are CMake's to find: it says which in the log)
         QStringList missing;
-        for (const char *t : { "python3", "cmake", "ninja", "gcc", "pkg-config" })
+        for (const char *t : { "python3", "cmake", "ninja", "pkg-config" })
             if (QStandardPaths::findExecutable(t).isEmpty()) missing << t;
+        if (QStandardPaths::findExecutable("clang").isEmpty() && QStandardPaths::findExecutable("gcc").isEmpty())
+            missing << "clang/gcc";
         if (!missing.isEmpty()) {
             setError("joyride is built on this computer, and it needs " + missing.join(", ") +
                      ". Install them (and the development files of SDL3, SDL3_ttf, ffmpeg and Vulkan), then try again.");
@@ -391,16 +393,18 @@ void Backend::play(const QString &id) {
     p.setProgram(bin);
     p.setArguments({ dir });
     QProcessEnvironment env = toolEnv();                  // an AppImage's libraries too
+    env.insert("JOYRIDE_FROM_LAUNCHER", "1");
     if (id != "gta1") env.insert("JOYRIDE_PROFILE", id);    // London's saves and maps apart from GTA's
     p.setProcessEnvironment(env);
     auto *game = new QProcess(this);                     // the launcher steps aside while it runs
     game->setProgram(p.program()), game->setArguments(p.arguments());
     game->setProcessEnvironment(env), game->setWorkingDirectory(sourceDir());
-    connect(game, &QProcess::finished, this, [this, game] {
+    connect(game, &QProcess::finished, this, [this, game](int code, QProcess::ExitStatus st) {
         game->deleteLater();
         playing_ = false;
         emit playingChanged();
         emit settingsChanged();                          // the F1 menu may have changed them
+        if (st == QProcess::NormalExit && code == 42) QCoreApplication::quit();
     });
     game->start();
     if (!game->waitForStarted(5000)) {
@@ -417,15 +421,24 @@ void Backend::play(const QString &id) {
 
 // the same defaults as joyride's own (overlay.c)
 QMap<QString, QString> Backend::readCfg() const {
-    QMap<QString, QString> m{ { "resolution", "desktop" }, { "filter", "1" }, { "scaling", "sharp" }, { "fullscreen", "1" },
-                              { "smooth", "1" }, { "renderer", "gpu" }, { "controller", "modern" }, { "hud", "auto" },
-                              { "driveby", "game" }, { "retry", "1" } };
+    QMap<QString, QString> m{ { "resolution", "desktop" }, { "filter", "xbr" }, { "scaling", "sharp" }, { "fullscreen", "1" },
+                              { "smooth", "1" }, { "renderer", "gpu" }, { "crt", "trinitron" },
+                              { "controller", "modern" }, { "rumble", "1" }, { "hud", "auto" },
+                              { "radar", "corner" }, { "guidance", "1" }, { "autozoom", "1" },
+                              { "aimassist", "1" }, { "mods", "1" },
+                              { "driveby", "always" }, { "retry", "1" }, { "vsync", "1" },
+                              { "gta2_language", "e" }, { "gta2_fps", "60" }, { "gta1_cheats", "" }, { "gta2_cheats", "" } };
     QFile f(cfgPath());
     if (f.open(QIODevice::ReadOnly | QIODevice::Text))
         for (const QString &line : QString::fromUtf8(f.readAll()).split('\n')) {
             int eq = line.indexOf('=');
             if (eq > 0 && !line.startsWith('#')) m[line.left(eq).trimmed()] = line.mid(eq + 1).trimmed();
         }
+    if (m["filter"] == "2") m["filter"] = "sharp-hd";
+    else if (m["filter"] == "3") m["filter"] = "xbr";
+    if (m["radar"] == "0") m["radar"] = "off";
+    else if (m["radar"] == "1") m["radar"] = "corner";
+    else if (m["radar"] == "2") m["radar"] = "large";
     return m;
 }
 
@@ -460,11 +473,18 @@ QVariantList Backend::settingsModel() const {
         item("Graphics", "resolution", "Screen size", res),
         item("Graphics", "fullscreen", "Fullscreen", { opt("1", "Yes"), opt("0", "No") }),
         item("Graphics", "scaling", "Scaling", { opt("sharp", "Sharp"), opt("smooth", "Smooth"), opt("nearest", "Nearest"), opt("integer", "Integer") }),
-        item("Graphics", "renderer", "Renderer", { opt("gpu", "GPU (any size at full speed)"), opt("software", "Software (as released)") }),
-        item("Graphics", "filter", "Textures", { opt("1", "Bilinear"), opt("0", "Sharp") }),
+        item("Graphics", "crt", "CRT / Visuals", { opt("off", "Off (sharp modern)"), opt("scanlines", "Scanlines (480p)"), opt("trinitron", "Sony Trinitron"), opt("crt", "Arcade CRT (curved)"), opt("voodoo", "3dfx Voodoo (16-bit DAC)") }),
+        item("Graphics", "renderer", "Renderer", { opt("gpu", "GPU (Metal, full speed)"), opt("software", "Software (as released)") }),
+        item("Graphics", "filter", "Textures", { opt("xbr", "xBR pixel-art (Metal HD)"), opt("sharp-hd", "Sharp-HD (anti-aliased)"), opt("1", "Bilinear (classic 3dfx)"), opt("0", "Sharp (nearest)") }),
         item("Graphics", "smooth", "Motion", { opt("1", "Smooth (the display's rate)"), opt("0", "As released (23 fps)") }),
         item("Graphics", "hud", "HUD size", { opt("auto", "Auto"), opt("1", "×1"), opt("2", "×2"), opt("3", "×3"), opt("4", "×4") }),
-        item("Gameplay", "controller", "Controller", { opt("modern", "Modern (twin stick)"), opt("classic", "Classic (tank)") }),
+        item("Gameplay", "controller", "Controller", { opt("modern", "Modern (DualShock 4 twin stick)"), opt("classic", "Classic (tank)") }),
+        item("Gameplay", "rumble", "DS4 feedback", { opt("1", "Rumble + reactive lightbar"), opt("0", "Off") }),
+        item("Gameplay", "radar", "Corner radar", { opt("corner", "Corner circular minimap"), opt("large", "Large circular minimap"), opt("off", "Off") }),
+        item("Gameplay", "guidance", "Mission markers", { opt("1", "Beacons + live distance"), opt("0", "As released") }),
+        item("Gameplay", "autozoom", "Speed auto-zoom", { opt("1", "On (zoom out at high speed)"), opt("0", "Off (manual zoom only)") }),
+        item("Gameplay", "aimassist", "Aim assist", { opt("1", "Soft lock-on (±15° cone)"), opt("0", "Off") }),
+        item("Gameplay", "mods", "Mods folder", { opt("1", "On (~/.local/share/joyride/mods/)"), opt("0", "Off") }),
         item("Gameplay", "driveby", "Drive-bys", { opt("game", "Like in the game"), opt("always", "Always (online, the host's choice)") }),
         item("Gameplay", "retry", "Retry missions", { opt("1", "Yes (the phone rings again, the car is back)"), opt("0", "No (a failed one is lost)") }),
     };
@@ -477,7 +497,7 @@ void Backend::setSetting(const QString &key, const QString &value) {
     QFile f(cfgPath());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) { setError("cannot write " + cfgPath()); emit busyChanged(); return; }
     QString out = "# joyride settings (the F1 overlay writes this)\n";
-    for (const char *k : { "resolution", "filter", "scaling", "fullscreen", "smooth", "renderer", "controller", "hud", "driveby", "retry" })
+    for (const char *k : { "resolution", "filter", "scaling", "fullscreen", "smooth", "renderer", "crt", "controller", "rumble", "hud", "radar", "guidance", "autozoom", "aimassist", "mods", "driveby", "retry", "vsync", "gta2_language", "gta2_fps", "gta1_cheats", "gta2_cheats" })
         out += QString(k) + "=" + cfg[k] + "\n";
     f.write(out.toUtf8());
     f.close();
@@ -485,7 +505,7 @@ void Backend::setSetting(const QString &key, const QString &value) {
 }
 
 QStringList Backend::sourceFilters(const QString &id) const {
-    if (id == "gta1") return { "*.exe", "*.EXE" };
+    if (id == "gta1") return { "*.exe", "*.EXE", "*.iso", "*.ISO" };
     if (id == "london1969") return { "*.cue", "*.CUE", "*.iso", "*.ISO" };
     if (id == "london1961") return { "*.exe", "*.EXE" };
     if (id == "gta2") return { "gta2.exe", "GTA2.EXE" };

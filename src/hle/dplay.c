@@ -71,7 +71,18 @@ __attribute__((constructor)) static void sock_start(void) { WSADATA w; WSAStartu
 #include <poll.h>
 #include <sys/socket.h>
 #define sock_errno() errno
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
+#endif
+
+static void sock_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    if (fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#else
+    (void)fd;
+#endif
+}
 
 #include "win32hle.h"
 #include "joyride_hle.h"
@@ -456,6 +467,7 @@ static void *net_thread(void *arg) {
             if (idx[i] == -1) {
                 int fd = accept(N.listen_fd, NULL, NULL);
                 if (fd < 0) continue;
+                sock_nosigpipe(fd);
                 int c = 0;
                 while (c < MAX_CONNS && N.conns[c].fd >= 0) c++;
                 if (c == MAX_CONNS) { close(fd); continue; }
@@ -551,6 +563,7 @@ static void add_target(struct sockaddr_in *list, int *n, const char *host, int p
 static void discover(const uint8_t *app, int ms) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return;
+    sock_nosigpipe(fd);
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
     struct sockaddr_in to[4];
@@ -681,6 +694,8 @@ static void dp_Open(void) {
     N.port = net_port();
     if (flags & DPOPEN_CREATE) {
         int lf = socket(AF_INET, SOCK_STREAM, 0), uf = socket(AF_INET, SOCK_DGRAM, 0), one = 1;
+        sock_nosigpipe(lf);
+        sock_nosigpipe(uf);
         struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)N.port), .sin_addr.s_addr = htonl(INADDR_ANY) };
         if (lf >= 0) setsockopt(lf, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         if (uf >= 0) setsockopt(uf, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -713,6 +728,7 @@ static void dp_Open(void) {
         pthread_mutex_unlock(&N.lock);
         if (!found) RET(DPERR_NOSESSIONS, 3);
         int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        sock_nosigpipe(fd);
         hle_block_begin();
         int ok = fd >= 0 && connect(fd, (struct sockaddr *)&s.addr, sizeof s.addr) == 0;
         hle_block_end();

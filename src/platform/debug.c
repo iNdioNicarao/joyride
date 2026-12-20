@@ -244,6 +244,13 @@ static int next_model(int cur) {
     }
     return -1;
 }
+static int prev_model(int cur) {
+    for (int k = 1; k <= 64; k++) {
+        int m = (cur - k + 64) % 64;
+        if (m != cur && model_info(m) >= 0) return m;
+    }
+    return -1;
+}
 
 /* The car set up again as `model` where it is. The game's own set-up
  * (0x4067C0) can't be used on a car in play: it also puts the car in the
@@ -362,4 +369,105 @@ void joyride_debug_give(void) {
     if (next < 0 || next == cur) return;
     swap_model(c, next);
     fprintf(stderr, "[debug] vehicle %u: model %d -> %d\n", id, cur, next);
+}
+
+/* ---- live-toggleable GTA1 / London cheats (F1 / PS-button menu) ------------- */
+
+int joyride_gta1_cycle_car(int dir) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0 || !joyride_pad_in_play()) return -1;
+    uint32_t r = rec();
+    if (MEM32(r + 0xA4u) == 2) return -1;               /* on foot */
+    uint32_t id = MEM32(r + 0xA8u) & 0xFFFFu, c = 0x4BE248u + id * 688u;
+    int cur = (int16_t)MEM16(c + 0x22u);
+    int next = dir < 0 ? prev_model(cur) : next_model(cur);
+    if (next < 0 || next == cur) return -1;
+    swap_model(c, next);
+    return next;
+}
+
+static const struct { const char *key, *label; } k_gta1_cheats[] = {
+    { "weapons",      "All weapons" },
+    { "invulnerable", "Invulnerable" },
+    { "lives",        "Infinite lives" },
+    { "jailfree",     "Jail-free card" },
+    { "nopolice",     "No police" },
+    { "multiplier",   "10x multiplier" },
+};
+#define N_GTA1_CHEATS (int)(sizeof k_gta1_cheats / sizeof *k_gta1_cheats)
+
+int joyride_gta1_cheat_count(void) { return N_GTA1_CHEATS; }
+const char *joyride_gta1_cheat_key(int i) { return i >= 0 && i < N_GTA1_CHEATS ? k_gta1_cheats[i].key : NULL; }
+const char *joyride_gta1_cheat_label(int i) { return i >= 0 && i < N_GTA1_CHEATS ? k_gta1_cheats[i].label : NULL; }
+
+void joyride_gta1_cheats_apply(int in_play) {
+    if (joyride_game != 1) return;
+    static uint32_t was;
+    uint32_t on = joyride_net_driveby() >= 0 ? 0u : joyride_cfg.gta1_cheats;
+    uint32_t r = in_play ? rec() : 0;
+
+    /* 0: All weapons (suckmyrocket 0x5031E5 + live 99 ammo in all 4 slots) */
+    if (on & 1u) {
+        MEM8(0x5031E5u) = 1;
+        if (in_play) {
+            for (int w = 1; w <= 4; w++) MEM8(r + 0x13Fu + (uint32_t)w) = 99;
+            if (!(was & 1u) && MEM32(r + 0x148u) == 0) MEM32(r + 0x148u) = 1;
+        }
+    } else if (was & 1u) {
+        MEM8(0x5031E5u) = 0;
+    }
+
+    /* 1: Invulnerable (native ped invuln timer +0x192 / ped+0x8=6, armor +0x190=3, car damage +0x80=0) */
+    if (on & 2u) {
+        if (in_play) {
+            MEM16(r + 0x192u) = 300;
+            MEM16(r + 0x190u) = 3;
+            if (MEM32(r + 0xA4u) == 2) {
+                uint32_t ped = 0x7284E0u + (MEM32(r + 0xA8u) & 0xFFFFu) * 256u;
+                MEM8(ped + 0x8u) = 6;
+                MEM8(ped + 0x4Au) = 1;
+            } else {
+                uint32_t car = 0x4BE248u + (MEM32(r + 0xA8u) & 0xFFFFu) * 688u;
+                MEM16(car + 0x80u) = 0;
+            }
+        }
+    } else if (was & 2u) {
+        if (in_play && MEM16(r + 0x192u) > 1) MEM16(r + 0x192u) = 1;   /* engine tick cleanly clears ped+0x8 */
+    }
+
+    /* 2: Infinite lives (itstantrum/6031769 0x502F35 + native 0xFF sentinel at rec+0x17F) */
+    if (on & 4u) {
+        MEM8(0x502F35u) = 1;
+        if (in_play) MEM8(r + 0x17Fu) = 0xFFu;
+    } else if (was & 4u) {
+        MEM8(0x502F35u) = 0;
+        if (in_play && MEM8(r + 0x17Fu) == 0xFFu) MEM8(r + 0x17Fu) = 4;
+    }
+
+    /* 3: Get Outta Jail Free card (rec+0xE2) */
+    if (on & 8u) {
+        if (in_play) MEM8(r + 0xE2u) = 1;
+    } else if (was & 8u) {
+        if (in_play) MEM8(r + 0xE2u) = 0;
+    }
+
+    /* 4: No police (iamthelaw 0x5031EC + clear active wanted level/points) */
+    if (on & 16u) {
+        MEM8(0x5031ECu) = 1;
+        if (in_play) {
+            MEM16(r + 0x138u) = 0;
+            MEM32(r + 0x13Cu) = 0;
+        }
+    } else if (was & 16u) {
+        MEM8(0x5031ECu) = 0;
+    }
+
+    /* 5: 10x multiplier (hate machine 0x502F74 + live floor at rec+0xE0) */
+    if (on & 32u) {
+        MEM8(0x502F74u) = 1;
+        if (in_play && MEM16(r + 0xE0u) < 10) MEM16(r + 0xE0u) = 10;
+    } else if (was & 32u) {
+        MEM8(0x502F74u) = 0;
+    }
+
+    was = on;
 }

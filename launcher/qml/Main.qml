@@ -176,7 +176,15 @@ ApplicationWindow {
                         enabled: backend.canPrepare
                         KeyNavigation.up: cards
                         KeyNavigation.left: controlsBtn
+                        KeyNavigation.right: quitBtn
                         onClicked: backend.prepare()
+                    }
+                    BigButton {
+                        id: quitBtn
+                        text: "Quit"
+                        KeyNavigation.up: cards
+                        KeyNavigation.left: prepBtn
+                        onClicked: Qt.quit()
                     }
                     Text {
                         Layout.fillWidth: true

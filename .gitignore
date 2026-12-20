@@ -35,3 +35,7 @@ __pycache__/
 build-appimage/
 build-win/
 build-release-linux/
+
+# macOS app bundle and game_data symlink
+Joyride.app/
+game_data

@@ -101,7 +101,10 @@ uint32_t joyride_gta2_zoom_height(uint32_t h, float t) {
 }
 
 static void zoom_begin(void) {
-    float want = joyride_zoom_level();
+    float az = joyride_autozoom_factor();
+    float az2 = 1.0f - (1.0f - az) * 0.55f;              /* GTA2 has mild native speed zoom; add gentle extra pull-back */
+    float want = joyride_zoom_level() * az2;
+    if (want < 0.45f) want = 0.45f;
     g_zoom += (want - g_zoom) * 0.3f;
     if (g_zoom > want * 0.995f && g_zoom < want * 1.005f) g_zoom = want;
     g_cam = MEM32(CAMERA_PTR);

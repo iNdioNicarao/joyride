@@ -69,7 +69,7 @@ def parse_check(cc, gen, jobs):
 
 def main(argv):
     args = list(argv[1:])
-    cc = os.environ.get('CC') or shutil.which('gcc')
+    cc = os.environ.get('CC') or shutil.which('clang') or shutil.which('gcc')
     if '--cc' in args:
         i = args.index('--cc')
         cc = args[i + 1]

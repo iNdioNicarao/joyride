@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -151,11 +154,25 @@ static int convert_to(uint32_t *out, const uint8_t *px, int w, int h, int pitch,
         uint32_t *o = out + (size_t)y * (size_t)w;
         switch (bpp) {
         case 32:                                 /* the hardware renderer's key: see-through */
-            for (int x = 0; x < w; x++) {
-                uint32_t c = ((const uint32_t *)row)[x];
+        {
+            const uint32_t *src = (const uint32_t *)row;
+            int x = 0;
+#ifdef __ARM_NEON
+            uint32x4_t vkey = vdupq_n_u32(JOYRIDE_KEY);
+            uint32x4_t valpha = vdupq_n_u32(0xFF000000u);
+            for (; x + 4 <= w; x += 4) {
+                uint32x4_t v = vld1q_u32(src + x);
+                uint32x4_t m = vceqq_u32(v, vkey);
+                uint32x4_t a = vorrq_u32(v, valpha);
+                vst1q_u32(o + x, vbicq_u32(a, m));
+            }
+#endif
+            for (; x < w; x++) {
+                uint32_t c = src[x];
                 o[x] = c == JOYRIDE_KEY ? 0 : c | 0xFF000000u;
             }
             break;
+        }
         case 24:
             for (int x = 0; x < w; x++)
                 o[x] = 0xFF000000u | (uint32_t)row[3 * x + 2] << 16 | (uint32_t)row[3 * x + 1] << 8 | row[3 * x];
@@ -385,8 +402,12 @@ static void pace(void) {
 
 /* ---- texture filtering on the GPU --------------------------------------- */
 
-/* shaders/: GLSL compiled to SPIR-V by the build (glslc), as C arrays */
+/* shaders/: on Apple Silicon macOS native Metal Shading Language (shaders_msl.h);
+ * elsewhere GLSL compiled to SPIR-V by glslc */
 #ifdef JOYRIDE_GPU_FILTER
+#ifdef __APPLE__
+#include "shaders_msl.h"
+#else
 static const uint32_t k_vs[] =
 #include "fullscreen.vert.h"
 ;
@@ -409,11 +430,16 @@ static const uint32_t k_ovl_fs[] =
 #include "overlay.frag.h"
 ;
 #endif
+#endif
 
-static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe;
+static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe, *g_crtpipe;
+static SDL_GPUTextureFormat g_crt_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
 static SDL_GPUSampler *g_linear;
 static SDL_GPUSampler *g_near;
 static SDL_GPUTexture *g_gtex, *g_pages, *g_pals, *g_filt;
+static SDL_GPUTexture *g_toast_tex;
+static SDL_GPUTransferBuffer *g_toast_up;
+static int g_toast_w, g_toast_h;
 static int g_gtw, g_gth, g_fw, g_fh;
 static SDL_GPUTransferBuffer *g_fup;
 static Uint32 g_fup_cap;
@@ -423,15 +449,27 @@ static int filter_init(void) {
     if (g_filter_ok >= 0) return g_filter_ok;
     g_filter_ok = 0;
 #ifdef JOYRIDE_GPU_FILTER
+#ifdef __APPLE__
+    if (!g_gpu || !(SDL_GetGPUShaderFormats(g_gpu) & SDL_GPU_SHADERFORMAT_MSL)) return 0;
+#else
     if (!g_gpu || !(SDL_GetGPUShaderFormats(g_gpu) & SDL_GPU_SHADERFORMAT_SPIRV)) return 0;
+#endif
     if (!SDL_GPUTextureSupportsFormat(g_gpu, SDL_GPU_TEXTUREFORMAT_R8_UINT, SDL_GPU_TEXTURETYPE_2D_ARRAY, SDL_GPU_TEXTUREUSAGE_SAMPLER) ||
         !SDL_GPUTextureSupportsFormat(g_gpu, SDL_GPU_TEXTUREFORMAT_R32G32_UINT, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER))
         return 0;
+#ifdef __APPLE__
+    SDL_GPUShaderCreateInfo vi = { .code_size = strlen(k_msl_fullscreen_vs), .code = (const Uint8 *)k_msl_fullscreen_vs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX };
+    SDL_GPUShaderCreateInfo fi = { .code_size = strlen(k_msl_texfilter_fs), .code = (const Uint8 *)k_msl_texfilter_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 4, .num_uniform_buffers = 1 };
+#else
     SDL_GPUShaderCreateInfo vi = { .code_size = sizeof k_vs, .code = (const Uint8 *)k_vs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_VERTEX };
     SDL_GPUShaderCreateInfo fi = { .code_size = sizeof k_fs, .code = (const Uint8 *)k_fs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 4 };
+#endif
     SDL_GPUShader *vs = SDL_CreateGPUShader(g_gpu, &vi), *fs = SDL_CreateGPUShader(g_gpu, &fi);
     if (vs && fs) {
         SDL_GPUColorTargetDescription ct = { .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM };
@@ -444,6 +482,23 @@ static int filter_init(void) {
     if (fs) SDL_ReleaseGPUShader(g_gpu, fs);
     /* the hardware renderer: quads (blended over what is below), then the
      * CPU's pixels over them */
+#ifdef __APPLE__
+    SDL_GPUShaderCreateInfo hv = { .code_size = strlen(k_msl_hwquad_vs), .code = (const Uint8 *)k_msl_hwquad_vs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
+                                   .num_storage_buffers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo hf = { .code_size = strlen(k_msl_hwquad_fs), .code = (const Uint8 *)k_msl_hwquad_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 2, .num_storage_buffers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo cf = { .code_size = strlen(k_msl_composite_fs), .code = (const Uint8 *)k_msl_composite_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo mf = { .code_size = strlen(k_msl_map_fs), .code = (const Uint8 *)k_msl_map_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo of = { .code_size = strlen(k_msl_overlay_fs), .code = (const Uint8 *)k_msl_overlay_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 1, .num_uniform_buffers = 1 };
+#else
     SDL_GPUShaderCreateInfo hv = { .code_size = sizeof k_hw_vs, .code = (const Uint8 *)k_hw_vs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
                                    .num_storage_buffers = 1, .num_uniform_buffers = 1 };
@@ -456,11 +511,12 @@ static int filter_init(void) {
     SDL_GPUShaderCreateInfo mf = { .code_size = sizeof k_map_fs, .code = (const Uint8 *)k_map_fs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 1, .num_uniform_buffers = 1 };
-    SDL_GPUShader *hvs = SDL_CreateGPUShader(g_gpu, &hv), *hfs = SDL_CreateGPUShader(g_gpu, &hf), *cfs = SDL_CreateGPUShader(g_gpu, &cf);
-    SDL_GPUShader *mfs = SDL_CreateGPUShader(g_gpu, &mf);
     SDL_GPUShaderCreateInfo of = { .code_size = sizeof k_ovl_fs, .code = (const Uint8 *)k_ovl_fs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 1, .num_uniform_buffers = 1 };
+#endif
+    SDL_GPUShader *hvs = SDL_CreateGPUShader(g_gpu, &hv), *hfs = SDL_CreateGPUShader(g_gpu, &hf), *cfs = SDL_CreateGPUShader(g_gpu, &cf);
+    SDL_GPUShader *mfs = SDL_CreateGPUShader(g_gpu, &mf);
     SDL_GPUShader *ofs = SDL_CreateGPUShader(g_gpu, &of);
     if (hvs && hfs && cfs && vs) {
         SDL_GPUColorTargetDescription blend = {
@@ -532,12 +588,123 @@ static int filter_init(void) {
     g_pals = make_tex(256, 4096, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     g_filter_ok = g_fpipe && g_near && g_pages && g_pals;
     if (!g_filter_ok) fprintf(stderr, "[screen] texture filtering on the GPU unavailable: %s\n", SDL_GetError());
+#ifdef __APPLE__
+    else if (g_hwpipe && g_comppipe) fprintf(stderr, "[screen] Metal GPU pipelines ready (hwrender, texfilter, map, overlay, CRT)\n");
+#endif
     joyride_gbuf_forget();
 #endif
     return g_filter_ok;
 }
 
 int joyride_screen_gpu_filter(void) { return filter_init(); }
+
+/* ---- CRT emulation & scanlines post-processor (native Metal) ------------- */
+
+int joyride_screen_crt_ok(void) {
+#if defined(__APPLE__) && defined(JOYRIDE_GPU_FILTER)
+    return filter_init() && g_linear != NULL;
+#else
+    return 0;
+#endif
+}
+
+static int crt_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph,
+                    SDL_GPUTexture *swap, int sw, int sh, int clear) {
+#if defined(__APPLE__) && defined(JOYRIDE_GPU_FILTER)
+    (void)sw; (void)sh;
+    if (joyride_cfg.crt <= JOYRIDE_CRT_OFF || !filter_init() || !g_linear) return 0;
+    SDL_GPUTextureFormat fmt = g_win ? SDL_GetGPUSwapchainTextureFormat(g_gpu, g_win) : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    if (!g_crtpipe || g_crt_fmt != fmt) {
+        if (g_crtpipe) SDL_ReleaseGPUGraphicsPipeline(g_gpu, g_crtpipe), g_crtpipe = NULL;
+        SDL_GPUShaderCreateInfo vi = { .code_size = strlen(k_msl_fullscreen_vs), .code = (const Uint8 *)k_msl_fullscreen_vs, .entrypoint = "main0",
+                                       .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX };
+        SDL_GPUShaderCreateInfo fi = { .code_size = strlen(k_msl_crt_fs), .code = (const Uint8 *)k_msl_crt_fs, .entrypoint = "main0",
+                                       .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                       .num_samplers = 1, .num_uniform_buffers = 1 };
+        SDL_GPUShader *vs = SDL_CreateGPUShader(g_gpu, &vi), *fs = SDL_CreateGPUShader(g_gpu, &fi);
+        if (vs && fs) {
+            SDL_GPUColorTargetDescription ct = { .format = fmt };
+            SDL_GPUGraphicsPipelineCreateInfo pi = {
+                .vertex_shader = vs, .fragment_shader = fs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .target_info = { .color_target_descriptions = &ct, .num_color_targets = 1 },
+            };
+            g_crtpipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &pi);
+            if (!g_crtpipe) fprintf(stderr, "[screen] Metal CRT pipeline failed: %s\n", SDL_GetError());
+            else g_crt_fmt = fmt;
+        } else {
+            fprintf(stderr, "[screen] Metal CRT shader compile failed: %s\n", SDL_GetError());
+        }
+        if (vs) SDL_ReleaseGPUShader(g_gpu, vs);
+        if (fs) SDL_ReleaseGPUShader(g_gpu, fs);
+    }
+    if (!g_crtpipe) return 0;
+    SDL_GPUColorTargetInfo ct = { .texture = swap,
+                                  .load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+                                  .clear_color = { 0, 0, 0, 1 },
+                                  .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (!rp) return 0;
+    SDL_GPUViewport vp = { g_dst.x, g_dst.y, g_dst.w, g_dst.h, 0.0f, 1.0f };
+    SDL_Rect sc = { (int)g_dst.x, (int)g_dst.y, (int)g_dst.w, (int)g_dst.h };
+    SDL_SetGPUViewport(rp, &vp);
+    SDL_SetGPUScissor(rp, &sc);
+    SDL_BindGPUGraphicsPipeline(rp, g_crtpipe);
+    SDL_GPUTextureSamplerBinding b = { pic, g_linear };
+    SDL_BindGPUFragmentSamplers(rp, 0, &b, 1);
+    struct { float dst[4], src[4], opt[4]; } u = {
+        .dst = { g_dst.x, g_dst.y, g_dst.w, g_dst.h },
+        .src = { (float)pw, (float)ph, 0.0f, 0.0f },
+        .opt = { (float)joyride_cfg.crt, g_mode != MODE_SMOOTH ? 1.0f : 0.0f, 0.0f, 0.0f },
+    };
+    SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    return 1;
+#else
+    (void)cmd; (void)pic; (void)pw; (void)ph; (void)swap; (void)sw; (void)sh; (void)clear;
+    return 0;
+#endif
+}
+
+/* ---- HUD overlay pass (beacons, map HUD, recall banner, OSK, toast) ------ */
+
+static void hud_overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph, int in_play) {
+    if (!joyride_hud_overlay_active(in_play) || !filter_init() || !g_ovlpipe) return;
+    int scale = ph / 360;
+    if (scale < 1) scale = 1;
+    int tw = (pw + scale - 1) / scale, th = (ph + scale - 1) / scale;
+    if (tw < 160 || th < 120 || tw > 2048 || th > 2048) return;
+    if (!g_toast_tex || g_toast_w != tw || g_toast_h != th) {
+        if (g_toast_tex) SDL_ReleaseGPUTexture(g_gpu, g_toast_tex);
+        if (g_toast_up) SDL_ReleaseGPUTransferBuffer(g_gpu, g_toast_up);
+        g_toast_tex = make_tex(tw, th, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)((size_t)tw * (size_t)th * 4) };
+        g_toast_up = SDL_CreateGPUTransferBuffer(g_gpu, &bi);
+        g_toast_w = tw, g_toast_h = th;
+    }
+    if (!g_toast_tex || !g_toast_up) return;
+    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_toast_up, true);
+    if (!map) return;
+    memset(map, 0, (size_t)tw * (size_t)th * 4);
+    int drew = joyride_hud_overlay_draw(map, tw, th, pw, ph, in_play);
+    SDL_UnmapGPUTransferBuffer(g_gpu, g_toast_up);
+    if (!drew) return;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureTransferInfo src = { .transfer_buffer = g_toast_up, .pixels_per_row = (Uint32)tw, .rows_per_layer = (Uint32)th };
+    SDL_GPUTextureRegion dst = { .texture = g_toast_tex, .w = (Uint32)tw, .h = (Uint32)th, .d = 1 };
+    SDL_UploadToGPUTexture(cp, &src, &dst, true);
+    SDL_EndGPUCopyPass(cp);
+    SDL_GPUColorTargetInfo ct = { .texture = pic, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (!rp) return;
+    float prm[4] = { (float)scale, 0, 0, 0 };
+    SDL_BindGPUGraphicsPipeline(rp, g_ovlpipe);
+    SDL_GPUTextureSamplerBinding b = { g_toast_tex, g_near };
+    SDL_BindGPUFragmentSamplers(rp, 0, &b, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+}
 
 /* what changed this frame, gathered before the upload */
 typedef struct { int npages, npals; int page_slot[1024]; const uint8_t *page[1024]; int pal_slot[4096]; uint32_t *pals; } changes_t;
@@ -613,6 +780,10 @@ static int filter_pass(SDL_GPUCommandBuffer *cmd, const uint32_t *gb, int gw, in
     SDL_BindGPUGraphicsPipeline(rp, g_fpipe);
     SDL_GPUTextureSamplerBinding b[4] = { { g_tex, g_near }, { g_gtex, g_near }, { g_pages, g_near }, { g_pals, g_near } };
     SDL_BindGPUFragmentSamplers(rp, 0, b, 4);
+#ifdef __APPLE__
+    float fprm[4] = { (float)joyride_cfg.filter, 0, 0, 0 };
+    SDL_PushGPUFragmentUniformData(cmd, 0, fprm, sizeof fprm);
+#endif
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     SDL_EndGPURenderPass(rp);
     return 1;
@@ -696,7 +867,7 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
     float ox, oy;                                        /* the camera's rounding (smooth.c) */
     joyride_hw_offset(&ox, &oy);
     float view[4] = { (float)w, (float)h, ox, oy };
-    float prm[4] = { (float)scale, joyride_texfilter ? 1.0f : 0.0f, ox, oy };
+    float prm[4] = { (float)scale, joyride_texfilter ? (float)joyride_cfg.filter : 0.0f, ox, oy };
     if (n > 0) {
         SDL_BindGPUGraphicsPipeline(rp, g_hwpipe);
         SDL_BindGPUVertexStorageBuffers(rp, 0, &g_qbuf, 1);
@@ -758,24 +929,22 @@ static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *p
     return g_ovl;
 }
 
-/* ---- the city map (src/platform/map.c) ------------------------------------ */
+/* ---- the city map & circular corner radar (src/platform/map.c) ----------- */
 
 static SDL_GPUTexture *g_maptex;
 static int g_map_id = -1;
 
-/* Over the picture `pic` (pw x ph), when the map is open. */
-static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
-    if (!joyride_map_open() || !filter_init() || !g_mappipe || !g_linear) return;
+static int ensure_map_tex(SDL_GPUCommandBuffer *cmd) {
     int size, id;
     const uint8_t *m = joyride_map_picture(&size, &id);
-    if (!m) return;
+    if (!m) return 0;
     if (!g_maptex || id != g_map_id) {                   /* a city's picture goes up once */
         if (g_maptex) SDL_ReleaseGPUTexture(g_gpu, g_maptex);
         g_maptex = make_tex(size, size, SDL_GPU_TEXTUREUSAGE_SAMPLER);
         SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)(size * size * 4) };
         SDL_GPUTransferBuffer *up = g_maptex ? SDL_CreateGPUTransferBuffer(g_gpu, &bi) : NULL;
         void *map = up ? SDL_MapGPUTransferBuffer(g_gpu, up, false) : NULL;
-        if (!map) { if (up) SDL_ReleaseGPUTransferBuffer(g_gpu, up); return; }
+        if (!map) { if (up) SDL_ReleaseGPUTransferBuffer(g_gpu, up); return 0; }
         memcpy(map, m, (size_t)size * size * 4);
         SDL_UnmapGPUTransferBuffer(g_gpu, up);
         SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
@@ -786,16 +955,43 @@ static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int
         SDL_ReleaseGPUTransferBuffer(g_gpu, up);
         g_map_id = id;
     }
-    struct { float rect[4], view[4], player[4], obj[8][4], count[4]; } u = { 0 };
-    float side = (float)(pw < ph ? pw : ph) * 0.96f;
-    u.rect[0] = ((float)pw - side) / 2, u.rect[1] = ((float)ph - side) / 2, u.rect[2] = side;
-    u.rect[3] = side / 160.0f < 3.0f ? 3.0f : side / 160.0f;
-    float pl[2], ob[8][2];
+    return g_maptex != NULL;
+}
+
+static void radar_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph, int in_play) {
+    if (!in_play || joyride_cfg.radar <= 0 || joyride_map_open() || joyride_overlay_open()) return;
+    if (!filter_init() || !g_mappipe || !g_linear || !ensure_map_tex(cmd)) return;
+    float d = (float)ph * (joyride_cfg.radar == 2 ? 0.27f : 0.20f);
+    if (d < 96.0f) d = 96.0f;
+    if (d > (float)pw * 0.42f) d = (float)pw * 0.42f;
+    float margin = (float)ph * 0.025f;
+    if (margin < 12.0f) margin = 12.0f;
+    float rx = margin, ry = (float)ph - margin - d;
+    if (joyride_game == 2) {
+        uint32_t hud = MEM32(0x672F40u);
+        if (hud >= 0x10000u && hud < 0x7F000000u && MEM32(hud + 0xE4u + 0x6F8u) != 0)
+            ry -= (float)ph * 0.11f;
+    } else if (MEM8(0x784740u) != 0 || MEM8(0x77E7A4u) != 0) {
+        ry -= (float)ph * 0.085f;
+    }
+    float pl[2] = { 0.5f, 0.5f }, ob[8][2];
     int n = joyride_map_dots(pl, ob, 8);
-    u.view[0] = 0, u.view[1] = 0, u.view[2] = 1;             /* the whole city */
-    u.player[0] = pl[0], u.player[1] = pl[1], u.player[2] = 1;
+    float heading = 0.0f;
+    joyride_player_heading(&heading);
+    float az = joyride_autozoom_factor();
+    float span = 0.085f + (1.0f - az) * 0.15f;
+    if (span < 0.075f) span = 0.075f;
+    if (span > 0.15f) span = 0.15f;
+    struct { float rect[4], view[4], player[4], obj[8][4], count[4]; } u = { 0 };
+    u.rect[0] = rx, u.rect[1] = ry, u.rect[2] = d;
+    u.rect[3] = d / 40.0f < 3.5f ? 3.5f : d / 40.0f;
+    u.view[0] = pl[0] - span * 0.5f, u.view[1] = pl[1] - span * 0.5f, u.view[2] = span, u.view[3] = 1.0f;
+    u.player[0] = pl[0], u.player[1] = pl[1], u.player[2] = 1.0f, u.player[3] = heading;
     for (int i = 0; i < n; i++) u.obj[i][0] = ob[i][0], u.obj[i][1] = ob[i][1];
     u.count[0] = (float)n;
+    u.count[1] = (float)SDL_GetTicks() * 0.001f;
+    u.count[2] = joyride_guidance_pulse_boost();
+    u.count[3] = 1.0f / span;
     SDL_GPUColorTargetInfo ct = { .texture = pic, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
     if (!rp) return;
@@ -805,6 +1001,51 @@ static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int
     SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     SDL_EndGPURenderPass(rp);
+}
+
+/* Over the picture `pic` (pw x ph), when the interactive city map is open. */
+static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
+    if (!joyride_map_open() || joyride_overlay_open() || !filter_init() || !g_mappipe || !g_linear) return;
+    if (!ensure_map_tex(cmd)) return;
+    struct { float rect[4], view[4], player[4], obj[8][4], count[4]; } u = { 0 };
+    float side = (float)(pw < ph ? pw : ph) * 0.88f;
+    u.rect[0] = ((float)pw - side) / 2, u.rect[1] = ((float)ph - side) / 2, u.rect[2] = side;
+    u.rect[3] = side / 150.0f < 3.5f ? 3.5f : side / 150.0f;
+    float pl[2] = { 0.5f, 0.5f }, ob[8][2], view[3] = { 0, 0, 1 }, zoom = 1.0f, heading = 0.0f;
+    int follow = 1;
+    joyride_map_state(view, &follow, &zoom);
+    int n = joyride_map_dots(pl, ob, 8);
+    joyride_player_heading(&heading);
+    u.view[0] = view[0], u.view[1] = view[1], u.view[2] = view[2], u.view[3] = 0.0f;
+    u.player[0] = pl[0], u.player[1] = pl[1], u.player[2] = 1.0f, u.player[3] = heading;
+    for (int i = 0; i < n; i++) u.obj[i][0] = ob[i][0], u.obj[i][1] = ob[i][1];
+    u.count[0] = (float)n;
+    u.count[1] = (float)SDL_GetTicks() * 0.001f;
+    u.count[2] = joyride_guidance_pulse_boost();
+    u.count[3] = zoom;
+    SDL_GPUColorTargetInfo ct = { .texture = pic, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (!rp) return;
+    SDL_BindGPUGraphicsPipeline(rp, g_mappipe);
+    SDL_GPUTextureSamplerBinding b = { g_maptex, g_linear };
+    SDL_BindGPUFragmentSamplers(rp, 0, &b, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+}
+
+static SDL_GPUTexture *ensure_scratch_copy(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
+    if (!g_ovl || g_ovw != pw || g_ovh != ph) {
+        if (g_ovl) SDL_ReleaseGPUTexture(g_gpu, g_ovl);
+        g_ovl = make_tex(pw, ph, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+        g_ovw = pw, g_ovh = ph;
+    }
+    if (!g_ovl) return pic;
+    SDL_GPUBlitInfo bl = { .source = { .texture = pic, .w = (Uint32)pw, .h = (Uint32)ph },
+                           .destination = { .texture = g_ovl, .w = (Uint32)pw, .h = (Uint32)ph },
+                           .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_NEAREST };
+    SDL_BlitGPUTexture(cmd, &bl);
+    return g_ovl;
 }
 
 /* JOYRIDE_HEADLESS_GPU=1 with JOYRIDE_GPU_DUMP=<dir>: no window, but the GPU
@@ -946,6 +1187,7 @@ uint64_t joyride_screen_frame_ns(void) {
 #define HW_BAND 64
 typedef struct { int x0, x1; } band_t;
 static int hw_scan(const uint8_t *px, int w, int h, int pitch, band_t *bands) {
+#ifndef __ARM_NEON
     static uint32_t *keyrow;                           /* a row of nothing but the key */
     static int keyw;
     if (keyw < w) {
@@ -955,12 +1197,27 @@ static int hw_scan(const uint8_t *px, int w, int h, int pitch, band_t *bands) {
         for (int i = 0; i < w; i++) keyrow[i] = JOYRIDE_KEY;
         keyw = w;
     }
+#endif
     uint32_t va = hle_va(px);
     int nb = (h + HW_BAND - 1) / HW_BAND;
+#ifdef __ARM_NEON
+    uint32x4_t vkey = vdupq_n_u32(JOYRIDE_KEY);
+#endif
     for (int b = 0; b < nb; b++) {
         int x0 = w, x1 = -1;
         for (int y = b * HW_BAND; y < h && y < (b + 1) * HW_BAND; y++) {
             const uint32_t *row = (const uint32_t *)(px + (size_t)y * (size_t)pitch);
+#ifdef __ARM_NEON
+            int i = 0;
+            while (i + 4 <= w && vminvq_u32(vceqq_u32(vld1q_u32(row + i), vkey)) == 0xFFFFFFFFu) i += 4;
+            while (i < w && row[i] == JOYRIDE_KEY) i++;
+            if (i >= w) continue;                      /* whole row is key: clean */
+            if (i < x0) x0 = i;
+            int j = w - 1;
+            while (j - 3 > x1 && vminvq_u32(vceqq_u32(vld1q_u32(row + j - 3), vkey)) == 0xFFFFFFFFu) j -= 4;
+            while (j > x1 && row[j] == JOYRIDE_KEY) j--;
+            if (j > x1) x1 = j;
+#else
             if (!memcmp(row, keyrow, (size_t)w * 4)) continue;   /* most rows: nothing (vectorised) */
             int i = 0;
             while (i < x0 && row[i] == JOYRIDE_KEY) i++;
@@ -968,6 +1225,7 @@ static int hw_scan(const uint8_t *px, int w, int h, int pitch, band_t *bands) {
             int j = w - 1;
             while (j > x1 && row[j] == JOYRIDE_KEY) j--;
             if (j > x1) x1 = j;
+#endif
         }
         if (x1 >= x0) joyride_hw_mark(va, b, x0, x1);
         if (bands) bands[b].x0 = x0, bands[b].x1 = x1;
@@ -1271,7 +1529,15 @@ static void present(int flip) {
         if (joyride_gbuf_frame(&gb, &gw, &gh) && gw >= w && gh >= h && filter_pass(cmd, gb, gw, gh, w, h)) pic = g_filt;
     }
     joyride_gbuf_done();
+    int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
+    if (in_play) joyride_guidance_step();
+    int need_overlay = (in_play && joyride_cfg.radar > 0 && !joyride_map_open() && !joyride_overlay_open()) ||
+                       (joyride_map_open() && !joyride_overlay_open()) ||
+                       joyride_hud_overlay_active(in_play);
+    if (d3dpic && pic == d3dpic && need_overlay) pic = ensure_scratch_copy(cmd, pic, pw, ph);
+    radar_pass(cmd, pic, pw, ph, in_play);
     map_pass(cmd, pic, pw, ph);
+    hud_overlay_pass(cmd, pic, pw, ph, in_play);
     if (g_snap_left && !(cmd = snap_frame(cmd, pic, pw, ph, px, w, h, pitch, bpp, joyride_smooth_frame_kind()))) return;
     joyride_debug_frame(2, 0, 0);                        /* debug.c's record: presented */
     SDL_GPUTexture *swap = NULL;
@@ -1306,7 +1572,9 @@ static void present(int flip) {
         return;
     }
     int clear = !backdrop_pass(cmd, swap, (int)sw, (int)sh, w, h);
-    if (g_mode == MODE_SHARP && (g_dst.w > pw || g_dst.h > ph)) {
+    if (joyride_cfg.crt > JOYRIDE_CRT_OFF && crt_pass(cmd, pic, pw, ph, swap, (int)sw, (int)sh, clear)) {
+        /* rendered directly to swapchain through native Metal CRT / Scanlines pipeline */
+    } else if (g_mode == MODE_SHARP && (g_dst.w > pw || g_dst.h > ph)) {
         int k = (int)ceil(fmax(g_dst.w / pw, g_dst.h / ph));
         if (!g_pre || g_pw != pw * k || g_ph != ph * k) {
             if (g_pre) SDL_ReleaseGPUTexture(g_gpu, g_pre);
@@ -1402,7 +1670,12 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
     if (hle_screen_key_hook && hle_screen_key_hook((int)sc, down)) return;
     if (joyride_overlay_open() && down && sc != SDL_SCANCODE_F11 &&
         joyride_overlay_key((int)sc, down, repeat)) return;
-    if ((sc == SDL_SCANCODE_RETURN && (mod & SDL_KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
+    if ((sc == SDL_SCANCODE_Q && (mod & SDL_KMOD_GUI)) && down && !repeat) {
+        joyride_quit_to_os(1);
+        return;
+    }
+    if ((sc == SDL_SCANCODE_RETURN && (mod & SDL_KMOD_ALT)) ||
+        (sc == SDL_SCANCODE_F && (mod & SDL_KMOD_GUI)) || sc == SDL_SCANCODE_F11) {
         if (down && !repeat) {
             set_fullscreen(!g_fullscreen);
             joyride_cfg.fullscreen = g_fullscreen;
@@ -1410,6 +1683,50 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
             if (joyride_overlay_open()) joyride_screen_refresh();
         }
         return;
+    }
+    if (sc == SDL_SCANCODE_F4 && down && !repeat) {
+        joyride_cfg.crt = (joyride_cfg.crt + 1) % JOYRIDE_CRT_COUNT;
+        joyride_config_save();
+        joyride_toast("Display / CRT: %s", joyride_crt_label(joyride_cfg.crt));
+        joyride_screen_refresh();
+        return;
+    }
+    if (sc == SDL_SCANCODE_F5 && down && !repeat && !joyride_overlay_open()) {
+        joyride_quicksave_trigger();
+        joyride_screen_refresh();
+        return;
+    }
+    if (sc == SDL_SCANCODE_F9 && down && !repeat && !joyride_overlay_open()) {
+        joyride_guidance_recall();
+        joyride_screen_refresh();
+        return;
+    }
+    if (joyride_map_open() && !joyride_overlay_open()) {
+        if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_M) {
+            if (down && !repeat) { joyride_map_toggle(); joyride_screen_refresh(); }
+            return;
+        }
+        if (sc == SDL_SCANCODE_EQUALS || sc == SDL_SCANCODE_KP_PLUS) {
+            if (down) { joyride_map_control(0.0f, 0.0f, +0.22f, 0); joyride_screen_refresh(); }
+            return;
+        }
+        if (sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS) {
+            if (down) { joyride_map_control(0.0f, 0.0f, -0.22f, 0); joyride_screen_refresh(); }
+            return;
+        }
+        if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT) {
+            if (down) {
+                float dx = sc == SDL_SCANCODE_RIGHT ? 0.10f : sc == SDL_SCANCODE_LEFT ? -0.10f : 0.0f;
+                float dy = sc == SDL_SCANCODE_DOWN  ? 0.10f : sc == SDL_SCANCODE_UP   ? -0.10f : 0.0f;
+                joyride_map_control(dx, dy, 0.0f, 0);
+                joyride_screen_refresh();
+            }
+            return;
+        }
+        if (sc == SDL_SCANCODE_SPACE || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_R) {
+            if (down && !repeat) { joyride_map_control(0.0f, 0.0f, 0.0f, 1); joyride_screen_refresh(); }
+            return;
+        }
     }
     if (joyride_game != 1) {                             /* GTA2: F1 is joyride's settings, M the map, + and - its zoom; the rest, the game's */
         if (sc == SDL_SCANCODE_F1 && joyride_overlay_key((int)sc, down, repeat)) return;
@@ -1491,7 +1808,11 @@ void hle_screen_pump(void) {
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
             float y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-            if (y != 0) hle_input_wheel((int)(y * 120));
+            if (joyride_map_open() && !joyride_overlay_open()) {
+                if (y != 0) joyride_map_wheel(y);
+            } else if (y != 0) {
+                hle_input_wheel((int)(y * 120));
+            }
             break;
         }
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -1501,6 +1822,7 @@ void hle_screen_pump(void) {
         default: break;
         }
     }
+    joyride_osk_pump();
     joyride_pad_poll();                                  /* the pad in menus, L3+R3; GTA2's in play (pad.c) */
     if (hle_screen_poll_hook) hle_screen_poll_hook();
     present(0);
@@ -1514,9 +1836,15 @@ void hle_screen_pump(void) {
  * 20 frames a second. Another driver only if there is no Vulkan. */
 static SDL_GPUDevice *gpu_device(void) {
     int debug = getenv("JOYRIDE_GPU_DEBUG") != NULL;
+#ifdef __APPLE__
+    /* Apple Silicon macOS: go straight to native Metal with embedded MSL shaders */
+    SDL_GPUDevice *d = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, debug, "metal");
+    if (!d) d = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, debug, NULL);
+#else
     const SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL;
     SDL_GPUDevice *d = SDL_CreateGPUDevice(formats, debug, "vulkan");
     if (!d) d = SDL_CreateGPUDevice(formats, debug, NULL);
+#endif
     if (d) fprintf(stderr, "[screen] GPU: %s\n", SDL_GetGPUDeviceDriver(d));
     return d;
 }

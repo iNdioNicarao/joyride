@@ -66,6 +66,13 @@ if(WIN32)
     # instead, selectany when initialised and common when not, in the game
     # and the runtime alike
     set(JOYRIDE_ONCE_FLAGS -Dweak=selectany -fcommon)
+elseif(APPLE)
+    # Apple Clang defaults to -fno-common; keep tentative weak globals coalesced
+    # across the lifted game files and runtime on Mach-O, and tune specifically
+    # for Apple M1 (arm64).
+    set(JOYRIDE_ONCE_FLAGS -fcommon)
+    set(JOYRIDE_M1_RT_FLAGS -O3 -mcpu=apple-m1 -flto=thin)
+    set(JOYRIDE_M1_GEN_FLAGS -O2 -mcpu=apple-m1)
 endif()
 
 # --- the lifted game: huge, machine-made; build it fast and quietly ---------
@@ -74,8 +81,13 @@ if(NOT JOYRIDE_RUNTIME_ONLY)
     add_library(joyride_gen OBJECT ${JOYRIDE_GEN_SOURCES})
     target_include_directories(joyride_gen PRIVATE "${PCRECOMP}/runtime/recomp32" "${JOYRIDE_GEN_DIR}")
     target_compile_definitions(joyride_gen PRIVATE ${JOYRIDE_DEFS})
-    target_compile_options(joyride_gen PRIVATE -O1 -w "SHELL:-include ${JOYRIDE_GEN_DIR}/recomp_funcs.h"
-        "SHELL:-include ${CMAKE_SOURCE_DIR}/src/hle/texfilter_inline.h")   # the filter's per-pixel part, inlined
+    if(APPLE)
+        target_compile_options(joyride_gen PRIVATE ${JOYRIDE_M1_GEN_FLAGS} -w "SHELL:-include ${JOYRIDE_GEN_DIR}/recomp_funcs.h"
+            "SHELL:-include ${CMAKE_SOURCE_DIR}/src/hle/texfilter_inline.h")
+    else()
+        target_compile_options(joyride_gen PRIVATE -O1 -w "SHELL:-include ${JOYRIDE_GEN_DIR}/recomp_funcs.h"
+            "SHELL:-include ${CMAKE_SOURCE_DIR}/src/hle/texfilter_inline.h")   # the filter's per-pixel part, inlined
+    endif()
     target_compile_options(joyride_gen PRIVATE ${JOYRIDE_ONCE_FLAGS})
 endif()
 
@@ -83,7 +95,7 @@ endif()
 # SDL2: screen.c and present.c are replaced by joyride's SDL3/SDL_GPU screen,
 # gdidc.c and dsound.c by SDL3 ports of themselves (src/platform/).
 file(GLOB WIN32HLE_SOURCES "${PCRECOMP}/runtime/win32hle/*.c")
-list(FILTER WIN32HLE_SOURCES EXCLUDE REGEX "(_selftest|/screen|/present|/gdidc|/dsound)\\.c$")
+list(FILTER WIN32HLE_SOURCES EXCLUDE REGEX "(_selftest|/screen|/present|/gdidc|/dsound|/hle_path)\\.c$")
 if(WIN32)
     # joyride on Windows (cmake/mingw-w64.cmake): what the runtime takes from
     # POSIX, kept here (src/compat/win/); no guest Winsock (GTA's network play
@@ -108,7 +120,8 @@ endif()
 add_library(win32hle STATIC ${WIN32HLE_SOURCES}
     src/platform/screen_sdl3.c
     src/platform/gdidc_sdl3.c
-    src/platform/dsound_sdl3.c)
+    src/platform/dsound_sdl3.c
+    src/platform/hle_path_joyride.c)
 target_include_directories(win32hle PRIVATE src/hle)
 if(WIN32)
     target_sources(win32hle PRIVATE src/compat/win/wsock32_none.c)
@@ -124,7 +137,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_D
 target_include_directories(win32hle PRIVATE "${CMAKE_BINARY_DIR}/icon")
 target_include_directories(win32hle PUBLIC "${PCRECOMP}/runtime/win32hle" "${PCRECOMP}/runtime/recomp32")
 target_compile_definitions(win32hle PUBLIC ${JOYRIDE_DEFS})
-target_compile_options(win32hle PRIVATE -w)
+target_compile_options(win32hle PRIVATE -w ${JOYRIDE_ONCE_FLAGS} ${JOYRIDE_M1_RT_FLAGS})
 target_link_libraries(win32hle PUBLIC SDL3::SDL3 SDL3_ttf::SDL3_ttf Threads::Threads m)
 # GTA2's intro is a Bink movie: win32hle's bink.c plays it on ffmpeg (with
 # libswresample for its sound). GTA1's Smacker is joyride's own (smack.c).
@@ -138,8 +151,12 @@ if(JOYRIDE_WITH_FFMPEG)
     endif()
 endif()
 
-# --- shaders: GLSL -> SPIR-V at build time (glslc, from shaderc), embedded
-# as C arrays. Without glslc the texture filter runs on the CPU only.
+# --- shaders: on Apple Silicon macOS we embed native Metal Shading Language
+# (src/platform/shaders_msl.h) directly for SDL_GPU's Metal backend; elsewhere
+# GLSL -> SPIR-V at build time (glslc, from shaderc).
+if(APPLE)
+    target_compile_definitions(win32hle PRIVATE JOYRIDE_GPU_FILTER)
+else()
 find_program(GLSLC glslc)
 set(JOYRIDE_PREBUILT_SHADERS "" CACHE PATH "The shaders as C headers, compiled elsewhere (where there is no glslc)")
 if(GLSLC)
@@ -167,6 +184,7 @@ elseif(JOYRIDE_PREBUILT_SHADERS)
 else()
     message(STATUS "glslc not found: texture filtering on the CPU only")
 endif()
+endif()
 
 # --- joyride itself: its runtime, then the game linked to it ------------------
 add_library(joyride_runtime STATIC
@@ -191,9 +209,12 @@ add_library(joyride_runtime STATIC
     src/platform/debug.c
     src/platform/backdrop.c
     src/platform/driveby.c
-    src/platform/savegame.c)
-target_include_directories(joyride_runtime PRIVATE src/hle)
-if(JOYRIDE_SHADER_DIR)                                   # d3d_sdlgpu.c's shaders
+    src/platform/savegame.c
+    src/platform/guidance.c)
+target_include_directories(joyride_runtime PRIVATE src/hle src/platform)
+if(APPLE)
+    target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_GPU_FILTER)
+elseif(JOYRIDE_SHADER_DIR)                               # d3d_sdlgpu.c's shaders
     target_include_directories(joyride_runtime PRIVATE "${JOYRIDE_SHADER_DIR}")
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_GPU_FILTER)
     if(TARGET joyride_shaders)
@@ -203,7 +224,11 @@ endif()
 if(JOYRIDE_RELEASE)
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_RELEASE)
 endif()
-target_compile_options(joyride_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation)
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(joyride_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation)
+else()
+    target_compile_options(joyride_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter ${JOYRIDE_ONCE_FLAGS} ${JOYRIDE_M1_RT_FLAGS})
+endif()
 target_link_libraries(joyride_runtime PUBLIC win32hle)
 if(JOYRIDE_WITH_FFMPEG)
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_WITH_FFMPEG)
@@ -213,6 +238,9 @@ if(NOT JOYRIDE_RUNTIME_ONLY)
     add_executable(joyride $<TARGET_OBJECTS:joyride_gen> $<$<BOOL:${WIN32}>:$<TARGET_OBJECTS:joyride_icon>>)
     set_target_properties(joyride PROPERTIES LINKER_LANGUAGE C)
     target_link_libraries(joyride PRIVATE joyride_runtime)
+    if(APPLE)
+        target_link_options(joyride PRIVATE -flto=thin)
+    endif()
     if(WIN32)
         add_dependencies(joyride joyride_manifest)
         target_link_options(joyride PRIVATE -B${JOYRIDE_MANIFEST_DIR}/)

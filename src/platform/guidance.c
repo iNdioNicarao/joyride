@@ -1,0 +1,848 @@
+/*
+ * guidance.c - Mission guidance, persistent briefing log, prominent target
+ * beacons & distance badges, interactive map HUD bar, soft aim-assist,
+ * shared quick-save, and front-end On-Screen Controller Keyboard (OSK).
+ *
+ * Works across Grand Theft Auto (1997), London 1969, London 1961, and GTA 2.
+ */
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <SDL3/SDL.h>
+
+#include "win32hle.h"
+#include "joyride_hle.h"
+
+/* ---- helpers ------------------------------------------------------------- */
+
+static int valid_guest_ptr(uint32_t va) {
+    return va >= 0x10000u && va < 0x7F000000u;
+}
+
+static float wrap_pi(float a) {
+    const float pi = 3.14159265359f;
+    while (a > pi) a -= 2.0f * pi;
+    while (a < -pi) a += 2.0f * pi;
+    return a;
+}
+
+static void clean_text(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    int sp = 1;
+    for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+        /* Strip GTA2 ~r~/~y~/~b~/~g~/~w~ color tags */
+        if (in[i] == '~' && in[i + 1] && in[i + 2] == '~') { i += 2; continue; }
+        unsigned char c = (unsigned char)in[i];
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!sp) out[j++] = ' ', sp = 1;
+        } else if (c >= 0x20 && c <= 0x7E) {
+            out[j++] = (char)c;
+            sp = 0;
+        }
+    }
+    while (j > 0 && out[j - 1] == ' ') j--;
+    out[j] = 0;
+}
+
+static void read_guest_cstr(uint32_t va, char *out, size_t cap) {
+    out[0] = 0;
+    if (!valid_guest_ptr(va) || cap < 2) return;
+    char raw[320];
+    size_t i = 0;
+    for (; i + 1 < sizeof raw; i++) {
+        uint8_t c = MEM8(va + (uint32_t)i);
+        if (!c) break;
+        raw[i] = (char)c;
+    }
+    raw[i] = 0;
+    clean_text(raw, out, cap);
+}
+
+static void read_guest_utf16(uint32_t va, char *out, size_t cap) {
+    out[0] = 0;
+    if (!valid_guest_ptr(va) || cap < 2) return;
+    char raw[320];
+    size_t i = 0;
+    for (; i + 1 < sizeof raw; i++) {
+        uint16_t u = MEM16(va + (uint32_t)(i * 2u));
+        if (!u) break;
+        raw[i] = (u >= 0x20u && u <= 0x7Eu) ? (char)u : (u == '\n' || u == '\r' || u == '\t' ? ' ' : '?');
+    }
+    raw[i] = 0;
+    clean_text(raw, out, cap);
+}
+
+/* ---- persistent mission briefing / pager history log --------------------- */
+
+#define MAX_BRIEFS 5
+static char g_briefs[MAX_BRIEFS][240];
+static int g_nbriefs;
+static uint64_t g_recall_until_ms;
+static uint64_t g_boost_until_ms;
+
+static void brief_push(const char *txt) {
+    if (!txt || strlen(txt) < 4) return;
+    if (g_nbriefs > 0 && !strcmp(g_briefs[0], txt)) return;
+    if (g_nbriefs > 1 && !strcmp(g_briefs[1], txt)) return;
+    int top = g_nbriefs < MAX_BRIEFS ? g_nbriefs : MAX_BRIEFS - 1;
+    for (int i = top; i > 0; i--) memcpy(g_briefs[i], g_briefs[i - 1], sizeof g_briefs[0]);
+    snprintf(g_briefs[0], sizeof g_briefs[0], "%s", txt);
+    if (g_nbriefs < MAX_BRIEFS) g_nbriefs++;
+}
+
+int joyride_guidance_brief_count(void) { return g_nbriefs; }
+const char *joyride_guidance_brief(int idx) {
+    return (idx >= 0 && idx < g_nbriefs) ? g_briefs[idx] : NULL;
+}
+
+void joyride_guidance_recall(void) {
+    uint64_t now = SDL_GetTicks();
+    g_boost_until_ms = now + 3200u;
+    if (g_nbriefs > 0) {
+        g_recall_until_ms = now + 5200u;
+    } else {
+        joyride_toast("Objective beacons pulsed (no brief yet)");
+    }
+}
+
+float joyride_guidance_pulse_boost(void) {
+    uint64_t now = SDL_GetTicks();
+    if (now >= g_boost_until_ms) return 0.0f;
+    uint64_t left = g_boost_until_ms - now;
+    return left < 600u ? (float)left / 600.0f : 1.0f;
+}
+
+/* ---- per-step guidance polling (briefings + speed auto-zoom) ------------- */
+
+void joyride_guidance_step(void) {
+    static uint64_t last_ms;
+    uint64_t now = SDL_GetTicks();
+    if (now - last_ms < 30u) return;        /* throttle to ~30 Hz whether called by pad or presenter */
+    last_ms = now;
+
+    if (joyride_game == 2) {
+        uint32_t hud = MEM32(0x672F40u);
+        if (valid_guest_ptr(hud)) {
+            char buf[240];
+            if (MEM32(hud + 0xE4u + 0x6F8u) != 0) {
+                read_guest_utf16(hud + 0xE4u, buf, sizeof buf);
+                brief_push(buf);
+            }
+            if (MEM8(hud + 0x4Cu) != 0) {
+                read_guest_utf16(hud + 0x4Cu + 2u, buf, sizeof buf);
+                brief_push(buf);
+            }
+        }
+        /* GTA2 speed-adaptive auto-zoom */
+        static uint32_t prev_step2;
+        static float prev_x2, prev_y2;
+        static int have_pos2;
+        uint32_t step = MEM32(0x5E5BF8u);
+        if (step != prev_step2) {
+            uint32_t dsteps = step - prev_step2;
+            prev_step2 = step;
+            uint32_t pl = joyride_gta2_player();
+            uint32_t ped = valid_guest_ptr(pl) ? MEM32(pl + 0x168u) : 0;
+            uint32_t spr = valid_guest_ptr(ped) ? MEM32(ped + 0x80u) : 0;
+            int on_foot = valid_guest_ptr(spr) && MEM32(spr + 8u) == ped;
+            uint32_t cam = MEM32(0x5E3CC4u);
+            if (on_foot || !valid_guest_ptr(cam)) {
+                joyride_autozoom_step_speed(0.0f);
+                have_pos2 = 0;
+            } else {
+                float cx = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
+                float cy = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
+                if (have_pos2 && dsteps > 0 && dsteps <= 6) {
+                    float dist = hypotf(cx - prev_x2, cy - prev_y2) / (float)dsteps;
+                    if (dist < 2.5f) {
+                        float norm = (dist - 0.06f) / 0.30f;
+                        joyride_autozoom_step_speed(norm);
+                    }
+                }
+                prev_x2 = cx, prev_y2 = cy, have_pos2 = 1;
+            }
+        }
+        return;
+    }
+
+    /* GTA 1 / London 1969 / London 1961 */
+    char buf[240];
+    if (MEM8(0x77E7A4u) != 0) {
+        char combined[240] = "", part[120];
+        static const uint32_t k_sub_ptrs[3] = { 0x77EC70u, 0x77EC78u, 0x77EC7Cu };
+        for (int i = 0; i < 3; i++) {
+            uint32_t tp = MEM32(k_sub_ptrs[i]);
+            if (valid_guest_ptr(tp)) {
+                read_guest_cstr(tp, part, sizeof part);
+                if (part[0]) {
+                    size_t cur = strlen(combined);
+                    snprintf(combined + cur, sizeof combined - cur, "%s%s", cur ? " " : "", part);
+                }
+            }
+        }
+        if (combined[0]) brief_push(combined);
+    }
+    if (MEM8(0x784740u) != 0) {
+        read_guest_cstr(0x784868u, buf, sizeof buf);
+        if (buf[0]) brief_push(buf);
+    }
+    if (MEM8(0x7846B8u) != 0) {
+        uint32_t hp = MEM32(0x77ED3Cu);
+        if (valid_guest_ptr(hp)) {
+            read_guest_cstr(hp, buf, sizeof buf);
+            if (buf[0]) brief_push(buf);
+        }
+    }
+
+    /* GTA 1 speed-adaptive auto-zoom */
+    static uint32_t prev_car_id = 0xFFFFFFFFu;
+    static float prev_cx1, prev_cy1;
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2;
+    if (on_foot) {
+        joyride_autozoom_step_speed(0.0f);
+        prev_car_id = 0xFFFFFFFFu;
+    } else {
+        uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+        uint32_t car = 0x4BE248u + cid * 688u;
+        float cx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        float cy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+        if (cid == prev_car_id) {
+            float dist = hypotf(cx - prev_cx1, cy - prev_cy1);
+            if (dist < 220.0f) {
+                float norm = (dist - 2.5f) / 15.0f;
+                joyride_autozoom_step_speed(norm);
+            }
+        }
+        prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
+    }
+}
+
+/* ---- shared quick-save trigger (F5, Share hold, Options+R1) -------------- */
+
+void joyride_quicksave_trigger(void) {
+    if (joyride_game == 2) {
+        joyride_toast("GTA 2 saves at churches (Jesus Saves)");
+        return;
+    }
+    if (!joyride_savegame_can_save()) {
+        joyride_toast("Quick-Save unavailable here");
+        return;
+    }
+    if (joyride_savegame_mission_secs() >= 0) {
+        joyride_toast("In mission: press Options/Esc to save");
+        return;
+    }
+    char msg[160] = "";
+    joyride_savegame_save(msg, sizeof msg);
+    joyride_toast("%s", msg[0] ? msg : "Game saved");
+}
+
+/* ---- soft on-foot aim-assist (+/-15 deg cone, single-player only) -------- */
+
+float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad) {
+    if (!joyride_cfg.aimassist || joyride_net_driveby() >= 0) return stick_angle_rad;
+    float pl_uv[2], obj_uv[8][2];
+    int nobj = joyride_map_dots(pl_uv, obj_uv, 8);
+    float best_score = 1e9f, best_err = 0.0f;
+    int found = 0;
+    const float max_cone = 0.261799f;       /* 15 degrees */
+    for (uint32_t id = 0; id < 200u; id++) {
+        if (id == (player_ped_id & 0xFFFFu)) continue;
+        uint32_t ped = 0x7284E0u + id * 256u;
+        if (MEM8(ped + 0x1Cu) != 1u) continue;
+        if (MEM8(ped + 0x49u) == 0u) continue;
+        if ((int16_t)MEM16(ped + 0x86u) >= 0) continue;
+        uint32_t pst = MEM32(ped + 0x70u);
+        if (pst == 0xCu || pst == 0x17u) continue;
+        float tx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        float ty = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        float dx = tx - (float)px / 65536.0f;
+        float dy = ty - (float)py / 65536.0f;
+        float d = hypotf(dx, dy);
+        if (d < 16.0f || d > 540.0f) continue;
+        float err = wrap_pi(atan2f(dx, dy) - stick_angle_rad);
+        if (fabsf(err) > max_cone) continue;
+        float score = fabsf(err) * (1.0f + d / 420.0f);
+        for (int o = 0; o < nobj; o++) {
+            float ox = obj_uv[o][0] * 16384.0f, oy = obj_uv[o][1] * 16384.0f;
+            if (hypotf(tx - ox, ty - oy) < 96.0f) { score *= 0.45f; break; }
+        }
+        if (score < best_score) best_score = score, best_err = err, found = 1;
+    }
+    return found ? (stick_angle_rad + best_err * 0.85f) : stick_angle_rad;
+}
+
+typedef struct { uint32_t sp, step; int32_t x, y; } gta2_ped_rec;
+#define MAX_GTA2_PEDS 64
+static gta2_ped_rec g_gta2_peds[MAX_GTA2_PEDS];
+static int g_ngta2_peds;
+static uint32_t g_gta2_ped_step;
+
+void joyride_gta2_record_ped_sprite(uint32_t sp, uint32_t step) {
+    if (!valid_guest_ptr(sp)) return;
+    if (MEM32(sp + 0x30u) != 3u) return;    /* pedestrian sprite type */
+    uint32_t p = MEM32(sp + 8u);
+    if (!valid_guest_ptr(p) || MEM32(p + 0x80u) != sp) return;
+    uint32_t st = MEM32(p + 0x84u);
+    if (st == 0x3Bu || st == 0x3Cu) return; /* dead / dying */
+    if (step != g_gta2_ped_step) {
+        g_gta2_ped_step = step;
+        g_ngta2_peds = 0;
+    }
+    int32_t x = (int32_t)MEM32(sp + 0x14u), y = (int32_t)MEM32(sp + 0x18u);
+    for (int i = 0; i < g_ngta2_peds; i++) {
+        if (g_gta2_peds[i].sp == sp) {
+            g_gta2_peds[i].x = x, g_gta2_peds[i].y = y, g_gta2_peds[i].step = step;
+            return;
+        }
+    }
+    if (g_ngta2_peds < MAX_GTA2_PEDS) {
+        g_gta2_peds[g_ngta2_peds++] = (gta2_ped_rec){ sp, step, x, y };
+    }
+}
+
+float joyride_aim_assist_gta2(uint32_t player_spr, int32_t px, int32_t py, float stick_angle_rad) {
+    if (!joyride_cfg.aimassist || MEM32(0x673E2Cu) != 0) return stick_angle_rad;
+    uint32_t cur_step = MEM32(0x5E5BF8u);
+    if (cur_step > g_gta2_ped_step + 4u) return stick_angle_rad;
+    float pl_uv[2], obj_uv[8][2];
+    int nobj = joyride_map_dots(pl_uv, obj_uv, 8);
+    float best_score = 1e9f, best_err = 0.0f;
+    int found = 0;
+    const float max_cone = 0.261799f;       /* 15 degrees */
+    for (int i = 0; i < g_ngta2_peds; i++) {
+        if (g_gta2_peds[i].sp == player_spr) continue;
+        float tx = (float)g_gta2_peds[i].x / 16384.0f;
+        float ty = (float)g_gta2_peds[i].y / 16384.0f;
+        float dx = tx - (float)px / 16384.0f;
+        float dy = ty - (float)py / 16384.0f;
+        float d = hypotf(dx, dy);
+        if (d < 0.35f || d > 8.5f) continue;
+        float err = wrap_pi(atan2f(dx, dy) - stick_angle_rad);
+        if (fabsf(err) > max_cone) continue;
+        float score = fabsf(err) * (1.0f + d / 6.0f);
+        for (int o = 0; o < nobj; o++) {
+            float ox = obj_uv[o][0] * 256.0f, oy = obj_uv[o][1] * 256.0f;
+            if (hypotf(tx - ox, ty - oy) < 1.8f) { score *= 0.45f; break; }
+        }
+        if (score < best_score) best_score = score, best_err = err, found = 1;
+    }
+    return found ? (stick_angle_rad + best_err * 0.85f) : stick_angle_rad;
+}
+
+/* ---- front-end On-Screen Controller Keyboard (OSK) ----------------------- */
+
+#define OSK_ROWS 4
+#define OSK_COLS 10
+typedef struct { const char *lbl; SDL_Scancode sc; int special; } osk_key_t;
+static const osk_key_t k_osk[OSK_ROWS][OSK_COLS] = {
+    { {"1", SDL_SCANCODE_1, 0}, {"2", SDL_SCANCODE_2, 0}, {"3", SDL_SCANCODE_3, 0}, {"4", SDL_SCANCODE_4, 0}, {"5", SDL_SCANCODE_5, 0},
+      {"6", SDL_SCANCODE_6, 0}, {"7", SDL_SCANCODE_7, 0}, {"8", SDL_SCANCODE_8, 0}, {"9", SDL_SCANCODE_9, 0}, {"0", SDL_SCANCODE_0, 0} },
+    { {"Q", SDL_SCANCODE_Q, 0}, {"W", SDL_SCANCODE_W, 0}, {"E", SDL_SCANCODE_E, 0}, {"R", SDL_SCANCODE_R, 0}, {"T", SDL_SCANCODE_T, 0},
+      {"Y", SDL_SCANCODE_Y, 0}, {"U", SDL_SCANCODE_U, 0}, {"I", SDL_SCANCODE_I, 0}, {"O", SDL_SCANCODE_O, 0}, {"P", SDL_SCANCODE_P, 0} },
+    { {"A", SDL_SCANCODE_A, 0}, {"S", SDL_SCANCODE_S, 0}, {"D", SDL_SCANCODE_D, 0}, {"F", SDL_SCANCODE_F, 0}, {"G", SDL_SCANCODE_G, 0},
+      {"H", SDL_SCANCODE_H, 0}, {"J", SDL_SCANCODE_J, 0}, {"K", SDL_SCANCODE_K, 0}, {"L", SDL_SCANCODE_L, 0}, {"-", SDL_SCANCODE_MINUS, 0} },
+    { {"Z", SDL_SCANCODE_Z, 0}, {"X", SDL_SCANCODE_X, 0}, {"C", SDL_SCANCODE_C, 0}, {"V", SDL_SCANCODE_V, 0}, {"B", SDL_SCANCODE_B, 0},
+      {"N", SDL_SCANCODE_N, 0}, {"M", SDL_SCANCODE_M, 0}, {"SPC", SDL_SCANCODE_SPACE, 0}, {"DEL", SDL_SCANCODE_BACKSPACE, 0}, {"OK", SDL_SCANCODE_RETURN, 1} },
+};
+
+static int g_osk_open, g_osk_row = 1, g_osk_col = 0;
+static int g_osk_held_sc;
+static uint64_t g_osk_release_ms;
+static uint64_t g_osk_repeat_ms;
+static int g_osk_last_dir = -1;
+
+static void osk_send_scancode(SDL_Scancode sc) {
+    if (g_osk_held_sc) joyride_screen_key(g_osk_held_sc, 0);
+    g_osk_held_sc = (int)sc;
+    g_osk_release_ms = SDL_GetTicks() + 85u;     /* held 85 ms so both WM_KEYDOWN and DirectInput8 polls register it */
+    joyride_screen_key((int)sc, 1);
+}
+
+int joyride_osk_open(void) { return g_osk_open; }
+void joyride_osk_close(void) {
+    if (!g_osk_open) return;
+    g_osk_open = 0;
+    g_osk_last_dir = -1;
+    joyride_screen_refresh();
+}
+void joyride_osk_toggle(void) {
+    g_osk_open = !g_osk_open;
+    g_osk_last_dir = -1;
+    joyride_screen_refresh();
+}
+void joyride_osk_backspace(void) {
+    osk_send_scancode(SDL_SCANCODE_BACKSPACE);
+}
+void joyride_osk_pump(void) {
+    if (g_osk_held_sc && SDL_GetTicks() >= g_osk_release_ms) {
+        int sc = g_osk_held_sc;
+        g_osk_held_sc = 0;
+        joyride_screen_key(sc, 0);
+    }
+}
+
+int joyride_osk_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
+    if (!g_osk_open) return 0;
+    uint64_t now = SDL_GetTicks();
+    int dir = -1;
+    if (buttons & (1u << SDL_GAMEPAD_BUTTON_DPAD_UP)) dir = 0;
+    else if (buttons & (1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN)) dir = 1;
+    else if (buttons & (1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT)) dir = 2;
+    else if (buttons & (1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) dir = 3;
+    else if (hypotf(lx, ly) > 0.55f) dir = fabsf(ly) >= fabsf(lx) ? (ly < 0 ? 0 : 1) : (lx < 0 ? 2 : 3);
+
+    int moved = 0;
+    if (dir != g_osk_last_dir) {
+        g_osk_last_dir = dir;
+        if (dir >= 0) { moved = 1; g_osk_repeat_ms = now + 320u; }
+    } else if (dir >= 0 && now >= g_osk_repeat_ms) {
+        moved = 1;
+        g_osk_repeat_ms = now + 110u;
+    }
+    if (moved) {
+        if (dir == 0) g_osk_row = (g_osk_row + OSK_ROWS - 1) % OSK_ROWS;
+        else if (dir == 1) g_osk_row = (g_osk_row + 1) % OSK_ROWS;
+        else if (dir == 2) g_osk_col = (g_osk_col + OSK_COLS - 1) % OSK_COLS;
+        else if (dir == 3) g_osk_col = (g_osk_col + 1) % OSK_COLS;
+        joyride_screen_refresh();
+    }
+    if (pressed & (1u << SDL_GAMEPAD_BUTTON_SOUTH)) {
+        const osk_key_t *k = &k_osk[g_osk_row][g_osk_col];
+        osk_send_scancode(k->sc);
+        if (k->special == 1) joyride_osk_close();
+        else joyride_screen_refresh();
+    } else if (pressed & (1u << SDL_GAMEPAD_BUTTON_WEST)) {
+        osk_send_scancode(SDL_SCANCODE_BACKSPACE);
+        joyride_screen_refresh();
+    } else if (pressed & (1u << SDL_GAMEPAD_BUTTON_START)) {
+        osk_send_scancode(SDL_SCANCODE_RETURN);
+        joyride_osk_close();
+    } else if (pressed & ((1u << SDL_GAMEPAD_BUTTON_EAST) | (1u << SDL_GAMEPAD_BUTTON_NORTH))) {
+        joyride_osk_close();
+    }
+    return 1;
+}
+
+/* ---- full-frame HUD overlay drawing (beacons, map HUD, recall, OSK, toast) */
+
+static int project_objective(const float obj_uv[2], int w, int h, float *vx_out, float *vy_out) {
+    if (joyride_game == 2) {
+        uint32_t cam = MEM32(0x5E3CC4u);
+        if (!valid_guest_ptr(cam)) return 0;
+        float cx = (float)(int32_t)MEM32(cam + 0x70u);
+        float cy = (float)(int32_t)MEM32(cam + 0x74u);
+        if (cx <= 1.0f || cy <= 1.0f) return 0;
+        float cam_x = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
+        float cam_y = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
+        float cam_h = (float)(int32_t)MEM32(cam + 0xA0u) / 16384.0f;
+        float cam_s = (float)(int32_t)MEM32(cam + 0x60u) / 16384.0f;
+        float t = joyride_gta2_zoom_t(cam);
+        float denom = 6.0f + cam_h;
+        if (denom < 0.5f) denom = 0.5f;
+        float ppb = cam_s * t / denom;
+        float gx = cx + (obj_uv[0] * 256.0f - cam_x) * ppb;
+        float gy = cy + (obj_uv[1] * 256.0f - cam_y) * ppb;
+        *vx_out = gx * (float)w / (2.0f * cx);
+        *vy_out = gy * (float)h / (2.0f * cy);
+        return 1;
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    float vcx = (float)(int32_t)MEM32(rec + 0u);
+    float vcy = (float)(int32_t)MEM32(rec + 4u);
+    float vw  = (float)(int32_t)MEM32(rec + 8u);
+    float vh  = (float)(int32_t)MEM32(rec + 0xCu);
+    if (vw <= 1.0f || vh <= 1.0f) return 0;
+    float cam_z = (float)(int32_t)joyride_zoom_height(MEM32(rec + 0x18u)) + 320.0f;
+    if (cam_z < 16.0f) cam_z = 16.0f;
+    float cam_x = (float)(int32_t)MEM32(rec + 0x1Cu);
+    float cam_y = (float)(int32_t)MEM32(rec + 0x20u);
+    float cam_s = (float)(int32_t)MEM32(rec + 0x24u);
+    float wx = obj_uv[0] * 16384.0f, wy = obj_uv[1] * 16384.0f;
+    float gx = vcx + (wx - cam_x) * cam_s / cam_z;
+    float gy = vcy + (wy - cam_y) * cam_s / cam_z;
+    *vx_out = gx * (float)w / vw;
+    *vy_out = gy * (float)h / vh;
+    return 1;
+}
+
+static void draw_thick_line(SDL_Renderer *r, float x0, float y0, float x1, float y1) {
+    SDL_RenderLine(r, x0, y0, x1, y1);
+    SDL_RenderLine(r, x0 + 1.0f, y0, x1 + 1.0f, y1);
+    SDL_RenderLine(r, x0, y0 + 1.0f, x1, y1 + 1.0f);
+}
+
+static void draw_pill(SDL_Renderer *r, float cx, float cy, const char *txt,
+                      uint8_t br, uint8_t bg, uint8_t bb, uint8_t alpha) {
+    int len = (int)strlen(txt);
+    float pw = (float)(len * 8 + 10), ph = 14.0f;
+    SDL_FRect box = { cx - pw * 0.5f, cy - ph * 0.5f, pw, ph };
+    SDL_SetRenderDrawColor(r, 12, 12, 18, (Uint8)((220u * alpha) / 255u));
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, br, bg, bb, alpha);
+    SDL_RenderRect(r, &box);
+    SDL_SetRenderDrawColor(r, 255, 255, 255, alpha);
+    SDL_RenderDebugText(r, box.x + 5.0f, box.y + 3.0f, txt);
+}
+
+static void draw_beacons(SDL_Renderer *r, int w, int h) {
+    float pl[2] = { 0.5f, 0.5f }, obj[8][2];
+    int n = joyride_map_dots(pl, obj, 8);
+    if (n <= 0) return;
+
+    float boost = joyride_guidance_pulse_boost();
+    float now_s = (float)SDL_GetTicks() * 0.001f;
+    float pulse = 0.5f + 0.5f * sinf(now_s * (boost > 0.0f ? 13.0f : 5.5f));
+    float bounce = sinf(now_s * (boost > 0.0f ? 11.0f : 5.0f)) * 2.5f;
+
+    /* Bottom-left radar exclusion box in virtual coordinates */
+    float radar_r = joyride_cfg.radar == 2 ? (float)h * 0.27f : (joyride_cfg.radar == 1 ? (float)h * 0.20f : 0.0f);
+    float radar_lift = 0.0f;
+    if (joyride_game == 2) {
+        uint32_t hud = MEM32(0x672F40u);
+        if (valid_guest_ptr(hud) && MEM32(hud + 0xE4u + 0x6F8u) != 0) radar_lift = (float)h * 0.11f;
+    } else if (MEM8(0x784740u) != 0 || MEM8(0x77E7A4u) != 0) {
+        radar_lift = (float)h * 0.085f;
+    }
+    float radar_excl_x = radar_r > 0.0f ? (radar_r + (float)h * 0.045f + 22.0f) : 0.0f;
+    float radar_excl_y = radar_r > 0.0f ? ((float)h - radar_r - radar_lift - (float)h * 0.045f - 22.0f) : (float)h;
+
+    for (int i = 0; i < n; i++) {
+        float vx, vy;
+        if (!project_objective(obj[i], w, h, &vx, &vy)) continue;
+        float dist_m = hypotf(obj[i][0] - pl[0], obj[i][1] - pl[1]) * 256.0f * 5.0f;
+        char dbuf[20];
+        if (dist_m < 6.0f) snprintf(dbuf, sizeof dbuf, "HERE");
+        else if (dist_m >= 1000.0f) snprintf(dbuf, sizeof dbuf, "%.1fkm", dist_m * 0.001f);
+        else snprintf(dbuf, sizeof dbuf, "%dm", (int)lrintf(dist_m));
+
+        uint8_t br = 255;
+        uint8_t bg = (uint8_t)(185 + (int)(65.0f * pulse));
+        uint8_t bb = (uint8_t)(30 + (int)(55.0f * boost));
+
+        if (vx >= 22.0f && vx <= (float)w - 22.0f && vy >= 22.0f && vy <= (float)h - 22.0f) {
+            /* On-screen pulsing corner-bracket reticle + bouncing downward chevron + distance pill */
+            float rad = 11.0f + pulse * (3.0f + boost * 3.0f);
+            float arm = 5.5f;
+            float x0 = vx - rad, x1 = vx + rad, y0 = vy - rad, y1 = vy + rad;
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 210);
+            draw_thick_line(r, x0 - 1, y0 - 1, x0 + arm, y0 - 1);
+            draw_thick_line(r, x0 - 1, y0 - 1, x0 - 1, y0 + arm);
+            draw_thick_line(r, x1 + 1, y0 - 1, x1 - arm, y0 - 1);
+            draw_thick_line(r, x1 + 1, y0 - 1, x1 + 1, y0 + arm);
+            draw_thick_line(r, x0 - 1, y1 + 1, x0 + arm, y1 + 1);
+            draw_thick_line(r, x0 - 1, y1 + 1, x0 - 1, y1 - arm);
+            draw_thick_line(r, x1 + 1, y1 + 1, x1 - arm, y1 + 1);
+            draw_thick_line(r, x1 + 1, y1 + 1, x1 + 1, y1 - arm);
+
+            SDL_SetRenderDrawColor(r, br, bg, bb, 255);
+            draw_thick_line(r, x0, y0, x0 + arm, y0);
+            draw_thick_line(r, x0, y0, x0, y0 + arm);
+            draw_thick_line(r, x1, y0, x1 - arm, y0);
+            draw_thick_line(r, x1, y0, x1, y0 + arm);
+            draw_thick_line(r, x0, y1, x0 + arm, y1);
+            draw_thick_line(r, x0, y1, x0, y1 - arm);
+            draw_thick_line(r, x1, y1, x1 - arm, y1);
+            draw_thick_line(r, x1, y1, x1, y1 - arm);
+
+            /* Bouncing chevron above reticle */
+            float cy_tip = y0 - 5.0f + bounce;
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 220);
+            draw_thick_line(r, vx - 6.0f, cy_tip - 5.0f, vx, cy_tip + 1.0f);
+            draw_thick_line(r, vx + 6.0f, cy_tip - 5.0f, vx, cy_tip + 1.0f);
+            SDL_SetRenderDrawColor(r, 255, 70, 45, 255);
+            draw_thick_line(r, vx - 5.0f, cy_tip - 5.0f, vx, cy_tip);
+            draw_thick_line(r, vx + 5.0f, cy_tip - 5.0f, vx, cy_tip);
+
+            float py_lbl = y1 + 11.0f;
+            if (py_lbl > (float)h - 10.0f) py_lbl = y0 - 18.0f;
+            draw_pill(r, vx, py_lbl, dbuf, br, bg, bb, 255);
+        } else {
+            /* Off-screen edge-clamped directional beacon chevron + distance pill */
+            float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
+            float dx = vx - cx, dy = vy - cy;
+            float len = hypotf(dx, dy);
+            if (len < 1e-3f) continue;
+            float ux = dx / len, uy = dy / len;
+            float mx = (float)w * 0.5f - 28.0f, my = (float)h * 0.5f - 24.0f;
+            float tx = fabsf(ux) > 1e-4f ? mx / fabsf(ux) : 1e9f;
+            float ty = fabsf(uy) > 1e-4f ? my / fabsf(uy) : 1e9f;
+            float t = tx < ty ? tx : ty;
+            float ex = cx + ux * t, ey = cy + uy * t;
+
+            /* Keep clear of bottom-left circular radar */
+            if (radar_r > 0.0f && ex < radar_excl_x && ey > radar_excl_y) {
+                ey = radar_excl_y;
+            }
+            float tip_x = ex + ux * (9.0f + pulse * 3.0f);
+            float tip_y = ey + uy * (9.0f + pulse * 3.0f);
+            float px_perp = -uy, py_perp = ux;
+            float w1x = ex - ux * 3.5f + px_perp * 6.5f, w1y = ey - uy * 3.5f + py_perp * 6.5f;
+            float w2x = ex - ux * 3.5f - px_perp * 6.5f, w2y = ey - uy * 3.5f - py_perp * 6.5f;
+
+            /* Solid filled gold/amber arrowhead with dark outline */
+            SDL_Vertex verts[3] = {
+                { { tip_x, tip_y }, { br / 255.0f, bg / 255.0f, bb / 255.0f, 1.0f }, { 0, 0 } },
+                { { w1x,   w1y   }, { 1.0f, 0.55f, 0.08f, 1.0f },                    { 0, 0 } },
+                { { w2x,   w2y   }, { 1.0f, 0.55f, 0.08f, 1.0f },                    { 0, 0 } },
+            };
+            SDL_RenderGeometry(r, NULL, verts, 3, NULL, 0);
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 235);
+            SDL_RenderLine(r, w1x, w1y, tip_x, tip_y);
+            SDL_RenderLine(r, w2x, w2y, tip_x, tip_y);
+            SDL_RenderLine(r, w1x, w1y, w2x, w2y);
+
+            float pill_w = (float)((int)strlen(dbuf) * 8 + 10);
+            float pill_h = 14.0f;
+            float inset = pill_w * 0.5f * fabsf(ux) + pill_h * 0.5f * fabsf(uy) + 9.0f;
+            float lx = ex - ux * inset, ly = ey - uy * inset;
+            if (lx < pill_w * 0.5f + 4.0f) lx = pill_w * 0.5f + 4.0f;
+            if (lx > (float)w - pill_w * 0.5f - 4.0f) lx = (float)w - pill_w * 0.5f - 4.0f;
+            if (ly < pill_h * 0.5f + 4.0f) ly = pill_h * 0.5f + 4.0f;
+            if (ly > (float)h - pill_h * 0.5f - 4.0f) ly = (float)h - pill_h * 0.5f - 4.0f;
+            draw_pill(r, lx, ly, dbuf, br, bg, bb, 245);
+        }
+    }
+}
+
+static void draw_map_hud(SDL_Renderer *r, int w, int h) {
+    float view[3], zoom = 1.0f;
+    int follow = 1;
+    joyride_map_state(view, &follow, &zoom);
+    float pl[2] = { 0.5f, 0.5f }, obj[8][2];
+    int n = joyride_map_dots(pl, obj, 8);
+
+    char top[160];
+    if (n > 0) {
+        float dist_m = hypotf(obj[0][0] - pl[0], obj[0][1] - pl[1]) * 256.0f * 5.0f;
+        snprintf(top, sizeof top, "%s  |  Zoom %.1fx (%s)  |  Target: %dm",
+                 joyride_map_city_label(), zoom, follow ? "Follow" : "Free", (int)lrintf(dist_m));
+    } else {
+        snprintf(top, sizeof top, "%s  |  Zoom %.1fx (%s)",
+                 joyride_map_city_label(), zoom, follow ? "Follow" : "Free");
+    }
+    int tlen = (int)strlen(top);
+    float tpw = (float)(tlen * 8 + 20);
+    if (tpw > (float)(w - 16)) tpw = (float)(w - 16);
+    SDL_FRect tbox = { ((float)w - tpw) * 0.5f, 4.0f, tpw, 16.0f };
+    SDL_SetRenderDrawColor(r, 12, 12, 20, 235);
+    SDL_RenderFillRect(r, &tbox);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
+    SDL_RenderRect(r, &tbox);
+    SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+    SDL_RenderDebugText(r, tbox.x + 10.0f, tbox.y + 4.0f, top);
+
+    const char *legend = joyride_pad_is_playstation()
+        ? "L2/R2: Zoom  Stick: Pan  Cross/R3: Center  Circle/Touchpad: Close"
+        : "+/-/Wheel: Zoom  Arrows: Pan  Space: Center  M/Esc: Close";
+    const char *brief = joyride_guidance_brief(0);
+    int has_brief = brief && *brief;
+    int maxc = (w - 28) / 8;
+    if (maxc < 20) maxc = 20;
+    if (maxc > 120) maxc = 120;
+    char bline[132] = "";
+    if (has_brief) {
+        snprintf(bline, sizeof bline, "Brief: %s", brief);
+        if ((int)strlen(bline) > maxc) {
+            bline[maxc - 3] = '.', bline[maxc - 2] = '.', bline[maxc - 1] = '.', bline[maxc] = 0;
+        }
+    }
+    int l1 = (int)strlen(legend), l2 = (int)strlen(bline);
+    int longest = l1 > l2 ? l1 : l2;
+    float bpw = (float)(longest * 8 + 20);
+    if (bpw > (float)(w - 12)) bpw = (float)(w - 12);
+    float bph = has_brief ? 28.0f : 16.0f;
+    SDL_FRect bbox = { ((float)w - bpw) * 0.5f, (float)h - bph - 4.0f, bpw, bph };
+    SDL_SetRenderDrawColor(r, 12, 12, 20, 235);
+    SDL_RenderFillRect(r, &bbox);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
+    SDL_RenderRect(r, &bbox);
+    if (has_brief) {
+        SDL_SetRenderDrawColor(r, 245, 230, 175, 255);
+        SDL_RenderDebugText(r, bbox.x + 10.0f, bbox.y + 4.0f, bline);
+        SDL_SetRenderDrawColor(r, 185, 195, 210, 255);
+        SDL_RenderDebugText(r, bbox.x + 10.0f, bbox.y + 16.0f, legend);
+    } else {
+        SDL_SetRenderDrawColor(r, 205, 215, 225, 255);
+        SDL_RenderDebugText(r, bbox.x + 10.0f, bbox.y + 4.0f, legend);
+    }
+}
+
+static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
+    uint64_t now = SDL_GetTicks();
+    if (g_nbriefs <= 0 || now >= g_recall_until_ms) return;
+    uint64_t left = g_recall_until_ms - now;
+    uint8_t alpha = left < 450u ? (uint8_t)(left * 255u / 450u) : 255u;
+    int maxc = (w - 48) / 8;
+    if (maxc > 56) maxc = 56;
+    if (maxc < 20) maxc = 20;
+    char lines[4][64];
+    int nlines = 0;
+    const char *p = g_briefs[0];
+    while (*p && nlines < 4) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        int len = 0, last_sp = -1;
+        while (p[len] && len < maxc) {
+            if (p[len] == ' ') last_sp = len;
+            len++;
+        }
+        int take = (p[len] && last_sp > 0) ? last_sp : len;
+        if (take > 63) take = 63;
+        memcpy(lines[nlines], p, (size_t)take);
+        lines[nlines][take] = 0;
+        nlines++;
+        p += take;
+    }
+    if (!nlines) return;
+    int longest = 16;
+    for (int i = 0; i < nlines; i++) {
+        int l = (int)strlen(lines[i]);
+        if (l > longest) longest = l;
+    }
+    float bw = (float)(longest * 8 + 24);
+    float bh = (float)(18 + nlines * 11 + 8);
+    float by = joyride_toast_active() ? 36.0f : 12.0f;
+    if (by + bh > (float)h - 10.0f) by = 10.0f;
+    SDL_FRect box = { ((float)w - bw) * 0.5f, by, bw, bh };
+    SDL_SetRenderDrawColor(r, 14, 14, 24, (Uint8)((230u * alpha) / 255u));
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, alpha);
+    SDL_RenderRect(r, &box);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, alpha);
+    SDL_RenderDebugText(r, box.x + 12.0f, box.y + 6.0f, "MISSION BRIEFING");
+    SDL_SetRenderDrawColor(r, 248, 248, 248, alpha);
+    for (int i = 0; i < nlines; i++)
+        SDL_RenderDebugText(r, box.x + 12.0f, box.y + 19.0f + (float)(i * 11), lines[i]);
+}
+
+static void draw_osk(SDL_Renderer *r, int w, int h) {
+    if (!g_osk_open) {
+        if (joyride_pad_connected() && !joyride_movie_playing()) {
+            const char *hint = joyride_pad_is_playstation() ? "[Triangle] Keyboard" : "[Y] Keyboard";
+            float pw = (float)((int)strlen(hint) * 8 + 14);
+            SDL_FRect box = { (float)w - pw - 8.0f, (float)h - 22.0f, pw, 16.0f };
+            SDL_SetRenderDrawColor(r, 14, 14, 24, 205);
+            SDL_RenderFillRect(r, &box);
+            SDL_SetRenderDrawColor(r, 235, 200, 45, 220);
+            SDL_RenderRect(r, &box);
+            SDL_SetRenderDrawColor(r, 240, 240, 245, 235);
+            SDL_RenderDebugText(r, box.x + 7.0f, box.y + 4.0f, hint);
+        }
+        return;
+    }
+    const float cw = 28.0f, ch = 20.0f, gap = 3.0f;
+    float gw = OSK_COLS * cw + (OSK_COLS - 1) * gap;
+    float gh = OSK_ROWS * ch + (OSK_ROWS - 1) * gap;
+    const char *foot = joyride_pad_is_playstation()
+        ? "Cross: Type  Square: Del  Options: Done  Circle: Close"
+        : "A: Type  X: Del  Start: Done  B: Close";
+    float foot_w = (float)((int)strlen(foot) * 8);
+    float pw = (gw > foot_w ? gw : foot_w) + 24.0f, ph = gh + 44.0f;
+    float px = ((float)w - pw) * 0.5f;
+    float py = (float)h - ph - 14.0f;
+    if (py < 12.0f) py = 12.0f;
+
+    SDL_FRect panel = { px, py, pw, ph };
+    SDL_SetRenderDrawColor(r, 14, 15, 24, 242);
+    SDL_RenderFillRect(r, &panel);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
+    SDL_RenderRect(r, &panel);
+
+    SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
+    SDL_RenderDebugText(r, px + 12.0f, py + 7.0f, "Controller Keyboard");
+
+    float gx0 = px + (pw - gw) * 0.5f, gy0 = py + 22.0f;
+    for (int rr = 0; rr < OSK_ROWS; rr++) {
+        for (int cc = 0; cc < OSK_COLS; cc++) {
+            int sel = (rr == g_osk_row && cc == g_osk_col);
+            SDL_FRect kb = { gx0 + cc * (cw + gap), gy0 + rr * (ch + gap), cw, ch };
+            if (sel) SDL_SetRenderDrawColor(r, 235, 195, 35, 255);
+            else SDL_SetRenderDrawColor(r, 34, 38, 52, 240);
+            SDL_RenderFillRect(r, &kb);
+            SDL_SetRenderDrawColor(r, sel ? 255 : 95, sel ? 250 : 105, sel ? 180 : 130, 255);
+            SDL_RenderRect(r, &kb);
+            const char *lbl = k_osk[rr][cc].lbl;
+            int ll = (int)strlen(lbl);
+            SDL_SetRenderDrawColor(r, sel ? 14 : 245, sel ? 14 : 245, sel ? 18 : 250, 255);
+            SDL_RenderDebugText(r, kb.x + (cw - (float)(ll * 8)) * 0.5f, kb.y + 6.0f, lbl);
+        }
+    }
+    SDL_SetRenderDrawColor(r, 175, 185, 200, 255);
+    SDL_RenderDebugText(r, px + (pw - foot_w) * 0.5f, py + ph - 14.0f, foot);
+}
+
+int joyride_hud_overlay_active(int in_play) {
+    if (joyride_toast_active()) return 1;
+    if (joyride_overlay_open()) return 0;
+    if (in_play) {
+        if (joyride_map_open()) return 1;
+        if (g_nbriefs > 0 && SDL_GetTicks() < g_recall_until_ms) return 1;
+        if (joyride_cfg.guidance) {
+            float pl[2], obj[2][2];
+            if (joyride_map_dots(pl, obj, 2) > 0) return 1;
+        }
+        return 0;
+    }
+    if (g_osk_open) return 1;
+    if (joyride_pad_connected() && !joyride_movie_playing()) return 1;
+    return 0;
+}
+
+int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play) {
+    (void)src_pw; (void)src_ph;
+    if (!joyride_hud_overlay_active(in_play) || w < 160 || h < 120) return 0;
+    SDL_Surface *s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, bgra, w * 4);
+    if (!s) return 0;
+    SDL_Renderer *r = SDL_CreateSoftwareRenderer(s);
+    if (!r) { SDL_DestroySurface(s); return 0; }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+
+    if (!joyride_overlay_open()) {
+        if (in_play) {
+            if (joyride_map_open()) {
+                draw_map_hud(r, w, h);
+            } else {
+                if (joyride_cfg.guidance) draw_beacons(r, w, h);
+                draw_recall_banner(r, w, h);
+            }
+        } else {
+            draw_osk(r, w, h);
+        }
+    }
+
+    uint8_t ta = 255;
+    const char *toast = joyride_toast_text(&ta);
+    if (toast && *toast) {
+        int len = (int)strlen(toast);
+        float pw = (float)(len * 8 + 20);
+        if (pw > (float)(w - 16)) pw = (float)(w - 16);
+        SDL_FRect box = { ((float)w - pw) * 0.5f, 8.0f, pw, 20.0f };
+        SDL_SetRenderDrawColor(r, 14, 14, 22, (Uint8)((228u * ta) / 255u));
+        SDL_RenderFillRect(r, &box);
+        SDL_SetRenderDrawColor(r, 235, 200, 45, ta);
+        SDL_RenderRect(r, &box);
+        SDL_SetRenderDrawColor(r, 255, 255, 255, ta);
+        SDL_RenderDebugText(r, box.x + 10.0f, box.y + 6.0f, toast);
+    }
+
+    SDL_RenderPresent(r);
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(s);
+
+    /* Premultiply BGRA for g_ovlpipe (ONE, ONE_MINUS_SRC_ALPHA) */
+    int n = w * h;
+    for (int i = 0; i < n; i++) {
+        uint32_t p = bgra[i];
+        uint32_t a = p >> 24;
+        if (a == 0 || a == 255) continue;
+        uint32_t rb = (((p & 0x00FF00FFu) * a) >> 8) & 0x00FF00FFu;
+        uint32_t g  = (((p & 0x0000FF00u) * a) >> 8) & 0x0000FF00u;
+        bgra[i] = (a << 24) | rb | g;
+    }
+    return 1;
+}

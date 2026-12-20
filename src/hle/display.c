@@ -116,6 +116,7 @@ static const float k_zoom[] = { 0.5f, 0.625f, 0.75f, 0.875f, 1.0f, 1.25f, 1.5f, 
 #define ZOOM_DEFAULT 4
 static int g_zoom_i = ZOOM_DEFAULT;
 static float g_zoom = 1.0f;
+static float g_autozoom = 1.0f;
 
 float joyride_zoom_level(void) { return k_zoom[g_zoom_i]; }   /* GTA2's zoom reads it (gbh.c) */
 
@@ -124,11 +125,29 @@ void joyride_camera_zoom(int dir) {
     g_zoom_i += dir > 0 ? 1 : -1;
     if (g_zoom_i < 0) g_zoom_i = 0;
     if (g_zoom_i >= n) g_zoom_i = n - 1;
+    joyride_toast("Zoom: %.0f%%", k_zoom[g_zoom_i] * 100.0f);
 }
+
+void joyride_camera_zoom_reset(void) {
+    g_zoom_i = ZOOM_DEFAULT;
+    joyride_toast("Zoom: 100%% (default)");
+}
+
+void joyride_autozoom_step_speed(float speed_norm) {
+    if (speed_norm < 0.0f) speed_norm = 0.0f;
+    if (speed_norm > 1.0f) speed_norm = 1.0f;
+    float target = joyride_cfg.autozoom ? (1.0f - 0.34f * speed_norm) : 1.0f;
+    float alpha = target < g_autozoom ? 0.08f : 0.035f;        /* zoom out quickly at speed, ease back gently */
+    g_autozoom += (target - g_autozoom) * alpha;
+    if (fabsf(g_autozoom - target) < 0.002f) g_autozoom = target;
+}
+
+float joyride_autozoom_factor(void) { return joyride_cfg.autozoom ? g_autozoom : 1.0f; }
 
 uint32_t joyride_view_scale(uint32_t view_h, uint32_t zoom, uint32_t scale) {
     (void)scale;
-    float want = k_zoom[g_zoom_i];
+    float want = k_zoom[g_zoom_i] * joyride_autozoom_factor();
+    if (want < 0.45f) want = 0.45f;
     g_zoom += (want - g_zoom) * 0.3f;                  /* about a third of a second */
     if (g_zoom > want * 0.995f && g_zoom < want * 1.005f) g_zoom = want;
     int64_t s = (int64_t)((int64_t)view_h * 4 / 3) * (int32_t)zoom / 320;

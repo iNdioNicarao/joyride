@@ -87,7 +87,7 @@ def main(argv):
     for c in ('cc/joyride-cc', 'cc/joyride-cc.cmd', 'cc/bin/gcc.exe'):
         if not cc and os.path.isfile(os.path.join(rt, c)):
             cc = os.path.join(rt, c)
-    cc = cc or shutil.which('gcc')
+    cc = cc or shutil.which('clang') or shutil.which('gcc')
     if not cc:
         sys.exit('no C compiler')
     if os.sep in cc or '/' in cc:
@@ -126,7 +126,8 @@ def main(argv):
 
     # the lifted game: -O1, quietly, as CMakeLists.txt's joyride_gen (its
     # defines too: the x87 stack as the runtime has it)
-    base = [cc, '-O1', '-w', '-pipe', '-DRECOMP_MEM_BASE=0x100000000000ull', '-DRECOMP_X87_RING',
+    opt_flags = ['-O2', '-mcpu=apple-m1', '-fcommon'] if sys.platform == 'darwin' else ['-O1']
+    base = [cc, *opt_flags, '-w', '-pipe', '-DRECOMP_MEM_BASE=0x100000000000ull', '-DRECOMP_X87_RING',
             '-I', os.path.join(pcr, 'runtime', 'recomp32'), '-I', gen,
             '-include', os.path.join(gen, 'recomp_funcs.h'),
             '-include', os.path.join(ROOT, 'src', 'hle', 'texfilter_inline.h')] + how.get('cflags', [])

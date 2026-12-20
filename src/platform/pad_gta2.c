@@ -117,7 +117,9 @@ static uint32_t on_foot_modern(float lx, float ly, float rx, float ry, uint32_t 
     float fx = aim ? rx : lx, fy = aim ? ry : ly;
     uint32_t bits = 0;
     if (aim || run) {                                        /* face where the stick points, at once */
-        int h = (int)lroundf(atan2f(fx, fy) * 1440.0f / (2.0f * (float)M_PI));
+        float ang = atan2f(fx, fy);
+        if (aim) ang = joyride_aim_assist_gta2(spr, (int32_t)MEM32(spr + 0x14u), (int32_t)MEM32(spr + 0x18u), ang);
+        int h = (int)lroundf(ang * 1440.0f / (2.0f * (float)M_PI));
         g_face = (h % 1440 + 1440) % 1440;
     }
     if (g_face >= 0 && (aim || run)) MEM32(ped + 0x40) = (uint32_t)g_face, MEM32(spr) = (uint32_t)g_face;
@@ -238,6 +240,13 @@ void joyride_gta2_log_frame(void) {
 
 /* each poll in play: axes lx, ly, rx, ry, lt, rt (-1..1, 0..1), SDL's buttons */
 void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
+    static uint32_t prev_buttons;
+    static uint64_t last_map_ms, r3_down_ms, share_down_ms;
+    static int r3_fired, share_fired;
+    uint32_t released = prev_buttons & ~buttons;
+    prev_buttons = buttons;
+    uint64_t now = SDL_GetTicks();
+
     float lx = dead(ax[0], 0.15f), ly = dead(ax[1], 0.15f), rx = dead(ax[2], 0.2f), ry = dead(ax[3], 0.2f);
     uint32_t bits = 0, spr;
     uint32_t ped = character(&spr);
@@ -245,23 +254,81 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
     static uint32_t last_step;
     int new_step = step != last_step;
     last_step = step;
+    if (new_step) joyride_guidance_step();
     memcpy(g_last_ax, ax, sizeof g_last_ax), g_last_buttons = buttons;
+
+    /* Interactive City Map mode: release game controls and drive map pan/zoom */
+    if (joyride_map_open()) {
+        set_bits(0);
+        float dt = last_map_ms ? (float)(now - last_map_ms) * 0.001f : 0.016f;
+        if (dt > 0.08f) dt = 0.08f;
+        last_map_ms = now;
+        float px = fabsf(ax[2]) > fabsf(ax[0]) ? ax[2] : ax[0];
+        float py = fabsf(ax[3]) > fabsf(ax[1]) ? ax[3] : ax[1];
+        float pan_x = dead(px, 0.20f) * 0.75f * dt;
+        float pan_y = dead(py, 0.20f) * 0.75f * dt;
+        if (buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) pan_x -= 0.60f * dt;
+        if (buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) pan_x += 0.60f * dt;
+        float zdelta = (dead(ax[5], 0.08f) - dead(ax[4], 0.08f)) * 1.4f * dt;
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) zdelta += 0.22f;
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) zdelta -= 0.22f;
+        int recenter = !!(pressed & (BTN(SDL_GAMEPAD_BUTTON_SOUTH) | BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)));
+        joyride_map_control(pan_x, pan_y, zdelta, recenter);
+        if (pressed & (BTN(SDL_GAMEPAD_BUTTON_EAST) | BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD) | BTN(SDL_GAMEPAD_BUTTON_BACK)))
+            joyride_map_toggle();
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+            joyride_map_toggle();
+            joyride_pause_toggle();
+        }
+        r3_down_ms = share_down_ms = 0;
+        return;
+    }
+    last_map_ms = 0;
+
     if (!joyride_controls_modern) bits = classic(lx, ly, ax[4], ax[5]);
     else if (ped && spr) bits = on_foot_modern(lx, ly, rx, ry, ped, spr);
     else bits = driving_modern(lx, ax[4], ax[5], new_step);
     static const struct { int button, bit; } k_btn[] = {
         { SDL_GAMEPAD_BUTTON_WEST, B_ATTACK }, { SDL_GAMEPAD_BUTTON_SOUTH, B_JUMP },
         { SDL_GAMEPAD_BUTTON_NORTH, B_ENTER }, { SDL_GAMEPAD_BUTTON_EAST, B_SPECIAL },
-        { SDL_GAMEPAD_BUTTON_LEFT_STICK, B_SPECIAL2 },
         { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, B_PREV }, { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, B_NEXT },
     };
     for (size_t i = 0; i < sizeof k_btn / sizeof *k_btn; i++)
         if (buttons & BTN(k_btn[i].button)) bits |= BTN(k_btn[i].bit);
+    if ((buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)))
+        bits |= BTN(B_SPECIAL2);
     set_bits(bits);
+
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) joyride_camera_zoom(+1);
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) joyride_camera_zoom(-1);
-    if (pressed & BTN(SDL_GAMEPAD_BUTTON_BACK)) joyride_map_toggle();      /* Back: the city map (map.c), as GTA's */
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD)) joyride_map_toggle();
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_BACK)) { share_down_ms = now; share_fired = 0; }
+    if ((buttons & BTN(SDL_GAMEPAD_BUTTON_BACK)) && share_down_ms && !share_fired && now - share_down_ms >= 500u) {
+        share_fired = 1;
+        joyride_quicksave_trigger();
+    }
+    if (released & BTN(SDL_GAMEPAD_BUTTON_BACK)) {
+        if (share_down_ms && !share_fired) joyride_map_toggle();
+        share_down_ms = 0; share_fired = 0;
+    }
+    if (buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
+        r3_down_ms = 0; r3_fired = 1;
+    } else {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) { r3_down_ms = now; r3_fired = 0; }
+        if ((buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) && r3_down_ms && !r3_fired && now - r3_down_ms >= 400u) {
+            r3_fired = 1;
+            joyride_camera_zoom_reset();
+            joyride_pad_rumble(10000, 16000, 45);
+        }
+        if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
+            if (r3_down_ms && !r3_fired) joyride_guidance_recall();
+            r3_down_ms = 0; r3_fired = 0;
+        }
+    }
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) joyride_gta2_radio(-1);   /* d-pad left / right: the radio (in a car) */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) joyride_gta2_radio(+1);
-    if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) joyride_pause_toggle();   /* joyride's pause menu (overlay.c) */
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+        if (buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) joyride_quicksave_trigger();
+        else joyride_pause_toggle();                                           /* joyride's pause menu (overlay.c) */
+    }
 }

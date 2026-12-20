@@ -523,6 +523,7 @@ void joyride_radio_step(int dir) {
         fclose(s->f);
         s->f = f, s->track = n, s->pos = 0, s->buf_frames = 0;
         fprintf(stderr, "[mss] radio: track %d\n", n);
+        joyride_toast("Radio: Track %d", n);
     }
     pthread_mutex_unlock(&g_mix);
 }

@@ -250,6 +250,9 @@ std::vector<std::string> steamInstalls(const std::string &id) {
         roots.push_back(utf8(buf));
     for (const char *pf : { "ProgramFiles(x86)", "ProgramFiles" })
         if (std::string p = env(pf); !p.empty()) roots.push_back(p + "/Steam");
+#elif defined(__APPLE__)
+    std::string home = env("HOME");
+    roots.push_back(home + "/Library/Application Support/Steam");
 #else
     std::string home = env("HOME");
     for (const char *base : { "/.local/share/Steam", "/.steam/steam", "/.var/app/com.valvesoftware.Steam/.local/share/Steam" })
@@ -409,12 +412,30 @@ static bool installGta(const fs::path &src, std::string &err, const Log &log, co
         for (auto &e : fs::recursive_directory_iterator(tmp, ec))
             if (lower(e.path().filename().string()) == "data1.cab") cab = e.path();
         if (cab.empty()) { err = src.string() + " holds no InstallShield cabinet"; return false; }
-        Is5Cab c;
-        if (!c.open(cab.string())) { err = c.error(); return false; }
         fs::path inst = d / "install";
         fs::remove_all(inst, ec);
-        log("Installing " + std::to_string(c.files().size()) + " files");
-        if (!c.extractAll(inst.string(), [&](uint64_t a, uint64_t b) { if (b) progress(0.2 + 0.8 * a / b); })) { err = c.error(); return false; }
+        Is5Cab c;
+        if (c.open(cab.string())) {
+            log("Installing " + std::to_string(c.files().size()) + " files");
+            if (!c.extractAll(inst.string(), [&](uint64_t a, uint64_t b) { if (b) progress(0.2 + 0.8 * a / b); })) { err = c.error(); return false; }
+        } else {
+            // InstallShield 6/7 multi-volume cabinets (data1.cab + data1.hdr + data2.cab): fall back to unshield if present
+            fs::path utmp = d / "unshield";
+            fs::remove_all(utmp, ec);
+            fs::create_directories(utmp, ec);
+            std::string bin = fs::exists("/opt/homebrew/bin/unshield") ? "/opt/homebrew/bin/unshield" : "unshield";
+            std::string cmd = "\"" + bin + "\" -d \"" + utmp.string() + "\" x \"" + cab.string() + "\" >/dev/null 2>&1";
+            log("Trying unshield for InstallShield 6/7 cabinet");
+            if (std::system(cmd.c_str()) != 0) { fs::remove_all(utmp, ec); err = c.error(); return false; }
+            fs::path found;
+            for (auto &e : fs::recursive_directory_iterator(utmp, ec))
+                if (e.is_directory() && isGtaInstall(e.path())) { found = e.path(); break; }
+            if (found.empty()) { fs::remove_all(utmp, ec); err = "unshield did not find WINO/ and GTADATA/"; return false; }
+            fs::rename(found, inst, ec);
+            if (ec) { ec.clear(); if (!copyTree(found, inst, err)) { fs::remove_all(utmp, ec); return false; } }
+            fs::remove_all(utmp, ec);
+            progress(0.95);
+        }
         // the cabinet's folders, lower case from extractAll: GTA's own case back
         for (const char *n : { "WINO", "GTADATA", "Music" }) {
             fs::path p = find(inst, n);
@@ -426,6 +447,10 @@ static bool installGta(const fs::path &src, std::string &err, const Log &log, co
     }
     std::string exe = (find(find(playDir("gta1"), "WINO"), "Grand Theft Auto.exe")).string();
     std::string sum = sha1File(exe);
+    if (sum == "5abb0ee5dce2374ac5f7d5ff7590b35144f5ad00") {
+        err = "This disc contains the SecuROM-protected 2004 retail Grand Theft Auto.exe; joyride needs the unprotected 2002 Rockstar Classics GTAINSTALLER.exe or Steam WINO/Grand Theft Auto.exe";
+        return false;
+    }
     if (sum != kGtaExeSha1) log("Warning: Grand Theft Auto.exe is not the 2002 release joyride is made from (SHA-1 " + sum + ")");
     progress(1);
     return true;

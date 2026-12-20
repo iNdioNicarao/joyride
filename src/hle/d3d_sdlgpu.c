@@ -42,10 +42,13 @@
 #include "d3d_gpu.h"
 #include "joyride_hle.h"
 
-#ifndef JOYRIDE_GPU_FILTER                                  /* built without glslc: no shaders, no GPU Direct3D */
+#ifndef JOYRIDE_GPU_FILTER                                  /* built without glslc/MSL: no shaders, no GPU Direct3D */
 int joyride_d3d_gpu_enable(SDL_GPUDevice *dev) { (void)dev; return 0; }
 void joyride_d3d_scale(float s) { (void)s; }
 SDL_GPUTexture *joyride_d3d_picture(SDL_GPUCommandBuffer *cmd, int *w, int *h) { (void)cmd; (void)w; (void)h; return NULL; }
+#else
+#ifdef __APPLE__
+#include "shaders_msl.h"
 #else
 static const uint32_t k_d3d_vs[] =
 #include "d3d.vert.h"
@@ -53,6 +56,7 @@ static const uint32_t k_d3d_vs[] =
 static const uint32_t k_d3d_fs[] =
 #include "d3d.frag.h"
 ;
+#endif
 
 typedef struct { float p[4], dif[4], spec[4], uv[4]; } gvert;
 typedef struct { int32_t a[4], b[4], c[4], d[4]; float tf[4], fogc[4]; } guni;
@@ -69,6 +73,7 @@ typedef struct gs {
     SDL_GPUTexture *ttex, *ktex;
     uint32_t ttex_gen;
     int ttw, tth;
+    int ttex_src_w, ttex_src_h;
 } gs;
 
 static SDL_GPUDevice *g_dev;
@@ -118,12 +123,21 @@ static SDL_GPUGraphicsPipeline *pipeline(int blend, int s, int d) {
     if (s < 0 || s > 13) s = 2;
     if (d < 0 || d > 13) d = 1;
     if (g_pipe[blend][s][d]) return g_pipe[blend][s][d];
+#ifdef __APPLE__
+    SDL_GPUShaderCreateInfo vi = { .code_size = strlen(k_msl_d3d_vs), .code = (const Uint8 *)k_msl_d3d_vs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
+                                   .num_storage_buffers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo fi = { .code_size = strlen(k_msl_d3d_fs), .code = (const Uint8 *)k_msl_d3d_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 2, .num_uniform_buffers = 1 };
+#else
     SDL_GPUShaderCreateInfo vi = { .code_size = sizeof k_d3d_vs, .code = (const Uint8 *)k_d3d_vs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
                                    .num_storage_buffers = 1, .num_uniform_buffers = 1 };
     SDL_GPUShaderCreateInfo fi = { .code_size = sizeof k_d3d_fs, .code = (const Uint8 *)k_d3d_fs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 2, .num_uniform_buffers = 1 };
+#endif
     SDL_GPUShader *vs = SDL_CreateGPUShader(g_dev, &vi), *fs = SDL_CreateGPUShader(g_dev, &fi);
     if (vs && fs) {
         SDL_GPUBlendFactor sf = factor(s), df = factor(d);
@@ -342,12 +356,100 @@ static void upload_cpu(SDL_GPUCommandBuffer *cmd, surf_t *s, gs *g) {
     remember(s, g, box[1], box[3]);
 }
 
+/* ---- texture hashing, dumping & high-res PNG overrides ------------------- */
+static int g_dump_mode = -1;
+static uint64_t g_dump_seen[4096];
+
+static uint64_t tex_hash64(const uint32_t *argb, const uint8_t *keyed, int w, int h) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    hash = (hash ^ (uint64_t)(uint32_t)w) * 0x100000001b3ull;
+    hash = (hash ^ (uint64_t)(uint32_t)h) * 0x100000001b3ull;
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t v = keyed[i] ? 0u : ((uint64_t)(argb[i] & 0x00FFFFFFu) | 0x01000000ull);
+        hash = (hash ^ v) * 0x100000001b3ull;
+    }
+    return hash ? hash : 1ull;
+}
+
+static int dump_seen_insert(uint64_t h) {
+    uint32_t mask = 4095u, slot = (uint32_t)(h ^ (h >> 32)) & mask;
+    for (uint32_t i = 0; i < 4096u; i++) {
+        uint32_t idx = (slot + i) & mask;
+        if (g_dump_seen[idx] == h) return 0;
+        if (g_dump_seen[idx] == 0) { g_dump_seen[idx] = h; return 1; }
+    }
+    return 0;
+}
+
+static void maybe_dump_texture(uint64_t h64, const uint32_t *argb, const uint8_t *keyed, int w, int h) {
+    if (g_dump_mode < 0) {
+        const char *e = getenv("JOYRIDE_TEX_DUMP");
+        g_dump_mode = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    if (!g_dump_mode || !dump_seen_insert(h64)) return;
+    const char *mdir = joyride_mods_dir();
+    if (!mdir || !*mdir) return;
+    char dir[4096], path[4200];
+    snprintf(dir, sizeof dir, "%s/textures_dump", mdir);
+    SDL_CreateDirectory(dir);
+    snprintf(path, sizeof path, "%s/%016llx.png", dir, (unsigned long long)h64);
+    size_t n = (size_t)w * (size_t)h;
+    uint32_t *buf = malloc(n * 4);
+    if (!buf) return;
+    for (size_t i = 0; i < n; i++) buf[i] = keyed[i] ? 0u : (argb[i] | 0xFF000000u);
+    SDL_Surface *s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_BGRA32, buf, w * 4);
+    if (s) {
+        SDL_SavePNG(s, path);
+        SDL_DestroySurface(s);
+    }
+    free(buf);
+}
+
 /* a texture surface's GPU textures, up to date */
 static void texture_up(SDL_GPUCopyPass *cp, surf_t *t, SDL_GPUTransferBuffer **tbs, int *ntb) {
     gs *g = rec(t);
     if (!t->argb || !t->keyed) return;
-    if (g->ttex && g->ttex_gen == t->argb_gen && g->ttw == t->argb_w && g->tth == t->argb_h) return;
-    int w = t->argb_w, h = t->argb_h;
+    if (g->ttex && g->ttex_gen == t->argb_gen && g->ttex_src_w == t->argb_w && g->ttex_src_h == t->argb_h) return;
+    int src_w = t->argb_w, src_h = t->argb_h;
+    int w = src_w, h = src_h;
+    const uint32_t *src_px = t->argb;
+    const uint8_t *src_key = t->keyed;
+    uint32_t *ovr_px = NULL;
+    uint8_t *ovr_key = NULL;
+
+    if (joyride_cfg.mods || g_dump_mode != 0) {
+        uint64_t h64 = tex_hash64(t->argb, t->keyed, src_w, src_h);
+        maybe_dump_texture(h64, t->argb, t->keyed, src_w, src_h);
+        char png_path[4096];
+        if (joyride_cfg.mods && joyride_mods_texture_png(h64, png_path, sizeof png_path)) {
+            SDL_Surface *s = SDL_LoadPNG(png_path);
+            if (s) {
+                SDL_Surface *c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_BGRA32);
+                SDL_DestroySurface(s);
+                if (c && c->w > 0 && c->h > 0 && c->w <= 4096 && c->h <= 4096) {
+                    size_t n = (size_t)c->w * (size_t)c->h;
+                    ovr_px = malloc(n * 4);
+                    ovr_key = malloc(n);
+                    if (ovr_px && ovr_key) {
+                        for (int y = 0; y < c->h; y++) {
+                            const uint32_t *row = (const uint32_t *)((const uint8_t *)c->pixels + (size_t)y * (size_t)c->pitch);
+                            memcpy(ovr_px + (size_t)y * (size_t)c->w, row, (size_t)c->w * 4);
+                            for (int x = 0; x < c->w; x++)
+                                ovr_key[(size_t)y * (size_t)c->w + (size_t)x] = ((row[x] >> 24) < 128u) ? 1u : 0u;
+                        }
+                        w = c->w, h = c->h;
+                        src_px = ovr_px, src_key = ovr_key;
+                    } else {
+                        free(ovr_px); ovr_px = NULL;
+                        free(ovr_key); ovr_key = NULL;
+                    }
+                }
+                if (c) SDL_DestroySurface(c);
+            }
+        }
+    }
+
     if (!g->ttex || g->ttw != w || g->tth != h) {
         if (g->ttex) SDL_ReleaseGPUTexture(g_dev, g->ttex);
         if (g->ktex) SDL_ReleaseGPUTexture(g_dev, g->ktex);
@@ -355,22 +457,26 @@ static void texture_up(SDL_GPUCopyPass *cp, surf_t *t, SDL_GPUTransferBuffer **t
         g->ktex = tex2d(SDL_GPU_TEXTUREFORMAT_R8_UINT, w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER);
         g->ttw = w, g->tth = h;
     }
-    if (!g->ttex || !g->ktex) return;
-    SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)(w * h * 5) };
+    if (!g->ttex || !g->ktex) { free(ovr_px); free(ovr_key); return; }
+    SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)((size_t)w * (size_t)h * 5) };
     SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &bi);
     uint8_t *map = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, false) : NULL;
-    if (!map) { if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb); return; }
-    memcpy(map, t->argb, (size_t)w * (size_t)h * 4);
-    memcpy(map + (size_t)w * (size_t)h * 4, t->keyed, (size_t)w * (size_t)h);
+    if (!map) { if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb); free(ovr_px); free(ovr_key); return; }
+    memcpy(map, src_px, (size_t)w * (size_t)h * 4);
+    memcpy(map + (size_t)w * (size_t)h * 4, src_key, (size_t)w * (size_t)h);
     SDL_UnmapGPUTransferBuffer(g_dev, tb);
+    free(ovr_px);
+    free(ovr_key);
     SDL_GPUTextureTransferInfo s1 = { .transfer_buffer = tb, .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
     SDL_GPUTextureRegion d1 = { .texture = g->ttex, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
     SDL_UploadToGPUTexture(cp, &s1, &d1, false);
-    SDL_GPUTextureTransferInfo s2 = { .transfer_buffer = tb, .offset = (Uint32)(w * h * 4),
+    SDL_GPUTextureTransferInfo s2 = { .transfer_buffer = tb, .offset = (Uint32)((size_t)w * (size_t)h * 4),
                                       .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
     SDL_GPUTextureRegion d2 = { .texture = g->ktex, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
     SDL_UploadToGPUTexture(cp, &s2, &d2, false);
     g->ttex_gen = t->argb_gen;
+    g->ttex_src_w = src_w;
+    g->ttex_src_h = src_h;
     tbs[(*ntb)++] = tb;
 }
 
@@ -480,7 +586,7 @@ static void g_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, c
     if (area == 0 || !isfinite(area)) return;
     if (st->cull == 2 && area > 0) return;
     if (st->cull == 3 && area < 0) return;
-    guni u = { .a = { st->tex != NULL, st->colorkey && st->tex && st->tex->ck_src, joyride_cfg.filter != 0, st->wrap_u },   /* the game asks for bilinear (GTA2: always); sharp if set */
+    guni u = { .a = { st->tex != NULL, st->colorkey && st->tex && st->tex->ck_src, joyride_cfg.filter, st->wrap_u },   /* 0 sharp, 1 bilinear, 2 Sharp-HD, 3 xBR */
                .b = { st->wrap_v, st->colorop, st->colorarg1, st->colorarg2 },
                .c = { st->alphaop, st->alphaarg1, st->alphaarg2, st->alphatest },
                .d = { st->alphafunc, st->specular, st->fog, 0 },
@@ -576,7 +682,11 @@ int joyride_d3d_gpu_enable(SDL_GPUDevice *dev) {
     if (g_tried) return g_ok;
     g_tried = 1;
     g_dev = dev;
+#ifdef __APPLE__
+    if (!g_dev || !(SDL_GetGPUShaderFormats(g_dev) & SDL_GPU_SHADERFORMAT_MSL)) return 0;
+#else
     if (!g_dev || !(SDL_GetGPUShaderFormats(g_dev) & SDL_GPU_SHADERFORMAT_SPIRV)) return 0;
+#endif
     if (!pipeline(0, 0, 0)) { fprintf(stderr, "[d3d-gpu] no pipeline: %s\n", SDL_GetError()); return 0; }
     SDL_GPUSamplerCreateInfo si = { .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
                                     .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,

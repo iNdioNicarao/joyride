@@ -48,6 +48,7 @@
  * alongside the pad. JOYRIDE_PAD_SCRIPT="t:lx,ly,rx,ry,lt,rt,buttons;..."
  * plays a pad for tests (axes -1..1, buttons as SDL gamepad button bits).
  */
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,20 +65,65 @@ typedef struct { float lx, ly, rx, ry, lt, rt; uint32_t buttons; int present; } 
 #define BTN(b) (1u << (b))
 
 static SDL_Gamepad *g_pad;
+#ifdef __APPLE__
+static int g_is_ps = 1;                    /* preconfigured for DualShock 4 on macOS */
+#else
+static int g_is_ps = 0;
+#endif
+static int g_led_r = -1, g_led_g = -1, g_led_b = -1;
+
+int joyride_pad_is_playstation(void) { return g_is_ps; }
+int joyride_pad_connected(void) { return g_pad != NULL; }
+
+static void ds4_set_led(uint8_t r, uint8_t g, uint8_t b) {
+    if (!g_pad) return;
+    if (r == g_led_r && g == g_led_g && b == g_led_b) return;
+    g_led_r = r, g_led_g = g, g_led_b = b;
+    SDL_SetGamepadLED(g_pad, r, g, b);
+}
+
+static void ds4_rumble(uint16_t lo, uint16_t hi, uint32_t ms) {
+    if (!g_pad || !joyride_cfg.rumble) return;
+    SDL_RumbleGamepad(g_pad, lo, hi, ms);
+}
+
+void joyride_pad_rumble(uint16_t lo, uint16_t hi, uint32_t ms) {
+    ds4_rumble(lo, hi, ms);
+}
+
+static void open_pad(SDL_JoystickID id) {
+    g_pad = SDL_OpenGamepad(id);
+    if (!g_pad) return;
+    SDL_GamepadType t = SDL_GetGamepadType(g_pad);
+    const char *name = SDL_GetGamepadName(g_pad);
+    g_is_ps = (t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5) ||
+              (name && (strstr(name, "DualShock") || strstr(name, "DualSense") || strstr(name, "PS4") || strstr(name, "PS5")));
+    g_led_r = g_led_g = g_led_b = -1;
+    fprintf(stderr, "[pad] %s (%s)\n", name ? name : "gamepad", g_is_ps ? "PlayStation/DS4 profile" : "standard profile");
+    joyride_toast("%s connected", t == SDL_GAMEPAD_TYPE_PS4 ? "DualShock 4" : (name ? name : "Controller"));
+    if (joyride_cfg.rumble) ds4_set_led(235, 155, 15);
+}
 
 void joyride_pad_event(const void *ev) {
     const SDL_Event *e = ev;
     if (e->type == SDL_EVENT_GAMEPAD_ADDED && !g_pad) {
-        g_pad = SDL_OpenGamepad(e->gdevice.which);
-        if (g_pad) fprintf(stderr, "[pad] %s\n", SDL_GetGamepadName(g_pad));
+        open_pad(e->gdevice.which);
     } else if (e->type == SDL_EVENT_GAMEPAD_REMOVED && g_pad && SDL_GetGamepadID(g_pad) == e->gdevice.which) {
         SDL_CloseGamepad(g_pad);
         g_pad = NULL;
+        g_led_r = g_led_g = g_led_b = -1;
     }
 }
 
 void joyride_pad_init(void) {
-    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) fprintf(stderr, "[pad] SDL: %s\n", SDL_GetError());
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "[pad] SDL: %s\n", SDL_GetError());
+        return;
+    }
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    if (ids && count > 0 && !g_pad) open_pad(ids[0]);
+    SDL_free(ids);
 }
 
 /* ---- the pad's state: SDL, or the test script ---------------------------- */
@@ -180,7 +226,9 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
     uint32_t ped = 0x7284E0 + id * 256;
     int diff = 0, s = 0;
     if (g_aim_set) {
-        int target = (int)lrintf(atan2f(g_aim_x, g_aim_y) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+        float ang = atan2f(g_aim_x, g_aim_y);
+        if (aiming) ang = joyride_aim_assist_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang);
+        int target = (int)lrintf(ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
         if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
     }
     steer(0);
@@ -248,7 +296,7 @@ void joyride_pad_throttle(uint32_t car) {
 static void driving_modern(const pad_t *p, uint32_t rec) {
     uint32_t car = 0x4BE248u + (MEM32(rec + 0xA8) & 0xFFFF) * 688u;
     int aiming = turret(p, car);
-    if (!aiming) steer((int)lrintf(dead(p->lx, 0.15f) * 7.0f));
+    if (!aiming) steer((int)lrintf(dead(p->lx, 0.10f) * 7.0f));
     /* Progressive triggers: the game's throttle and brake are on or off
      * (0x40A39B only asks whether the level is nonzero), so joyride keeps
      * them on while a trigger is pressed at all, and scales the engine
@@ -270,13 +318,14 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     hold(C_FIRE, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));     /* handbrake */
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
-    if (!aiming) hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
+    int horn_l3 = (p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK));
+    if (!aiming) hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)) || horn_l3);
     hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));    /* the weapon, for drive-bys */
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
 }
 
 static void classic(const pad_t *p) {
-    steer((int)lrintf(dead(p->lx, 0.15f) * 7.0f));
+    steer((int)lrintf(dead(p->lx, 0.10f) * 7.0f));
     float up = -p->ly > p->rt ? -p->ly : p->rt, down = p->ly > p->lt ? p->ly : p->lt;
     throttle(level(up), level(down));
     hold(C_FIRE, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
@@ -302,16 +351,276 @@ int joyride_pad_in_play(void) {                           /* the game read its c
     return g_play_ms && (uint32_t)SDL_GetTicks() - g_play_ms < 300;
 }
 
+/* ---- DualShock 4 haptic rumble & reactive lightbar feedback -------------- */
+
+static int has_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static void ds4_step_feedback(uint32_t rec, int on_foot) {
+    static uint8_t prev_ammo[5];
+    static int ammo_init;
+    static uint32_t prev_car_id = 0xFFFFFFFFu;
+    static int32_t prev_cx, prev_cy, prev_speed;
+    if (!g_pad || !joyride_cfg.rumble) {
+        ammo_init = 0;
+        prev_car_id = 0xFFFFFFFFu;
+        return;
+    }
+    /* Weapon fire rumble via per-slot ammo consumption */
+    uint8_t ammo[5];
+    for (int w = 1; w <= 4; w++) ammo[w] = MEM8(rec + 0x13Fu + (uint32_t)w);
+    if (ammo_init) {
+        for (int w = 1; w <= 4; w++) {
+            if (ammo[w] < prev_ammo[w]) {
+                if (w == 1) ds4_rumble(14000, 30000, 55);         /* Pistol */
+                else if (w == 2) ds4_rumble(18000, 38000, 45);    /* Machine gun */
+                else if (w == 3) ds4_rumble(58000, 45000, 220);   /* Rocket launcher */
+                else ds4_rumble(10000, 20000, 65);                /* Flamethrower */
+            }
+        }
+    }
+    for (int w = 1; w <= 4; w++) prev_ammo[w] = ammo[w];
+    ammo_init = 1;
+
+    /* Vehicle impact rumble via abrupt deceleration */
+    if (!on_foot) {
+        uint32_t cid = MEM32(rec + 0xA8) & 0xFFFFu;
+        uint32_t car = 0x4BE248u + cid * 688u;
+        int32_t cx = (int32_t)MEM32(car + 0x250) >> 14;
+        int32_t cy = (int32_t)MEM32(car + 0x254) >> 14;
+        if (cid == prev_car_id) {
+            int32_t dx = cx - prev_cx, dy = cy - prev_cy;
+            int32_t spd = (int32_t)hypotf((float)dx, (float)dy);
+            int32_t drop = prev_speed - spd;
+            if (drop > 12 && prev_speed > 16) {
+                int mag = drop * 1800;
+                if (mag < 24000) mag = 24000;
+                if (mag > 62000) mag = 62000;
+                ds4_rumble((uint16_t)mag, (uint16_t)(mag * 3 / 4), (uint32_t)(110 + (drop > 40 ? 80 : drop * 2)));
+            }
+            prev_speed = spd;
+        } else {
+            prev_car_id = cid;
+            prev_speed = 0;
+        }
+        prev_cx = cx, prev_cy = cy;
+    } else {
+        prev_car_id = 0xFFFFFFFFu;
+        prev_speed = 0;
+    }
+}
+
+static int valid_va(uint32_t va) { return va >= 0x10000u && va < 0x7F000000u; }
+
+static void ds4_gta2_step_feedback(void) {
+    static uint32_t prev_step;
+    static int prev_slot = -1;
+    static uint16_t prev_ammo;
+    static int16_t prev_hp = -1;
+    static int have_car_pos;
+    static float prev_cx, prev_cy, prev_spd;
+    if (!g_pad || !joyride_cfg.rumble) {
+        prev_slot = -1; prev_hp = -1; have_car_pos = 0;
+        return;
+    }
+    uint32_t step = MEM32(0x5E5BF8u);
+    if (step == prev_step) return;
+    prev_step = step;
+
+    uint32_t game = MEM32(0x5EB4FCu);
+    uint32_t pl_slot = valid_va(game) ? MEM32(game + 0x38u) : 0;
+    uint32_t me = joyride_gta2_player();
+    if (!valid_va(pl_slot) || !valid_va(me)) {
+        prev_slot = -1; prev_hp = -1; have_car_pos = 0;
+        return;
+    }
+
+    /* Weapon fire rumble via active weapon ammo drop */
+    int16_t slot = (int16_t)MEM16(pl_slot + 0x788u);
+    if (slot >= 0 && slot < 28) {
+        uint32_t wep = MEM32(pl_slot + 0x718u + (uint32_t)slot * 4u);
+        if (valid_va(wep)) {
+            uint16_t raw = MEM16(wep);
+            if (slot == prev_slot && raw < prev_ammo) {
+                if (slot == 2 || slot == 4 || slot == 5 || slot == 9) ds4_rumble(54000, 44000, 190);
+                else if (slot == 3 || slot == 6 || slot == 7 || slot == 8) ds4_rumble(32000, 38000, 85);
+                else ds4_rumble(16000, 32000, 50);
+            }
+            prev_slot = slot;
+            prev_ammo = raw;
+        }
+    } else {
+        prev_slot = -1;
+    }
+
+    /* Health loss rumble */
+    int16_t hp = (int16_t)MEM16(me + 0x216u);
+    if (hp >= 0 && hp <= 200) {
+        if (prev_hp > 0 && hp < prev_hp) {
+            int dmg = prev_hp - hp;
+            int mag = 26000 + dmg * 900;
+            if (mag > 62000) mag = 62000;
+            ds4_rumble((uint16_t)mag, (uint16_t)(mag * 3 / 4), (uint32_t)(100 + (dmg > 40 ? 100 : dmg * 2)));
+        }
+        prev_hp = hp;
+    }
+
+    /* Vehicle collision rumble via sudden deceleration */
+    uint32_t ped = MEM32(me + 0x168u);
+    uint32_t spr = valid_va(ped) ? MEM32(ped + 0x80u) : 0;
+    int on_foot = valid_va(spr) && MEM32(spr + 8u) == ped;
+    uint32_t cam = MEM32(0x5E3CC4u);
+    if (!on_foot && valid_va(cam)) {
+        float cx = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
+        float cy = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
+        if (have_car_pos) {
+            float spd = hypotf(cx - prev_cx, cy - prev_cy);
+            if (spd < 2.5f) {
+                float drop = prev_spd - spd;
+                if (prev_spd > 0.20f && drop > 0.13f) {
+                    int mag = (int)(drop * 160000.0f);
+                    if (mag < 26000) mag = 26000;
+                    if (mag > 62000) mag = 62000;
+                    ds4_rumble((uint16_t)mag, (uint16_t)(mag * 3 / 4), 145);
+                }
+                prev_spd = spd;
+            }
+        } else {
+            prev_spd = 0.0f;
+            have_car_pos = 1;
+        }
+        prev_cx = cx, prev_cy = cy;
+    } else {
+        have_car_pos = 0;
+        prev_spd = 0.0f;
+    }
+}
+
+static void ds4_update_lightbar(uint32_t now_ms, int in_play_now) {
+    static uint32_t last_ms;
+    if (!g_pad) return;
+    if (!joyride_cfg.rumble) {
+        ds4_set_led(24, 24, 32);
+        return;
+    }
+    if (now_ms - last_ms < 50) return;
+    last_ms = now_ms;
+    if (!in_play_now || joyride_overlay_open()) {
+        ds4_set_led(235, 155, 15);                         /* warm GTA neon amber */
+        return;
+    }
+    if (joyride_game == 2) {
+        uint32_t hud = MEM32(0x672F40u);
+        if (valid_va(hud) && MEM8(hud + 0x2854u) != 0) {
+            char banner[49];
+            int bi = 0;
+            for (; bi < 48; bi++) {
+                uint16_t ch = MEM16(hud + 0x2854u + 0xCAu + (uint32_t)(bi * 2u));
+                if (!ch) break;
+                banner[bi] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : ' ';
+            }
+            banner[bi] = 0;
+            if (has_ci(banner, "BUST")) {
+                int phase = (now_ms / 105u) & 1u;
+                ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+                return;
+            }
+            if (has_ci(banner, "WAST") || has_ci(banner, "FAIL")) {
+                uint8_t pulse = (uint8_t)(140 + (int)(115.0f * (0.5f + 0.5f * sinf((float)now_ms * 0.012f))));
+                ds4_set_led(pulse, 8, 8);
+                return;
+            }
+            if (has_ci(banner, "COMP") || has_ci(banner, "RESPECT")) {
+                ds4_set_led(255, 205, 0);
+                return;
+            }
+        }
+        uint32_t game = MEM32(0x5EB4FCu);
+        uint32_t pl_slot = valid_va(game) ? MEM32(game + 0x38u) : 0;
+        uint8_t heads = valid_va(pl_slot) ? MEM8(pl_slot + 0x2Eu) : 0;
+        if (heads > 0) {
+            uint32_t period = heads >= 5 ? 75u : heads >= 3 ? 105u : 145u;
+            int phase = (now_ms / period) & 1u;
+            ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+            return;
+        }
+        uint32_t me = joyride_gta2_player();
+        uint32_t ped = valid_va(me) ? MEM32(me + 0x168u) : 0;
+        uint32_t spr = valid_va(ped) ? MEM32(ped + 0x80u) : 0;
+        int on_foot = valid_va(spr) && MEM32(spr + 8u) == ped;
+        if (!on_foot) ds4_set_led(0, 150, 255);            /* driving: neon cyan-blue */
+        else ds4_set_led(0, 210, 85);                      /* on foot: emerald green */
+        return;
+    }
+
+    /* GTA 1 / London: Big HUD banner active */
+    if (MEM8(0x785102u)) {
+        char banner[65];
+        memcpy(banner, hle_ptr(0x77EC80u), 64);
+        banner[64] = 0;
+        if (has_ci(banner, "BUST")) {
+            int phase = (now_ms / 110u) & 1u;
+            ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+            return;
+        }
+        if (has_ci(banner, "WAST") || has_ci(banner, "FAIL")) {
+            uint8_t pulse = (uint8_t)(140 + (int)(115.0f * (0.5f + 0.5f * sinf((float)now_ms * 0.012f))));
+            ds4_set_led(pulse, 8, 8);
+            return;
+        }
+        if (has_ci(banner, "COMP")) {
+            ds4_set_led(255, 205, 0);
+            return;
+        }
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83C) & 3u) * 444u;
+    uint16_t wanted = MEM16(rec + 0x138u);
+    if (wanted > 0) {                                      /* wanted level: red/blue police strobe */
+        uint32_t period = wanted >= 3 ? 95u : 135u;
+        int phase = (now_ms / period) & 1u;
+        ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+        return;
+    }
+    int on_foot = MEM32(rec + 0xA4) == 2;
+    if (!on_foot) {
+        uint32_t car = 0x4BE248u + (MEM32(rec + 0xA8) & 0xFFFFu) * 688u;
+        if (MEM16(car + 0xEE) != 0) {                      /* police / ambulance / fire truck siren */
+            int phase = (now_ms / 140u) & 1u;
+            ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+            return;
+        }
+        ds4_set_led(0, 150, 255);                          /* driving: Vice neon cyan-blue */
+    } else {
+        ds4_set_led(0, 210, 85);                           /* on foot: emerald green */
+    }
+}
+
+void joyride_pad_shutdown(void) {
+    if (g_pad) SDL_RumbleGamepad(g_pad, 0, 0, 0);
+}
+
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
+    static uint64_t r3_down_ms, share_down_ms;
+    static int r3_fired, share_fired;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
+    joyride_gta1_cheats_apply(1);                           /* live cheats (debug.c), keyboard or pad */
+    joyride_guidance_step();
     pad_t p;
     read_pad(&p);
     g_share_car = 0;                                        /* set again below while driving */
     g_last_pad = p;
-    if (!p.present) { prev = 0; return; }
+    if (!p.present) { prev = 0; r3_down_ms = share_down_ms = 0; return; }
     if (joyride_quit_asking()) {                            /* the game's "Ya want out?": A Enter, B Esc */
         uint32_t pr = p.buttons & ~prev, rl = prev & ~p.buttons;
         if (pr & BTN(SDL_GAMEPAD_BUTTON_SOUTH)) joyride_screen_key(SDL_SCANCODE_RETURN, 1);
@@ -324,13 +633,79 @@ void joyride_pad_input(uint32_t word) {
     g_word = word;
     uint32_t rec = 0x74F160u + MEM32(0x74F83C) * 444u;
     int on_foot = MEM32(rec + 0xA4) == 2;
+    uint32_t pressed = p.buttons & ~prev;
+    uint32_t released = prev & ~p.buttons;
+    uint64_t now = SDL_GetTicks();
+
+    /* Interactive full-screen City Map mode: block vehicle/fire inputs, route sticks/triggers to map */
+    if (joyride_map_open()) {
+        steer(0);
+        throttle(0, 0);
+        for (int c = 0; c < 10; c++) hold(c, 0);
+        float px = fabsf(p.rx) > fabsf(p.lx) ? p.rx : p.lx;
+        float py = fabsf(p.ry) > fabsf(p.ly) ? p.ry : p.ly;
+        float pan_x = dead(px, 0.20f) * 0.032f;
+        float pan_y = dead(py, 0.20f) * 0.032f;
+        if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) pan_x -= 0.025f;
+        if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) pan_x += 0.025f;
+        float zdelta = (dead(p.rt, 0.08f) - dead(p.lt, 0.08f)) * 0.06f;
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) zdelta += 0.22f;
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) zdelta -= 0.22f;
+        int recenter = !!(pressed & (BTN(SDL_GAMEPAD_BUTTON_SOUTH) | BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)));
+        joyride_map_control(pan_x, pan_y, zdelta, recenter);
+        if (pressed & (BTN(SDL_GAMEPAD_BUTTON_EAST) | BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD) | BTN(SDL_GAMEPAD_BUTTON_BACK)))
+            joyride_map_toggle();
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+            joyride_map_toggle();
+            joyride_pause_toggle();
+        }
+        r3_down_ms = share_down_ms = 0;
+        prev = p.buttons;
+        return;
+    }
+
+    ds4_step_feedback(rec, on_foot);
     if (!joyride_controls_modern) classic(&p);
     else if (on_foot) on_foot_modern(&p, rec);
     else driving_modern(&p, rec);
-    /* Start: the pause menu (continue, save, quit; overlay.c) */
-    uint32_t pressed = p.buttons & ~prev;
-    if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) joyride_pause_toggle();
-    if (pressed & BTN(SDL_GAMEPAD_BUTTON_BACK)) joyride_map_toggle();      /* Select: the map (map.c) */
+
+    /* Options + R1 = Quick-Save; plain Options = Pause menu */
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+        if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
+            joyride_quicksave_trigger();
+            ds4_rumble(12000, 18000, 60);
+        } else {
+            joyride_pause_toggle();
+        }
+    }
+    /* DS4 Touchpad = instant City Map toggle */
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD)) joyride_map_toggle();
+    /* Share tap (<500ms) = City Map toggle; Share hold (>=500ms) = Quick-Save */
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_BACK)) { share_down_ms = now; share_fired = 0; }
+    if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_BACK)) && share_down_ms && !share_fired && now - share_down_ms >= 500u) {
+        share_fired = 1;
+        joyride_quicksave_trigger();
+        ds4_rumble(12000, 18000, 60);
+    }
+    if (released & BTN(SDL_GAMEPAD_BUTTON_BACK)) {
+        if (share_down_ms && !share_fired) joyride_map_toggle();
+        share_down_ms = 0; share_fired = 0;
+    }
+    /* R3 tap (<400ms, without L3) = recall mission brief & pulse beacons; R3 hold (>=400ms) = reset zoom */
+    if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
+        r3_down_ms = 0; r3_fired = 1;       /* L3+R3 belongs to F1 settings */
+    } else {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) { r3_down_ms = now; r3_fired = 0; }
+        if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) && r3_down_ms && !r3_fired && now - r3_down_ms >= 400u) {
+            r3_fired = 1;
+            joyride_camera_zoom_reset();
+            ds4_rumble(10000, 16000, 45);
+        }
+        if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
+            if (r3_down_ms && !r3_fired) joyride_guidance_recall();
+            r3_down_ms = 0; r3_fired = 0;
+        }
+    }
     /* d-pad up / down: zoom the game in / out (display.c) */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) joyride_camera_zoom(+1);
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) joyride_camera_zoom(-1);
@@ -352,19 +727,24 @@ void joyride_pad_input(uint32_t word) {
 void joyride_pad_poll(void) {
     static uint32_t prev, next_ms;
     static int held_dir = -1;
+    if (joyride_game == 1 && !joyride_pad_in_play()) joyride_gta1_cheats_apply(0);
     pad_t p;
     read_pad(&p);
     if (!p.present) { prev = 0; held_dir = -1; return; }
     uint32_t now = (uint32_t)SDL_GetTicks(), pressed = p.buttons & ~prev;
     const uint32_t l3r3 = BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK) | BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
-    if ((p.buttons & l3r3) == l3r3 && (pressed & l3r3)) {
+    if (((p.buttons & l3r3) == l3r3 && (pressed & l3r3)) || (pressed & BTN(SDL_GAMEPAD_BUTTON_GUIDE))) {
+        if (joyride_osk_open()) joyride_osk_close();
         joyride_screen_key(SDL_SCANCODE_F1, 1);
         joyride_screen_key(SDL_SCANCODE_F1, 0);
     }
-    int menus = joyride_overlay_open() || !g_play_ms || now - g_play_ms > 300;
+    int in_play_now = !joyride_overlay_open() &&
+                      (joyride_game == 2 ? joyride_gta2_in_play() : (g_play_ms && now - g_play_ms <= 300));
+    ds4_update_lightbar(now, in_play_now);
+    if (in_play_now && joyride_osk_open()) joyride_osk_close();
     if (joyride_game == 2) {                                 /* GTA2: in play, its controls (pad_gta2.c) */
-        menus = joyride_overlay_open() || !joyride_gta2_in_play();
-        if (!menus) {
+        if (in_play_now) {
+            ds4_gta2_step_feedback();
             float ax[6] = { p.lx, p.ly, p.rx, p.ry, p.lt, p.rt };
             joyride_gta2_pad(ax, p.buttons, pressed);
             prev = p.buttons; held_dir = -1;
@@ -372,9 +752,29 @@ void joyride_pad_poll(void) {
         }
         joyride_gta2_pad_release();
     }
+    int menus = !in_play_now;
     if (!menus) { prev = p.buttons; held_dir = -1; return; }
 
     static const SDL_Scancode arrow[4] = { SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT };
+    int in_frontend = !joyride_overlay_open() && !joyride_movie_playing() &&
+                      !(joyride_game == 2 && joyride_gta2_prompt()) && !joyride_quit_asking();
+    if (in_frontend && joyride_osk_open()) {
+        if (held_dir >= 0) joyride_screen_key(arrow[held_dir], 0), held_dir = -1;
+        joyride_osk_pad(p.buttons, pressed, p.lx, p.ly);
+        prev = p.buttons;
+        return;
+    }
+    if (in_frontend) {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_NORTH)) {       /* Triangle: toggle On-Screen Keyboard */
+            if (held_dir >= 0) joyride_screen_key(arrow[held_dir], 0), held_dir = -1;
+            joyride_osk_toggle();
+            prev = p.buttons;
+            return;
+        }
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_WEST)) {        /* Square: quick Backspace in name entry */
+            joyride_osk_backspace();
+        }
+    }
     int dir = -1;
     if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) dir = 0;
     else if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) dir = 1;

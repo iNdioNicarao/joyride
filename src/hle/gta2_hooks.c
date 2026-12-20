@@ -48,6 +48,7 @@ static void sprite_draw(void);
 static void sprite_trace(uint32_t sp);
 void sub_004BE060(void) {
     uint32_t sp = g_ecx;
+    if (joyride_cfg.aimassist) joyride_gta2_record_ped_sprite(sp, MEM32(0x5E5BF8u));
     sprite_in(sp);
     sprite_trace(sp);
     sprite_draw();

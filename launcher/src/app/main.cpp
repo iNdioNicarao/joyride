@@ -27,6 +27,9 @@
 // Wayland shows no icon. This launcher's, and its icon, in the user's own
 // data folder; written again if the launcher has moved.
 static void install_desktop_entry() {
+#ifdef __APPLE__
+    return;
+#endif
 #ifdef _WIN32
     // Windows: a Start menu shortcut to this launcher (Qt makes it a .lnk)
     QString menu = QDir::fromNativeSeparators(qEnvironmentVariable("APPDATA")) + "/Microsoft/Windows/Start Menu/Programs";
@@ -107,6 +110,15 @@ static void open_log() {
 }
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    {
+        QByteArray cur = qgetenv("PATH");
+        QList<QByteArray> parts = cur.split(':');
+        for (const char *extra : { "/usr/local/bin", "/opt/homebrew/bin" })
+            if (!parts.contains(extra) && QFileInfo::exists(extra)) parts.prepend(extra);
+        qputenv("PATH", parts.join(':'));
+    }
+#endif
     // from an AppImage: Qt's plugins and QML modules are the ones it carries
     // (its qt.conf is not always found, by where Qt takes the program to be)
     QByteArray appdir = qgetenv("APPDIR");

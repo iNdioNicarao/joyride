@@ -88,7 +88,8 @@ static uint32_t g_quit_after_ms, g_start_ms;
 /* by SDL scancode: the keys go where the keyboard's go (overlay, then game) */
 static const struct { const char *name; int sdl; } KEYNAMES[] = {
     {"RETURN", 40}, {"ESCAPE", 41}, {"SPACE", 44}, {"UP", 82}, {"DOWN", 81}, {"LEFT", 80}, {"RIGHT", 79},
-    {"CTRL", 224}, {"TAB", 43}, {"Z", 29}, {"X", 27}, {"F8", 65}, {"F9", 66}, {"F10", 67}, {"F12", 69},
+    {"CTRL", 224}, {"TAB", 43}, {"Z", 29}, {"X", 27}, {"F1", 58}, {"F4", 61}, {"F5", 62}, {"F6", 63},
+    {"F8", 65}, {"F9", 66}, {"F10", 67}, {"F12", 69},
 };
 #define MAX_SCRIPT 64
 static struct { uint32_t at_ms, hold_ms; int sdl, state; } g_script[MAX_SCRIPT];
@@ -288,6 +289,12 @@ static void dev_switches(void) {
     }
 }
 
+static void on_exit_cleanup(int code) {
+    (void)code;
+    joyride_pad_shutdown();
+    joyride_dplay_shutdown();
+}
+
 /* GTA2: run from its folder (C:\gta2.exe, C:\data\...), drawing through its
  * own two DLLs, lifted with it (modules.c). */
 static int gta2_main(const char *root, int strict) {
@@ -308,6 +315,7 @@ static int gta2_main(const char *root, int strict) {
     win32hle_register(joyride_dplay);
     joyride_gta2_init();                  /* before win32hle's: some of its names are GTA2's own here */
     recomp_host_init();
+    hle_on_exit = on_exit_cleanup;
 
     dev_switches();
     int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
@@ -318,6 +326,7 @@ static int gta2_main(const char *root, int strict) {
     snprintf(cfgfile, sizeof cfgfile, "%s/../joyride.cfg", overlay);
     joyride_config_load(cfgfile);
     snprintf(datadir, sizeof datadir, "%s/..", overlay);
+    joyride_mods_init(root, datadir, "gta2");
     if (!joyride_cfg.vsync) joyride_screen_vsync(0);
     joyride_screen_scaling(joyride_cfg.scaling);
     if (joyride_cfg.fullscreen && !headless) joyride_screen_fullscreen(1);
@@ -418,6 +427,7 @@ int main(int argc, char **argv) {
     win32hle_register(joyride_ddraw);
     win32hle_register(joyride_dplay);
     recomp_host_init();
+    hle_on_exit = on_exit_cleanup;
 
     dev_switches();
     /* JOYRIDE_HEADLESS=1: no window (scripted runs, CI). */
@@ -436,11 +446,12 @@ int main(int argc, char **argv) {
     if (!joyride_cfg.vsync) joyride_screen_vsync(0);
     char datadir[PATH_MAX + 8];
     snprintf(datadir, sizeof datadir, "%s/..", overlay);
+    joyride_mods_init(root, datadir, getenv("JOYRIDE_PROFILE"));
     joyride_map_init(root, datadir);                     /* builds the city maps the first time */
     joyride_debug_init(datadir);
     joyride_backdrop_init(datadir);
     joyride_savegame_init(datadir);
-    joyride_texfilter_set(joyride_cfg.filter);
+    joyride_texfilter_set(joyride_cfg.filter != JOYRIDE_FILTER_SHARP);
     joyride_smooth = joyride_cfg.smooth;
     joyride_hwrender = joyride_cfg.hwrender;
     joyride_controls_modern = joyride_cfg.controls_modern;

@@ -54,6 +54,7 @@
  * 0x7C each, pointing at +0x44, +0x48), those the game drew last frame.
  */
 #include <ctype.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,9 @@ static int g_ncity;
 
 static char g_root[4096], g_dir[4096];
 static int g_open;
+static float g_map_zoom = 1.0f;
+static float g_map_cx = 0.5f, g_map_cy = 0.5f;
+static int g_map_follow = 1;
 
 /* ---- building -------------------------------------------------------------- */
 
@@ -93,16 +97,20 @@ static uint8_t *slurp(const char *path, size_t *n) {
     return d;
 }
 
-/* GTADATA/<name>, whatever the case on disk */
+/* GTADATA/<name>, checking mods/<profile>/ first, whatever the case on disk */
 static uint8_t *game_file(const char *name, size_t *n) {
-    char path[4200], up[64];
+    char path[4200], up[64], low[64], rel[96];
     size_t i = 0;
-    char low[64];
     for (; name[i] && i < sizeof up - 1; i++) {
         char c = name[i] == '\\' ? '/' : name[i];
         up[i] = (char)toupper((unsigned char)c), low[i] = (char)tolower((unsigned char)c);
     }
     up[i] = low[i] = 0;
+    snprintf(rel, sizeof rel, "GTADATA/%s", low);
+    if (joyride_mods_resolve(rel, path, sizeof path)) {
+        uint8_t *md = slurp(path, n);
+        if (md) return md;
+    }
     snprintf(path, sizeof path, "%s/GTADATA/%s", g_root, up);
     uint8_t *d = slurp(path, n);
     if (!d) { snprintf(path, sizeof path, "%s/GTADATA/%s", g_root, low); d = slurp(path, n); }
@@ -110,12 +118,17 @@ static uint8_t *game_file(const char *name, size_t *n) {
     return d;
 }
 
-/* GTA2: data/<name>, whatever the case on disk */
+/* GTA2: data/<name>, checking mods/gta2/ first, whatever the case on disk */
 static uint8_t *data_file(const char *name, size_t *n) {
-    char path[4200], low[96];
+    char path[4200], low[96], rel[112];
     size_t i = 0;
     for (; name[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)(name[i] == '\\' ? '/' : name[i]));
     low[i] = 0;
+    snprintf(rel, sizeof rel, "data/%s", low);
+    if (joyride_mods_resolve(rel, path, sizeof path)) {
+        uint8_t *md = slurp(path, n);
+        if (md) return md;
+    }
     snprintf(path, sizeof path, "%s/data/%s", g_root, low);
     uint8_t *d = slurp(path, n);
     if (d) return d;
@@ -393,6 +406,14 @@ static void check_format(void) {
     if ((f = fopen(path, "w"))) { fputs(MAP_FORMAT "\n", f); fclose(f); }
 }
 
+static int mod_newer_than(const char *rel_a, const char *rel_b, time_t bmp_mtime) {
+    char p[4200];
+    struct stat st;
+    if (rel_a && joyride_mods_resolve(rel_a, p, sizeof p) && stat(p, &st) == 0 && st.st_mtime > bmp_mtime) return 1;
+    if (rel_b && joyride_mods_resolve(rel_b, p, sizeof p) && stat(p, &st) == 0 && st.st_mtime > bmp_mtime) return 1;
+    return 0;
+}
+
 static void *build_all(void *arg) {
     (void)arg;
     if (joyride_game == 2) find_levels();
@@ -402,7 +423,17 @@ static void *build_all(void *arg) {
         struct stat st;
         city_key(g_city[i], key, sizeof key);
         snprintf(path, sizeof path, "%s/%s.bmp", g_dir, key);
-        if (stat(path, &st) == 0) continue;
+        if (stat(path, &st) == 0) {
+            char ra[128], rb[128];
+            if (joyride_game == 2) {
+                snprintf(ra, sizeof ra, "data/%s", g_city[i]);
+                snprintf(rb, sizeof rb, "data/%s", g_sty[i]);
+                if (!mod_newer_than(ra, rb, st.st_mtime)) continue;
+            } else {
+                snprintf(ra, sizeof ra, "GTADATA/%s", g_city[i]);
+                if (!mod_newer_than(ra, NULL, st.st_mtime)) continue;
+            }
+        }
         char tmp[4300];
         snprintf(tmp, sizeof tmp, "%s.tmp", path);
         if (joyride_game == 2 ? build2(g_city[i], g_sty[i], tmp) : build(g_city[i], tmp)) { rename(tmp, path); fprintf(stderr, "[map] built %s\n", path); }
@@ -426,8 +457,65 @@ void joyride_map_init(const char *install_root, const char *data_dir) {
 
 /* ---- in play ------------------------------------------------------------- */
 
-void joyride_map_toggle(void) { g_open = !g_open; }
+void joyride_map_toggle(void) {
+    g_open = !g_open;
+    if (g_open) {
+        g_map_zoom = 1.0f;
+        g_map_follow = 1;
+        float pl[2] = { 0.5f, 0.5f }, obj[1][2];
+        joyride_map_dots(pl, obj, 1);
+        if (pl[0] > 0.0f && pl[0] < 1.0f && pl[1] > 0.0f && pl[1] < 1.0f) {
+            g_map_cx = pl[0], g_map_cy = pl[1];
+        } else {
+            g_map_cx = 0.5f, g_map_cy = 0.5f;
+        }
+    }
+}
 int joyride_map_open(void) { return g_open; }
+
+static float clampf_map(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+int joyride_map_state(float view[3], int *follow, float *zoom) {
+    if (g_map_zoom < 1.0f) g_map_zoom = 1.0f;
+    if (g_map_zoom > 6.0f) g_map_zoom = 6.0f;
+    float span = 1.0f / g_map_zoom;
+    if (g_map_follow) {
+        float pl[2] = { 0.5f, 0.5f }, obj[1][2];
+        joyride_map_dots(pl, obj, 1);
+        if (pl[0] > 0.0f && pl[0] < 1.0f && pl[1] > 0.0f && pl[1] < 1.0f)
+            g_map_cx = pl[0], g_map_cy = pl[1];
+    }
+    float half = span * 0.5f;
+    g_map_cx = clampf_map(g_map_cx, half, 1.0f - half);
+    g_map_cy = clampf_map(g_map_cy, half, 1.0f - half);
+    if (view) {
+        view[0] = clampf_map(g_map_cx - half, 0.0f, 1.0f - span);
+        view[1] = clampf_map(g_map_cy - half, 0.0f, 1.0f - span);
+        view[2] = span;
+    }
+    if (follow) *follow = g_map_follow;
+    if (zoom) *zoom = g_map_zoom;
+    return g_open;
+}
+
+void joyride_map_control(float pan_x, float pan_y, float zoom_delta, int recenter) {
+    if (!g_open) return;
+    if (recenter) g_map_follow = 1;
+    if (fabsf(zoom_delta) > 1e-4f) {
+        g_map_zoom = clampf_map(g_map_zoom * (1.0f + zoom_delta), 1.0f, 6.0f);
+    }
+    if (fabsf(pan_x) > 1e-4f || fabsf(pan_y) > 1e-4f) {
+        g_map_follow = 0;
+        float span = 1.0f / g_map_zoom;
+        float half = span * 0.5f;
+        g_map_cx = clampf_map(g_map_cx + pan_x * span, half, 1.0f - half);
+        g_map_cy = clampf_map(g_map_cy + pan_y * span, half, 1.0f - half);
+    }
+}
+
+void joyride_map_wheel(float ticks) {
+    joyride_map_control(0.0f, 0.0f, ticks * 0.18f, 0);
+}
 
 
 /* the city now: the map file the game loaded, as its picture's name */
@@ -443,6 +531,47 @@ static int city(char *key, size_t n) {
     if (joyride_game == 2) for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') b = q + 1;
     city_key(b, key, n);
     return key[0] != 0;
+}
+
+const char *joyride_map_city_label(void) {
+    char key[64];
+    if (!city(key, sizeof key)) return "City Map";
+    if (!strcmp(key, "nyc")) return "Liberty City";
+    if (!strcmp(key, "sanb")) return "San Andreas";
+    if (!strcmp(key, "miami")) return "Vice City";
+    if (!strcmp(key, "uk_uk") || !strcmp(key, "uk")) return "London";
+    if (!strcmp(key, "wil")) return "Downtown District";
+    if (!strcmp(key, "ste")) return "Residential District";
+    if (!strcmp(key, "bil")) return "Industrial District";
+    return "City Map";
+}
+
+int joyride_player_heading(float *angle_rad) {
+    if (!angle_rad) return 0;
+    if (joyride_game == 2) {
+        uint32_t pl = joyride_gta2_player();
+        if (pl < 0x10000u || pl >= 0x7F000000u) return 0;
+        uint32_t ped = MEM32(pl + 0x168u);
+        uint32_t spr = (ped >= 0x10000u && ped < 0x7F000000u) ? MEM32(ped + 0x80u) : 0;
+        uint32_t h = 0;
+        if (spr >= 0x10000u && spr < 0x7F000000u && MEM32(spr + 8u) == ped) {
+            h = MEM16(spr) % 1440u;
+        } else {
+            uint32_t car = MEM32(pl + 0x16Cu);
+            uint32_t cspr = (car >= 0x10000u && car < 0x7F000000u) ? MEM32(car + 0x50u) : 0;
+            if (cspr < 0x10000u || cspr >= 0x7F000000u) return 0;
+            h = MEM16(cspr) % 1440u;
+        }
+        *angle_rad = (float)h * (6.28318530718f / 1440.0f);
+        return 1;
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    uint32_t st = MEM32(rec + 0xA4u), id = MEM32(rec + 0xA8u) & 0xFFFFu;
+    uint32_t h = 0;
+    if (st == 2) h = MEM16(0x7284E0u + id * 256u + 0xA8u) & 0x3FFu;
+    else h = MEM16(0x4BE248u + id * 688u + 0x268u) & 0x3FFu;
+    *angle_rad = (float)h * (6.28318530718f / 1024.0f);
+    return 1;
 }
 
 /* The picture for the city in play (BGRA, MAPPX square; NULL if none yet):

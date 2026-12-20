@@ -39,7 +39,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif !defined(_WIN32)
 #include <sys/uio.h>
 #endif
 #include <unistd.h>
@@ -307,6 +310,16 @@ static uint64_t hash(const uint8_t *p, size_t n) {
  * EFAULT instead of the fault reading it would be. */
 #ifdef _WIN32
 static int readable(const void *p, size_t n) { return joyride_readable(p, n); }   /* compat_win.c */
+#elif defined(__APPLE__)
+static int readable(const void *p, size_t n) {
+    char b;
+    mach_vm_size_t got = 0;
+    mach_vm_address_t a[2] = { (mach_vm_address_t)(uintptr_t)p, (mach_vm_address_t)((uintptr_t)p + n - 1) };
+    for (int i = 0; i < 2; i++)
+        if (mach_vm_read_overwrite(mach_task_self(), a[i], 1, (mach_vm_address_t)(uintptr_t)&b, &got) != KERN_SUCCESS || got != 1)
+            return 0;
+    return 1;
+}
 #else
 static int readable(const void *p, size_t n) {
     static pid_t self;
