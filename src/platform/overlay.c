@@ -67,6 +67,8 @@ joyride_settings joyride_cfg = {
     .autozoom = 1,
     .aimassist = 1,
     .mods = 1,
+    .pitch = 2,
+    .lookahead = 1,
 };
 static char g_path[4096];
 
@@ -124,6 +126,24 @@ static int parse_radar(const char *val) {
     if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "no")) return 0;
     if (!strcmp(val, "1") || !strcmp(val, "corner") || !strcmp(val, "on") || !strcmp(val, "small")) return 1;
     if (!strcmp(val, "2") || !strcmp(val, "large") || !strcmp(val, "big")) return 2;
+    int n = atoi(val);
+    return n < 0 ? 0 : n > 2 ? 2 : n;
+}
+
+static const char *const k_pitch_keys[3]   = { "off", "subtle", "chinatown" };
+static const char *const k_pitch_labels[3] = { "classic (vertical)", "subtle (12 deg)", "Chinatown (18 deg)" };
+
+const char *joyride_pitch_key(int mode) {
+    return (mode >= 0 && mode < 3) ? k_pitch_keys[mode] : "chinatown";
+}
+const char *joyride_pitch_label(int mode) {
+    return (mode >= 0 && mode < 3) ? k_pitch_labels[mode] : "Chinatown (18 deg)";
+}
+static int parse_pitch(const char *val) {
+    if (!val || !*val) return 2;
+    if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "classic") || !strcmp(val, "vertical")) return 0;
+    if (!strcmp(val, "1") || !strcmp(val, "subtle") || !strcmp(val, "low")) return 1;
+    if (!strcmp(val, "2") || !strcmp(val, "chinatown") || !strcmp(val, "angled") || !strcmp(val, "high")) return 2;
     int n = atoi(val);
     return n < 0 ? 0 : n > 2 ? 2 : n;
 }
@@ -252,6 +272,8 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "autozoom")) joyride_cfg.autozoom = atoi(val) != 0;
         else if (!strcmp(key, "aimassist")) joyride_cfg.aimassist = atoi(val) != 0;
         else if (!strcmp(key, "mods")) joyride_cfg.mods = atoi(val) != 0;
+        else if (!strcmp(key, "pitch")) joyride_cfg.pitch = parse_pitch(val);
+        else if (!strcmp(key, "lookahead")) joyride_cfg.lookahead = atoi(val) != 0;
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -284,6 +306,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_AUTOZOOM")) && *e) joyride_cfg.autozoom = *e != '0';
     if ((e = getenv("JOYRIDE_AIMASSIST")) && *e) joyride_cfg.aimassist = *e != '0';
     if ((e = getenv("JOYRIDE_MODS")) && *e) joyride_cfg.mods = *e != '0';
+    if ((e = getenv("JOYRIDE_PITCH")) && *e) joyride_cfg.pitch = parse_pitch(e);
+    if ((e = getenv("JOYRIDE_LOOKAHEAD")) && *e) joyride_cfg.lookahead = *e != '0';
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -325,6 +349,8 @@ void joyride_config_save(void) {
     fprintf(f, "autozoom=%d\n", joyride_cfg.autozoom);
     fprintf(f, "aimassist=%d\n", joyride_cfg.aimassist);
     fprintf(f, "mods=%d\n", joyride_cfg.mods);
+    fprintf(f, "pitch=%s\n", joyride_pitch_key(joyride_cfg.pitch));
+    fprintf(f, "lookahead=%d\n", joyride_cfg.lookahead);
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
@@ -343,7 +369,7 @@ void joyride_config_save(void) {
 
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_MODS,
+       ITEM_CONTROLS, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
@@ -376,7 +402,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY);
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_PITCH);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -575,6 +601,14 @@ static void change(int dir) {
         break;
     case ITEM_GUIDANCE:
         joyride_cfg.guidance = !joyride_cfg.guidance;
+        joyride_config_save();
+        break;
+    case ITEM_PITCH:
+        joyride_cfg.pitch = (joyride_cfg.pitch + dir + 3) % 3;
+        joyride_config_save();
+        break;
+    case ITEM_LOOKAHEAD:
+        joyride_cfg.lookahead = !joyride_cfg.lookahead;
         joyride_config_save();
         break;
     case ITEM_AUTOZOOM:
@@ -854,6 +888,14 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_GUIDANCE:
             snprintf(label, 32, "Mission beacons");
             snprintf(val, 64, "%s", joyride_cfg.guidance ? "on" : "off");
+            break;
+        case ITEM_PITCH:
+            snprintf(label, 32, "Camera pitch");
+            snprintf(val, 64, "%s", joyride_pitch_label(joyride_cfg.pitch));
+            break;
+        case ITEM_LOOKAHEAD:
+            snprintf(label, 32, "Look-ahead");
+            snprintf(val, 64, "%s", joyride_cfg.lookahead ? "on" : "off");
             break;
         case ITEM_AUTOZOOM:
             snprintf(label, 32, "Speed auto-zoom");

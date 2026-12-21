@@ -204,6 +204,20 @@ static int build(const char *city, const char *out) {
     if ((size_t)(blks - cmp) + blk_size > cn || clut0 < 64 + (size_t)h[1] + h[2] + h[3] || pal0 + h[10] > sn) { free(cmp); free(sty); return 0; }
 
     uint8_t *rgb = calloc((size_t)MAPPX * MAPPX, 3);
+    uint8_t *top_h = calloc(256u * 256u, 1);
+    for (int cy = 0; cy < 256; cy++)
+        for (int cx = 0; cx < 256; cx++) {
+            uint32_t off = u32(base + 4 * (cy * 256 + cx));
+            if (off + 2 > col_size) continue;
+            const uint8_t *c = cols + off;
+            int empty = u16(c), n = 6 - empty;
+            for (int k = n - 1; k >= 0; k--) {
+                if ((size_t)(c + 2 + 2 * k + 2 - cols) > col_size) break;
+                uint32_t bi = u16(c + 2 + 2 * k);
+                if ((size_t)bi * 8 + 8 > blk_size) continue;
+                if (blks[bi * 8 + 7]) { top_h[cy * 256 + cx] = (uint8_t)(k + 1); break; }
+            }
+        }
     for (int cy = 0; cy < 256; cy++)
         for (int cx = 0; cx < 256; cx++) {
             uint32_t off = u32(base + 4 * (cy * 256 + cx));
@@ -218,6 +232,10 @@ static int build(const char *city, const char *out) {
                 if (blks[bi * 8 + 7]) { b = blks + bi * 8; break; }
             }
             if (!b) continue;
+            uint8_t ch = top_h[cy * 256 + cx];
+            int sh_n = cy > 0 && top_h[(cy - 1) * 256 + cx] > ch;
+            int sh_w = cx > 0 && top_h[cy * 256 + (cx - 1)] > ch;
+            int sh_s = cy < 255 && top_h[(cy + 1) * 256 + cx] > ch;
             uint32_t tile = nside + b[7], tm = u16(b), ext = b[2];
             if (tile >= ntiles || tile * 4 + 3 >= h[10] / 2) continue;
             uint32_t clut = u16(sty + pal0 + 2 * (tile * 4 + ((ext >> 3) & 3)));
@@ -240,12 +258,20 @@ static int build(const char *city, const char *out) {
                             bl += col[0], g += col[1], r += col[2];
                         }
                     int cnt = (64 / CELL) * (64 / CELL);
+                    unsigned rr = r / cnt, gg = g / cnt, bb = bl / cnt;
+                    /* Subtle directional elevation AO / drop shadow on lower streets beside bridges/towers */
+                    int ao = 256;
+                    if (sh_n && oy < 4) ao = (ao * (182 + oy * 18)) >> 8;
+                    if (sh_w && ox < 4) ao = (ao * (190 + ox * 16)) >> 8;
+                    if (sh_s && oy >= CELL - 2) ao = (ao * 232) >> 8;
                     uint8_t *o = rgb + (((size_t)cy * CELL + oy) * MAPPX + (size_t)cx * CELL + ox) * 3;
-                    o[0] = (uint8_t)(r / cnt), o[1] = (uint8_t)(g / cnt), o[2] = (uint8_t)(bl / cnt);
+                    o[0] = (uint8_t)((rr * (unsigned)ao) >> 8);
+                    o[1] = (uint8_t)((gg * (unsigned)ao) >> 8);
+                    o[2] = (uint8_t)((bb * (unsigned)ao) >> 8);
                 }
         }
     write_bmp(out, rgb, MAPPX, MAPPX);
-    free(rgb), free(cmp), free(sty);
+    free(top_h), free(rgb), free(cmp), free(sty);
     return 1;
 }
 
@@ -278,12 +304,22 @@ static int build2(const char *gmpname, const char *styname, const char *out) {
     uint32_t ntiles = tsz / 4096;
 
     uint8_t *rgb = calloc((size_t)MAPPX * MAPPX, 3);
+    uint8_t *top_h = calloc(256u * 256u, 1);
+    for (int cy = 0; cy < 256; cy++)
+        for (int cx = 0; cx < 256; cx++) {
+            uint32_t o = u32(dm + 4 * (cy * 256 + cx));
+            if (o >= cw) continue;
+            uint32_t w0 = u32(cols + 4 * (size_t)o);
+            top_h[cy * 256 + cx] = (uint8_t)(w0 & 0xFF);
+        }
     for (int cy = 0; cy < 256; cy++)
         for (int cx = 0; cx < 256; cx++) {
             uint32_t o = u32(dm + 4 * (cy * 256 + cx));
             if (o >= cw) continue;
             uint32_t w0 = u32(cols + 4 * (size_t)o);
             int height = w0 & 0xFF, off = (w0 >> 8) & 0xFF;
+            int sh_n = cy > 0 && top_h[(cy - 1) * 256 + cx] > height;
+            int sh_w = cx > 0 && top_h[cy * 256 + (cx - 1)] > height;
             uint16_t lids[8];
             int nl = 0;
             for (int z = height - 1; z >= off && nl < 8; z--) {          /* from the top down, through flat ones */
@@ -316,11 +352,18 @@ static int build2(const char *gmpname, const char *styname, const char *out) {
                                 break;
                             }
                     uint8_t *o3 = rgb + (((size_t)cy * CELL + oy) * MAPPX + (size_t)cx * CELL + ox) * 3;
-                    if (cnt) o3[0] = (uint8_t)(r / cnt), o3[1] = (uint8_t)(g / cnt), o3[2] = (uint8_t)(bl / cnt);
+                    if (cnt) {
+                        int ao = 256;
+                        if (sh_n && oy < 4) ao = (ao * (186 + oy * 17)) >> 8;
+                        if (sh_w && ox < 4) ao = (ao * (194 + ox * 15)) >> 8;
+                        o3[0] = (uint8_t)(((r / cnt) * (unsigned)ao) >> 8);
+                        o3[1] = (uint8_t)(((g / cnt) * (unsigned)ao) >> 8);
+                        o3[2] = (uint8_t)(((bl / cnt) * (unsigned)ao) >> 8);
+                    }
                 }
         }
     write_bmp(out, rgb, MAPPX, MAPPX);
-    free(rgb), free(gmp), free(sty);
+    free(top_h), free(rgb), free(gmp), free(sty);
     return 1;
 }
 
@@ -382,9 +425,8 @@ static void find_cities(void) {
     free(ini);
 }
 
-/* The maps' format: maps made before it are made again (2: the colour
- * tables' place fixed, London's cities) */
-#define MAP_FORMAT "2"
+/* The maps' format: maps made before it are made again (3: elevation AO shadows) */
+#define MAP_FORMAT "3"
 static void check_format(void) {
     char path[4200], have[16] = "";
     snprintf(path, sizeof path, "%s/format", g_dir);
@@ -652,4 +694,140 @@ int joyride_map_dots(float player[2], float obj[][2], int max) {
         n++;
     }
     return n;
+}
+
+/* ---- live city block-column metadata (roof occlusion & wall raycast) ----- */
+
+static char g_geom_city[64];
+static uint8_t g_col_lidmask[256][256];   /* GTA1: bit L (0=top..5=bot) has opaque lid; GTA2: bit z (0..7) */
+static uint8_t g_col_wallmask[256][256];  /* bit L/z is a solid wall/building block */
+static int g_geom_ready;
+
+static void ensure_city_geom(void) {
+    char raw_name[64] = { 0 }, key[64] = { 0 };
+    uint32_t at = joyride_game == 2 ? 0x5EC070u : 0x6B3E88u;
+    for (int i = 0; i < 63; i++) {
+        raw_name[i] = (char)MEM8(at + (uint32_t)i);
+        if (!raw_name[i]) break;
+    }
+    if (!raw_name[0]) return;
+    const char *base_name = raw_name;
+    if (joyride_game == 2)
+        for (const char *q = raw_name; *q; q++) if (*q == '\\' || *q == '/') base_name = q + 1;
+    city_key(base_name, key, sizeof key);
+    if (!key[0] || (g_geom_ready && !strcmp(key, g_geom_city))) return;
+
+    memset(g_col_lidmask, 0, sizeof g_col_lidmask);
+    memset(g_col_wallmask, 0, sizeof g_col_wallmask);
+    snprintf(g_geom_city, sizeof g_geom_city, "%s", key);
+    g_geom_ready = 1;
+
+    if (joyride_game == 2) {
+        size_t gn = 0;
+        uint8_t *gmp = data_file(base_name, &gn);
+        uint32_t dsz = 0;
+        const uint8_t *dm = gmp && gn > 6 && !memcmp(gmp, "GBMP", 4) ? chunk(gmp, gn, "DMAP", &dsz) : NULL;
+        if (dm && dsz >= 262148 + 4) {
+            uint32_t cw = u32(dm + 262144);
+            if ((size_t)cw * 4 + 262148 + 4 <= dsz) {
+                const uint8_t *cols = dm + 262148;
+                uint32_t nb = u32(cols + (size_t)cw * 4);
+                const uint8_t *blks = cols + (size_t)cw * 4 + 4;
+                if ((size_t)(blks - dm) + (size_t)nb * 12 <= dsz) {
+                    for (int cy = 0; cy < 256; cy++)
+                        for (int cx = 0; cx < 256; cx++) {
+                            uint32_t o = u32(dm + 4 * (cy * 256 + cx));
+                            if (o >= cw) continue;
+                            uint32_t w0 = u32(cols + 4 * (size_t)o);
+                            int height = w0 & 0xFF, off = (w0 >> 8) & 0xFF;
+                            uint8_t lm = 0, wm = 0;
+                            for (int z = off; z < height && z < 8; z++) {
+                                if (o + 1 + (uint32_t)(z - off) >= cw) continue;
+                                uint32_t bi = u32(cols + 4 * (size_t)(o + 1 + (uint32_t)(z - off)));
+                                if (bi >= nb) continue;
+                                const uint8_t *b = blks + (size_t)bi * 12;
+                                uint16_t lid = u16(b + 8);
+                                if ((lid & 0x3FFu) && !(lid & 0x1000u)) lm |= (uint8_t)(1u << z);
+                                int slope = (b[11] >> 2) & 0x3F;
+                                int wall_any = (u16(b) & 0x3FFu) || (u16(b + 2) & 0x3FFu) || (u16(b + 4) & 0x3FFu) || (u16(b + 6) & 0x3FFu);
+                                if (wall_any && !slope && (b[10] & 0xF) == 0) wm |= (uint8_t)(1u << z);
+                            }
+                            g_col_lidmask[cy][cx] = lm;
+                            g_col_wallmask[cy][cx] = wm;
+                        }
+                }
+            }
+        }
+        free(gmp);
+        return;
+    }
+
+    size_t cn = 0;
+    uint8_t *cmp = game_file(raw_name, &cn);
+    if (!cmp || cn < 28 + 262144) { free(cmp); return; }
+    uint32_t col_size = u32(cmp + 16), blk_size = u32(cmp + 20);
+    const uint8_t *base = cmp + 28, *cols = base + 262144, *blks = cols + col_size;
+    if ((size_t)(blks - cmp) + blk_size <= cn) {
+        for (int cy = 0; cy < 256; cy++)
+            for (int cx = 0; cx < 256; cx++) {
+                uint32_t off = u32(base + 4 * (cy * 256 + cx));
+                if (off + 2 > col_size) continue;
+                const uint8_t *c = cols + off;
+                int empty = u16(c), n = 6 - empty;
+                uint8_t lm = 0, wm = 0;
+                for (int k = 0; k < n && k < 6; k++) {
+                    if ((size_t)(c + 2 + 2 * k + 2 - cols) > col_size) break;
+                    uint32_t bi = u16(c + 2 + 2 * k);
+                    if ((size_t)bi * 8 + 8 > blk_size) continue;
+                    const uint8_t *b = blks + bi * 8;
+                    int L = 5 - k; /* 0 = roof top, 5 = bottom */
+                    if (L < 0 || L > 5) continue;
+                    uint16_t tm = u16(b);
+                    int btype = (tm >> 4) & 7;
+                    if (b[7] != 0) lm |= (uint8_t)(1u << L);
+                    if (btype == 5 || (b[3] || b[4] || b[5] || b[6])) {
+                        if (btype != 2 && (tm & 0xFu) == 0) wm |= (uint8_t)(1u << L);
+                    }
+                }
+                g_col_lidmask[cy][cx] = lm;
+                g_col_wallmask[cy][cx] = wm;
+            }
+    }
+    free(cmp);
+}
+
+int joyride_map_has_roof_above(int bx, int by, int player_z_px) {
+    ensure_city_geom();
+    if (!g_geom_ready || bx < 0 || bx > 255 || by < 0 || by > 255) return 0;
+    uint8_t lm = g_col_lidmask[by][bx];
+    if (!lm) return 0;
+    if (joyride_game == 2) {
+        int pz = player_z_px; /* GTA2 passes integer block Z (0..7) */
+        for (int z = pz + 1; z < 8; z++)
+            if (lm & (1u << z)) return 1;
+        return 0;
+    }
+    /* GTA1: street z ~= 255 -> L = 4; smaller L is higher. Any lid at L < player_L occludes player. */
+    int pl = (player_z_px + 32) / 64;
+    if (pl < 1) pl = 1;
+    if (pl > 5) pl = 5;
+    for (int L = 0; L < pl; L++)
+        if (lm & (1u << L)) return 1;
+    return 0;
+}
+
+int joyride_map_is_solid_wall(int bx, int by, int z_px) {
+    ensure_city_geom();
+    if (!g_geom_ready || bx < 0 || bx > 255 || by < 0 || by > 255) return 1;
+    uint8_t wm = g_col_wallmask[by][bx];
+    if (joyride_game == 2) {
+        int pz = z_px < 0 ? 0 : z_px > 7 ? 7 : z_px;
+        return (wm & (1u << pz)) != 0;
+    }
+    int L = (z_px + 32) / 64;
+    if (L < 0) L = 0;
+    if (L > 5) L = 5;
+    /* Check wall at player's standing level (one level above the road tile beneath their feet) */
+    int wl = L > 0 ? L - 1 : 0;
+    return (wm & (1u << wl)) != 0;
 }

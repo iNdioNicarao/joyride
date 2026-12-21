@@ -178,6 +178,12 @@ uint32_t joyride_zoom_height(uint32_t z) {
  * northern quarter of the city, where traffic then found "road" on the
  * roofs and drove out onto them. At most 64, which no view needs. */
 void joyride_view_blocks(uint32_t rec) {
+    if (joyride_cfg.pitch > 0) {
+        int32_t extra = joyride_cfg.pitch == 2 ? 8 : 5;
+        int32_t ny = (int32_t)MEM32(rec + 4u) + extra;
+        if (ny & 1) ny++;
+        MEM32(rec + 4u) = (uint32_t)ny;
+    }
     for (uint32_t i = 0; i < 2; i++)
         if ((int32_t)MEM32(rec + 4 * i) > 64) MEM32(rec + 4 * i) = 64;
 }

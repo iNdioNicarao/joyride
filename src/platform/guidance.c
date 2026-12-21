@@ -430,39 +430,51 @@ int joyride_osk_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
 
 /* ---- full-frame HUD overlay drawing (beacons, map HUD, recall, OSK, toast) */
 
-static int project_objective(const float obj_uv[2], int w, int h, float *vx_out, float *vy_out) {
+static int project_world(float wx, float wy, float wz_offset, int w, int h, float *vx_out, float *vy_out) {
     if (joyride_game == 2) {
         uint32_t cam = MEM32(0x5E3CC4u);
         if (!valid_guest_ptr(cam)) return 0;
         float cx = (float)(int32_t)MEM32(cam + 0x70u);
         float cy = (float)(int32_t)MEM32(cam + 0x74u);
         if (cx <= 1.0f || cy <= 1.0f) return 0;
-        float cam_x = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
-        float cam_y = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
-        float cam_h = (float)(int32_t)MEM32(cam + 0xA0u) / 16384.0f;
+        float dcam[3];
+        float cam_x, cam_y, cam_h;
+        if (joyride_gta2_drawn_cam(dcam)) {
+            cam_x = dcam[0], cam_y = dcam[1], cam_h = dcam[2];
+        } else {
+            cam_x = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
+            cam_y = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
+            cam_h = (float)(int32_t)MEM32(cam + 0xA0u) / 16384.0f;
+        }
         float cam_s = (float)(int32_t)MEM32(cam + 0x60u) / 16384.0f;
         float t = joyride_gta2_zoom_t(cam);
-        float denom = 6.0f + cam_h;
+        float denom = 6.0f + cam_h + wz_offset;
         if (denom < 0.5f) denom = 0.5f;
         float ppb = cam_s * t / denom;
-        float gx = cx + (obj_uv[0] * 256.0f - cam_x) * ppb;
-        float gy = cy + (obj_uv[1] * 256.0f - cam_y) * ppb;
+        float gx = cx + (wx - cam_x) * ppb;
+        float gy = cy + (wy - cam_y) * ppb;
         *vx_out = gx * (float)w / (2.0f * cx);
         *vy_out = gy * (float)h / (2.0f * cy);
         return 1;
     }
-    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
-    float vcx = (float)(int32_t)MEM32(rec + 0u);
-    float vcy = (float)(int32_t)MEM32(rec + 4u);
-    float vw  = (float)(int32_t)MEM32(rec + 8u);
-    float vh  = (float)(int32_t)MEM32(rec + 0xCu);
-    if (vw <= 1.0f || vh <= 1.0f) return 0;
-    float cam_z = (float)(int32_t)joyride_zoom_height(MEM32(rec + 0x18u)) + 320.0f;
+    float dv[8];
+    float vcx, vcy, vw, vh, cam_x, cam_y, cam_z, cam_s;
+    if (joyride_camera_drawn_view(dv) && dv[2] > 1.0f && dv[3] > 1.0f) {
+        vcx = dv[0], vcy = dv[1], vw = dv[2], vh = dv[3];
+        cam_x = dv[4], cam_y = dv[5], cam_z = dv[6] + wz_offset, cam_s = dv[7];
+    } else {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        vcx = (float)(int32_t)MEM32(rec + 0u);
+        vcy = (float)(int32_t)MEM32(rec + 4u);
+        vw  = (float)(int32_t)MEM32(rec + 8u);
+        vh  = (float)(int32_t)MEM32(rec + 0xCu);
+        if (vw <= 1.0f || vh <= 1.0f) return 0;
+        cam_z = (float)(int32_t)joyride_zoom_height(MEM32(rec + 0x18u)) + 320.0f + wz_offset;
+        cam_x = (float)(int32_t)MEM32(rec + 0x1Cu);
+        cam_y = (float)(int32_t)MEM32(rec + 0x20u);
+        cam_s = (float)(int32_t)MEM32(rec + 0x24u);
+    }
     if (cam_z < 16.0f) cam_z = 16.0f;
-    float cam_x = (float)(int32_t)MEM32(rec + 0x1Cu);
-    float cam_y = (float)(int32_t)MEM32(rec + 0x20u);
-    float cam_s = (float)(int32_t)MEM32(rec + 0x24u);
-    float wx = obj_uv[0] * 16384.0f, wy = obj_uv[1] * 16384.0f;
     float gx = vcx + (wx - cam_x) * cam_s / cam_z;
     float gy = vcy + (wy - cam_y) * cam_s / cam_z;
     *vx_out = gx * (float)w / vw;
@@ -470,10 +482,131 @@ static int project_objective(const float obj_uv[2], int w, int h, float *vx_out,
     return 1;
 }
 
+static int project_objective(const float obj_uv[2], int w, int h, float *vx_out, float *vy_out) {
+    if (joyride_game == 2) return project_world(obj_uv[0] * 256.0f, obj_uv[1] * 256.0f, 0.0f, w, h, vx_out, vy_out);
+    return project_world(obj_uv[0] * 16384.0f, obj_uv[1] * 16384.0f, 0.0f, w, h, vx_out, vy_out);
+}
+
 static void draw_thick_line(SDL_Renderer *r, float x0, float y0, float x1, float y1) {
     SDL_RenderLine(r, x0, y0, x1, y1);
     SDL_RenderLine(r, x0 + 1.0f, y0, x1 + 1.0f, y1);
     SDL_RenderLine(r, x0, y0 + 1.0f, x1, y1 + 1.0f);
+}
+
+static int player_is_under_roof(float *wx_out, float *wy_out, int *on_foot_out, float *heading_out, float corners_out[4][2]) {
+    if (joyride_game == 2) {
+        uint32_t pl = joyride_gta2_player();
+        if (!valid_guest_ptr(pl)) return 0;
+        uint32_t ped = MEM32(pl + 0x168u);
+        uint32_t spr = valid_guest_ptr(ped) ? MEM32(ped + 0x80u) : 0;
+        int on_foot = valid_guest_ptr(spr) && MEM32(spr + 8u) == ped;
+        float bx = 0, by = 0, h = 0;
+        int bz = 2;
+        if (on_foot) {
+            bx = (float)(int32_t)MEM32(spr + 0x14u) / 16384.0f;
+            by = (float)(int32_t)MEM32(spr + 0x18u) / 16384.0f;
+            bz = (int32_t)MEM32(spr + 0x1Cu) >> 14;
+            h = (float)(MEM16(spr) % 1440u) * (6.2831853f / 1440.0f);
+        } else {
+            uint32_t car = MEM32(pl + 0x16Cu);
+            uint32_t cspr = valid_guest_ptr(car) ? MEM32(car + 0x50u) : 0;
+            if (!valid_guest_ptr(cspr)) return 0;
+            bx = (float)(int32_t)MEM32(cspr + 0x14u) / 16384.0f;
+            by = (float)(int32_t)MEM32(cspr + 0x18u) / 16384.0f;
+            bz = (int32_t)MEM32(cspr + 0x1Cu) >> 14;
+            h = (float)(MEM16(cspr) % 1440u) * (6.2831853f / 1440.0f);
+        }
+        if (!joyride_map_has_roof_above((int)bx, (int)by, bz)) return 0;
+        if (wx_out) *wx_out = bx;
+        if (wy_out) *wy_out = by;
+        if (on_foot_out) *on_foot_out = on_foot;
+        if (heading_out) *heading_out = h;
+        if (!on_foot && corners_out) {
+            float fx = sinf(h), fy = cosf(h), rx = -fy, ry = fx;
+            float hl = 0.55f, hw = 0.28f;
+            corners_out[0][0] = bx + fx * hl - rx * hw; corners_out[0][1] = by + fy * hl - ry * hw;
+            corners_out[1][0] = bx + fx * hl + rx * hw; corners_out[1][1] = by + fy * hl + ry * hw;
+            corners_out[2][0] = bx - fx * hl + rx * hw; corners_out[2][1] = by - fy * hl + ry * hw;
+            corners_out[3][0] = bx - fx * hl - rx * hw; corners_out[3][1] = by - fy * hl - ry * hw;
+        }
+        return 1;
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t id = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float wx = 0, wy = 0, h = 0;
+    int pz = 255;
+    if (on_foot) {
+        uint32_t ped = 0x7284E0u + id * 256u;
+        wx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        wy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        pz = (int32_t)MEM32(ped + 0x98u) >> 16;
+        h = (float)(MEM16(ped + 0xA8u) & 0x3FFu) * (6.2831853f / 1024.0f);
+    } else {
+        uint32_t car = 0x4BE248u + id * 688u;
+        wx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        wy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+        pz = (int32_t)MEM32(car + 0x258u) >> 16;
+        h = (float)(MEM16(car + 0x268u) & 0x3FFu) * (6.2831853f / 1024.0f);
+        if (corners_out) {
+            for (int k = 0; k < 4; k++) {
+                corners_out[k][0] = (float)(int32_t)MEM32(car + 0x38u + (uint32_t)k * 4u) / 65536.0f;
+                corners_out[k][1] = (float)(int32_t)MEM32(car + 0x4Cu + (uint32_t)k * 4u) / 65536.0f;
+            }
+        }
+    }
+    if (!joyride_map_has_roof_above((int)(wx / 64.0f), (int)(wy / 64.0f), pz)) return 0;
+    if (wx_out) *wx_out = wx;
+    if (wy_out) *wy_out = wy;
+    if (on_foot_out) *on_foot_out = on_foot;
+    if (heading_out) *heading_out = h;
+    return 1;
+}
+
+static void draw_underpass_xray(SDL_Renderer *r, int w, int h) {
+    float wx = 0, wy = 0, head = 0, corners[4][2];
+    int on_foot = 0;
+    if (!player_is_under_roof(&wx, &wy, &on_foot, &head, corners)) return;
+    float px, py;
+    if (!project_world(wx, wy, 0.0f, w, h, &px, &py)) return;
+    if (px < -40 || px > w + 40 || py < -40 || py > h + 40) return;
+
+    float fx = sinf(head), fy = cosf(head);
+    if (!on_foot) {
+        float sx[4], sy[4];
+        for (int k = 0; k < 4; k++) {
+            if (!project_world(corners[k][0], corners[k][1], 0.0f, w, h, &sx[k], &sy[k])) return;
+        }
+        /* Translucent cyan X-ray fill + crisp outline + forward hood chevron */
+        SDL_Vertex tri1[3] = {
+            { { sx[0], sy[0] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+            { { sx[1], sy[1] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+            { { sx[2], sy[2] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+        };
+        SDL_Vertex tri2[3] = {
+            { { sx[0], sy[0] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+            { { sx[2], sy[2] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+            { { sx[3], sy[3] }, { 0.12f, 0.90f, 1.0f, 0.28f }, { 0, 0 } },
+        };
+        SDL_RenderGeometry(r, NULL, tri1, 3, NULL, 0);
+        SDL_RenderGeometry(r, NULL, tri2, 3, NULL, 0);
+        SDL_SetRenderDrawColor(r, 85, 240, 255, 240);
+        for (int k = 0; k < 4; k++) draw_thick_line(r, sx[k], sy[k], sx[(k + 1) & 3], sy[(k + 1) & 3]);
+        float nx = px + fx * 11.0f, ny = py + fy * 11.0f;
+        SDL_SetRenderDrawColor(r, 255, 235, 90, 245);
+        draw_thick_line(r, px, py, nx, ny);
+    } else {
+        /* Crisp 12-segment cyan ring + heading indicator for occluded pedestrian */
+        const float rad = 7.5f;
+        SDL_SetRenderDrawColor(r, 85, 240, 255, 240);
+        for (int i = 0; i < 12; i++) {
+            float a0 = (float)i * (6.2831853f / 12.0f);
+            float a1 = (float)(i + 1) * (6.2831853f / 12.0f);
+            draw_thick_line(r, px + cosf(a0) * rad, py + sinf(a0) * rad, px + cosf(a1) * rad, py + sinf(a1) * rad);
+        }
+        SDL_SetRenderDrawColor(r, 255, 235, 90, 245);
+        draw_thick_line(r, px, py, px + fx * 12.0f, py + fy * 12.0f);
+    }
 }
 
 static void draw_pill(SDL_Renderer *r, float cx, float cy, const char *txt,
@@ -786,6 +919,7 @@ int joyride_hud_overlay_active(int in_play) {
             float pl[2], obj[2][2];
             if (joyride_map_dots(pl, obj, 2) > 0) return 1;
         }
+        if (player_is_under_roof(NULL, NULL, NULL, NULL, NULL)) return 1;
         return 0;
     }
     if (g_osk_open) return 1;
@@ -807,6 +941,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
             if (joyride_map_open()) {
                 draw_map_hud(r, w, h);
             } else {
+                draw_underpass_xray(r, w, h);
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);
                 draw_recall_banner(r, w, h);
             }

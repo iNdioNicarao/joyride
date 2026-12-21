@@ -16,6 +16,7 @@ uint32_t joyride_gbh_export(const char *name, uint32_t lifted);   /* GTA2's rend
 float joyride_gta2_zoom_t(uint32_t cam);       /* the zoom with the screen's shape, for a camera (gbh.c) */
 uint32_t joyride_gta2_zoom_height(uint32_t h, float t);   /* a camera height for it */
 float joyride_gta2_drawn_t(void);                    /* the frame being drawn: that, or 1 */
+int  joyride_gta2_drawn_cam(float out[3]);           /* cam_x, cam_y, cam_h (blocks) as last drawn */
 void joyride_gta2_radio(int dir);                  /* the next (+1) or the previous (-1) station */
 void joyride_gta2_frame_start(void);
 /* GTA2's cheats: the game's own debug flags (bytes it reads from its
@@ -163,6 +164,9 @@ void joyride_autozoom_step_speed(float speed_norm);
 uint32_t joyride_zoom_height(uint32_t z);
 void joyride_smooth_offset(float *x, float *y);
 int  joyride_smooth_frame_kind(void);     /* the camera's rounding (smooth.c) */
+int  joyride_camera_drawn_view(float out[8]);        /* vcx, vcy, vw, vh, cam_x, cam_y, cam_z_st, scale */
+int  joyride_map_has_roof_above(int bx, int by, int player_z_px);
+int  joyride_map_is_solid_wall(int bx, int by, int z_px);
 void joyride_hw_offset(float *x, float *y);         /* for the draw's quads (hwrender.c) */         /* the play view (display.c) */
 const uint8_t *joyride_map_picture(int *size, int *id);
 int  joyride_map_dots(float player[2], float obj[][2], int max);
@@ -241,6 +245,8 @@ typedef struct {
     int autozoom;           /* speed-adaptive vehicle camera auto-zoom */
     int aimassist;          /* narrow +/-15 deg on-foot soft aim-assist */
     int mods;               /* non-destructive mods/<profile>/ folder overlay */
+    int pitch;              /* angled 3D oblique camera pitch (0 classic, 1 subtle 12°, 2 Chinatown 18°) */
+    int lookahead;          /* dynamic high-speed velocity camera look-ahead */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
@@ -250,6 +256,8 @@ const char *joyride_filter_key(int mode);
 const char *joyride_filter_label(int mode);
 const char *joyride_radar_key(int mode);
 const char *joyride_radar_label(int mode);
+const char *joyride_pitch_key(int mode);
+const char *joyride_pitch_label(int mode);
 void joyride_toast(const char *fmt, ...);
 int  joyride_toast_active(void);
 const char *joyride_toast_text(uint8_t *alpha_out);

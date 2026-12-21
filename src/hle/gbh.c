@@ -26,6 +26,7 @@
  * in over about a third of a second; and a screen wider than 4:3 is drawn
  * as 4:3 is up and down, with more city sideways.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,27 +140,85 @@ static const uint32_t k_cam_off[3] = { 0x98u, 0x9Cu, CAM_HEIGHT };
 static int32_t g_cprev[3], g_ccur[3], g_csaved[3];
 static uint32_t g_cstep, g_cpstep, g_ccam;
 static int g_cmoved;
+static float g_look2_x, g_look2_y;
+static uint32_t g_look2_step;
+static float g_drawn2_cam[3];
+static int g_drawn2_valid;
+
+int joyride_gta2_drawn_cam(float out[3]) {
+    if (!g_drawn2_valid || !out) return 0;
+    out[0] = g_drawn2_cam[0], out[1] = g_drawn2_cam[1], out[2] = g_drawn2_cam[2];
+    return 1;
+}
+
 static void cam_in(void) {
     uint32_t cam = MEM32(CAMERA_PTR);
     g_cmoved = 0;
-    if (!cam || joyride_gta2_lerp_t < 0) return;
-    uint32_t step = joyride_gta2_lerp_step;
-    if (joyride_gta2_lerp_real && (step != g_cstep || cam != g_ccam)) {
+    if (!cam) { g_drawn2_valid = 0; return; }
+    int32_t raw[3];
+    for (int k = 0; k < 3; k++) raw[k] = (int32_t)MEM32(cam + k_cam_off[k]);
+    uint32_t step = MEM32(0x5E5BF8u);
+    if (joyride_gta2_lerp_t >= 0) step = joyride_gta2_lerp_step;
+
+    int can_lerp = 0;
+    if (joyride_gta2_lerp_t >= 0) {
+        if (joyride_gta2_lerp_real && (step != g_cstep || cam != g_ccam)) {
+            memcpy(g_cprev, g_ccur, sizeof g_cprev);
+            memcpy(g_ccur, raw, sizeof g_ccur);
+            g_cpstep = cam == g_ccam ? g_cstep : 0, g_cstep = step, g_ccam = cam;
+        }
+        if (cam == g_ccam && step == g_cstep && g_cpstep + 1 == step) {
+            int32_t dx = g_ccur[0] - g_cprev[0], dy = g_ccur[1] - g_cprev[1];
+            if (dx <= 4 * 16384 && dx >= -4 * 16384 && dy <= 4 * 16384 && dy >= -4 * 16384) can_lerp = 1;
+        }
+    } else if (step != g_cstep || cam != g_ccam) {
         memcpy(g_cprev, g_ccur, sizeof g_cprev);
-        for (int k = 0; k < 3; k++) g_ccur[k] = (int32_t)MEM32(cam + k_cam_off[k]);
+        memcpy(g_ccur, raw, sizeof g_ccur);
         g_cpstep = cam == g_ccam ? g_cstep : 0, g_cstep = step, g_ccam = cam;
     }
-    if (cam != g_ccam || step != g_cstep || g_cpstep + 1 != step) return;
-    for (int k = 0; k < 2; k++) {                            /* moved further than a step can: a cut */
-        int32_t d = g_ccur[k] - g_cprev[k];
-        if (d > 4 * 16384 || d < -4 * 16384) return;
+
+    if (step != g_look2_step) {
+        g_look2_step = step;
+        uint32_t pl = joyride_gta2_player();
+        uint32_t ped = (pl >= 0x10000u && pl < 0x7F000000u) ? MEM32(pl + 0x168u) : 0;
+        uint32_t spr = (ped >= 0x10000u && ped < 0x7F000000u) ? MEM32(ped + 0x80u) : 0;
+        int on_foot = spr >= 0x10000u && spr < 0x7F000000u && MEM32(spr + 8u) == ped;
+        if (joyride_cfg.lookahead && !on_foot && g_cpstep + 1 == step) {
+            float dx = (float)(g_ccur[0] - g_cprev[0]), dy = (float)(g_ccur[1] - g_cprev[1]);
+            float sp = hypotf(dx, dy);
+            if (sp < 2.5f * 16384.0f) {
+                float tx = dx * 4.5f, ty = dy * 4.5f;
+                float mag = hypotf(tx, ty), max_l = 2.1f * 16384.0f;
+                if (mag > max_l) { tx *= max_l / mag; ty *= max_l / mag; }
+                g_look2_x += (tx - g_look2_x) * 0.14f;
+                g_look2_y += (ty - g_look2_y) * 0.14f;
+            }
+        } else {
+            g_look2_x *= 0.85f;
+            g_look2_y *= 0.85f;
+            if (fabsf(g_look2_x) < 64.0f) g_look2_x = 0.0f;
+            if (fabsf(g_look2_y) < 64.0f) g_look2_y = 0.0f;
+        }
     }
-    float t = joyride_gta2_lerp_t;
-    for (int k = 0; k < 3; k++) {
-        g_csaved[k] = (int32_t)MEM32(cam + k_cam_off[k]);
-        MEM32(cam + k_cam_off[k]) = (uint32_t)(g_cprev[k] + (int32_t)((float)(g_ccur[k] - g_cprev[k]) * t));
+
+    float lx = joyride_cfg.lookahead ? g_look2_x : 0.0f;
+    float ly = joyride_cfg.lookahead ? g_look2_y : 0.0f;
+    if (can_lerp || lx != 0.0f || ly != 0.0f) {
+        float t = can_lerp ? joyride_gta2_lerp_t : 1.0f;
+        for (int k = 0; k < 3; k++) g_csaved[k] = raw[k];
+        int32_t nx = (can_lerp ? (g_cprev[0] + (int32_t)((float)(g_ccur[0] - g_cprev[0]) * t)) : raw[0]) + (int32_t)lx;
+        int32_t ny = (can_lerp ? (g_cprev[1] + (int32_t)((float)(g_ccur[1] - g_cprev[1]) * t)) : raw[1]) + (int32_t)ly;
+        int32_t nh = can_lerp ? (g_cprev[2] + (int32_t)((float)(g_ccur[2] - g_cprev[2]) * t)) : raw[2];
+        MEM32(cam + k_cam_off[0]) = (uint32_t)nx;
+        MEM32(cam + k_cam_off[1]) = (uint32_t)ny;
+        MEM32(cam + k_cam_off[2]) = (uint32_t)nh;
+        g_ccam = cam;
+        g_cmoved = 1;
     }
-    g_cmoved = 1;
+    g_drawn2_cam[0] = (float)(int32_t)MEM32(cam + 0x98u) / 16384.0f;
+    g_drawn2_cam[1] = (float)(int32_t)MEM32(cam + 0x9Cu) / 16384.0f;
+    g_drawn2_cam[2] = (float)(int32_t)MEM32(cam + CAM_HEIGHT) / 16384.0f;
+    g_drawn2_valid = 1;
 }
 /* JOYRIDE_GTA2_LERP_TRACE=1: each frame's time, step, t and the camera's
  * place it is drawn from (x, y in blocks): x should move by about the

@@ -41,6 +41,7 @@
  * and exit; joyride_smooth_wait runs from the frame's safe point.
  * Off when the limiter is (F8), and in the game's alternate draw mode.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,7 +149,7 @@ void joyride_smooth_sprite_in(uint32_t a) {
     int k = g_sn++;
     if (k >= SDEPTH) return;
     g_saddr[k] = 0;
-    if (!g_drawing || !a) return;
+    if (!g_drawing || !joyride_smooth || !a) return;
     int32_t pos[3];
     uint16_t ang;
     if (!track(a, pos, &ang)) return;
@@ -171,12 +172,23 @@ void joyride_smooth_sprite_out(void) {
 static const int k_cam[] = { 0x18, 0x1C, 0x20, 0x24, 0x28 };
 #define NCAM (int)(sizeof k_cam / sizeof *k_cam)
 static int32_t g_cprev[NCAM], g_ccur[NCAM], g_csave[NCAM];
+static int32_t g_vcy_save;
+static int g_cam_modified;
 static uint32_t g_cstamp = ~0u;
 static int g_chas;
+static double g_look_x, g_look_y;
+static float g_drawn_view[8];
+static int g_drawn_valid;
 
 static uint32_t view(void) { return 0x74F160u + MEM32(0x74F83C) * 444u; }
 
 static float g_off_x, g_off_y;              /* the camera's rounding, screen pixels */
+
+int joyride_camera_drawn_view(float out[8]) {
+    if (!g_drawn_valid || !out) return 0;
+    memcpy(out, g_drawn_view, sizeof g_drawn_view);
+    return 1;
+}
 
 static void camera_apply(void) {
     uint32_t v = view();
@@ -187,29 +199,90 @@ static void camera_apply(void) {
         if (g_chas) memcpy(g_cprev, g_ccur, sizeof g_cprev);
         memcpy(g_ccur, now, sizeof now);
         g_cstamp = g_step;
-        if (g_chas && (abs(g_ccur[1] - g_cprev[1]) > 64 * 8 || abs(g_ccur[2] - g_cprev[2]) > 64 * 8)) g_chas = 0;
+        if (g_chas && (abs(g_ccur[1] - g_cprev[1]) > 64 * 8 || abs(g_ccur[2] - g_cprev[2]) > 64 * 8)) {
+            g_chas = 0;
+            g_look_x = g_look_y = 0.0;
+        }
+        /* Smoothed high-speed velocity look-ahead when driving */
+        int driving = MEM32(v + 0xA4u) != 2u;
+        if (joyride_cfg.lookahead && driving && g_chas) {
+            double dx = (double)(g_ccur[1] - g_cprev[1]);
+            double dy = (double)(g_ccur[2] - g_cprev[2]);
+            double sp = hypot(dx, dy);
+            if (sp < 160.0) {
+                double tx = dx * 5.2, ty = dy * 5.2;
+                double mag = hypot(tx, ty);
+                if (mag > 140.0) { tx *= 140.0 / mag; ty *= 140.0 / mag; }
+                g_look_x += (tx - g_look_x) * 0.12;
+                g_look_y += (ty - g_look_y) * 0.12;
+            }
+        } else {
+            g_look_x *= 0.85;
+            g_look_y *= 0.85;
+            if (fabs(g_look_x) < 0.25) g_look_x = 0.0;
+            if (fabs(g_look_y) < 0.25) g_look_y = 0.0;
+        }
     }
     memcpy(g_csave, now, sizeof now);
+    g_vcy_save = (int32_t)MEM32(v + 0x04u);
     g_off_x = g_off_y = 0;
-    if (!g_chas) return;
-    for (int i = 0; i < NCAM; i++) MEM32(v + (uint32_t)k_cam[i]) = (uint32_t)lerp(g_cprev[i], g_ccur[i], g_t);
-    /* The camera is in whole world pixels (+0x1C, +0x20): at 4K one is ~3
-     * screen pixels, so the scroll moved in uneven jumps and the sprites,
-     * placed finer, shook against it. What the rounding left is given to
-     * the GPU renderer, which shifts the world and the sprites by it
-     * (joyride_smooth_offset, hwrender.c), in screen pixels at street level:
-     * scale / (the renderer's camera height + 320); measured against the
-     * streets' tiles on screen (64 pixels each). */
-    {
-        double fx = g_cprev[1] + (double)(g_ccur[1] - g_cprev[1]) * g_t / 65536.0;
-        double fy = g_cprev[2] + (double)(g_ccur[2] - g_cprev[2]) * g_t / 65536.0;
-        double z = (int32_t)joyride_zoom_height(MEM32(v + 0x18)) + 320.0, sc = (int32_t)MEM32(v + 0x24);
-        double px = z > 0 ? sc / z : 0;
-        g_off_x = (float)(-(fx - (int32_t)MEM32(v + 0x1C)) * px);
-        g_off_y = (float)(-(fy - (int32_t)MEM32(v + 0x20)) * px);
+    g_cam_modified = 0;
+
+    int use_lerp = joyride_smooth && g_chas;
+    double pitch_wy = joyride_cfg.pitch == 2 ? 176.0 : (joyride_cfg.pitch == 1 ? 112.0 : 0.0);
+    double lx = joyride_cfg.lookahead ? g_look_x : 0.0;
+    double ly = joyride_cfg.lookahead ? g_look_y : 0.0;
+
+    double fx = use_lerp ? (g_cprev[1] + (double)(g_ccur[1] - g_cprev[1]) * g_t / 65536.0) : (double)now[1];
+    double fy = use_lerp ? (g_cprev[2] + (double)(g_ccur[2] - g_cprev[2]) * g_t / 65536.0) : (double)now[2];
+    int32_t cz_raw = use_lerp ? lerp(g_cprev[0], g_ccur[0], g_t) : now[0];
+    int32_t cs_raw = use_lerp ? lerp(g_cprev[3], g_ccur[3], g_t) : now[3];
+    int32_t zm_raw = use_lerp ? lerp(g_cprev[4], g_ccur[4], g_t) : now[4];
+    double z = (double)(int32_t)joyride_zoom_height((uint32_t)cz_raw) + 320.0;
+    double sc = (double)cs_raw;
+    double px = z > 1.0 ? sc / z : 0.0;
+    int32_t dvcy = (int32_t)llround(pitch_wy * px);
+
+    if (use_lerp || pitch_wy != 0.0 || lx != 0.0 || ly != 0.0) {
+        double wx = fx + lx;
+        double wy = fy + ly + pitch_wy;
+        if (wx < 128.0) wx = 128.0;
+        if (wx > 16256.0) wx = 16256.0;
+        if (wy < 128.0) wy = 128.0;
+        if (wy > 16256.0) wy = 16256.0;
+        int32_t iwx = (int32_t)floor(wx);
+        int32_t iwy = (int32_t)floor(wy);
+        MEM32(v + 0x18u) = (uint32_t)cz_raw;
+        MEM32(v + 0x1Cu) = (uint32_t)iwx;
+        MEM32(v + 0x20u) = (uint32_t)iwy;
+        MEM32(v + 0x24u) = (uint32_t)cs_raw;
+        MEM32(v + 0x28u) = (uint32_t)zm_raw;
+        MEM32(v + 0x04u) = (uint32_t)(g_vcy_save + dvcy);
+        g_off_x = (float)(-(wx - (double)iwx) * px);
+        g_off_y = (float)(-(wy - (double)iwy) * px);
+        hle_call_guest(0x43B7E0, 0, NULL);                     /* the renderer's copies of the view */
+        hle_call_guest(0x43B780, 0, NULL);
+        g_cam_modified = 1;
+        g_drawn_view[0] = (float)(int32_t)MEM32(v + 0x00u);
+        g_drawn_view[1] = (float)(g_vcy_save + dvcy);
+        g_drawn_view[2] = (float)(int32_t)MEM32(v + 0x08u);
+        g_drawn_view[3] = (float)(int32_t)MEM32(v + 0x0Cu);
+        g_drawn_view[4] = (float)wx;
+        g_drawn_view[5] = (float)wy;
+        g_drawn_view[6] = (float)z;
+        g_drawn_view[7] = (float)sc;
+        g_drawn_valid = 1;
+    } else {
+        g_drawn_view[0] = (float)(int32_t)MEM32(v + 0x00u);
+        g_drawn_view[1] = (float)g_vcy_save;
+        g_drawn_view[2] = (float)(int32_t)MEM32(v + 0x08u);
+        g_drawn_view[3] = (float)(int32_t)MEM32(v + 0x0Cu);
+        g_drawn_view[4] = (float)now[1];
+        g_drawn_view[5] = (float)now[2];
+        g_drawn_view[6] = (float)z;
+        g_drawn_view[7] = (float)sc;
+        g_drawn_valid = 1;
     }
-    hle_call_guest(0x43B7E0, 0, NULL);                     /* the renderer's copies of the view */
-    hle_call_guest(0x43B780, 0, NULL);
 }
 
 void joyride_smooth_offset(float *x, float *y) { *x = g_off_x, *y = g_off_y; }
@@ -219,8 +292,10 @@ int joyride_smooth_frame_kind(void) { return g_extra; }
 
 static void camera_restore(void) {
     g_off_x = g_off_y = 0;
-    if (!g_chas) return;
+    if (!g_cam_modified) return;
+    g_cam_modified = 0;
     uint32_t v = view();
+    MEM32(v + 0x04u) = (uint32_t)g_vcy_save;
     for (int i = 0; i < NCAM; i++) MEM32(v + (uint32_t)k_cam[i]) = (uint32_t)g_csave[i];
     hle_call_guest(0x43B7E0, 0, NULL);
     hle_call_guest(0x43B780, 0, NULL);
@@ -280,7 +355,13 @@ void joyride_smooth_begin(void) {
     joyride_hw_begin();                     /* the hardware renderer's draw starts (hwrender.c) */
     g_step++;
     g_real_shown = 0;
-    if (!active()) return;
+    if (!active()) {
+        if (MEM8(0x502F34) && MEM32(0x504CB8) == 32 && MEM32(0x51323C) == 0 && (joyride_cfg.pitch || joyride_cfg.lookahead))
+            begin(65536, 1);
+        else
+            g_drawn_valid = 0;
+        return;
+    }
     int32_t t = 0;
     uint64_t period = period_now(), now = SDL_GetTicksNS();
     if (period && g_on_now) {
