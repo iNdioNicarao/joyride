@@ -18,13 +18,23 @@
  * and plays its sounds as plain samples.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <SDL3/SDL.h>
+#ifdef JOYRIDE_WITH_FFMPEG
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/samplefmt.h>
+#endif
 
 #include "win32hle.h"
 #include "joyride_hle.h"
@@ -68,7 +78,13 @@ typedef struct {
     uint64_t pos;                   /* 32.32 fixed-point frames */
     uint8_t  buf[65536];            /* read cache */
     uint32_t buf_frame, buf_frames;
-    int      track, base_track;     /* music: the track playing, the one the game asked for */
+    int      track, base_track;     /* music: logical station (1..N) playing, and game's base station */
+    int      is_car_radio;          /* 1: in-vehicle tunable radio; 0: menu/ambience/speech */
+    int      is_custom;             /* 1: Custom FM PCM playlist stream */
+    int16_t *pcm_buf;               /* Custom FM decoded 48kHz stereo S16 PCM */
+    uint32_t pcm_frames;
+    int      custom_idx;
+    int      custom_advance;        /* set by mixer when Custom FM song finishes; handled on main thread */
 } stream_t;
 
 typedef struct {
@@ -311,6 +327,8 @@ static int adpcm_block(stream_t *s, uint32_t block) {
 }
 
 static uint32_t stream_frames(const stream_t *s) {
+    if (s->is_custom) return s->pcm_frames;
+    if (!s->channels || !s->bits) return 0;
     return s->adpcm ? adpcm_frames(s) : s->data_len / (uint32_t)(s->channels * s->bits / 8);
 }
 
@@ -333,6 +351,27 @@ static int stream_fetch(stream_t *s, uint32_t fi) {
 }
 
 static void mix_stream(stream_t *s, int32_t *out, int frames) {
+    if (s->is_custom) {
+        if (!s->pcm_buf || !s->pcm_frames) return;
+        uint64_t step = ((uint64_t)s->rate << 32) / OUT_RATE;
+        int gl, gr;
+        pan_gains(s->volume, 64, &gl, &gr);
+        for (int i = 0; i < frames; i++) {
+            uint32_t fi = (uint32_t)(s->pos >> 32);
+            if (fi >= s->pcm_frames) {
+                s->custom_advance = 1;
+                s->pos = 0;
+                return;
+            }
+            int sl = s->pcm_buf[2u * fi];
+            int sr = s->pcm_buf[2u * fi + 1u];
+            out[2 * i]     += sl * gl >> 14;
+            out[2 * i + 1] += sr * gr >> 14;
+            s->pos += step;
+        }
+        return;
+    }
+    if (!s->f) return;
     uint64_t step = ((uint64_t)s->rate << 32) / OUT_RATE;
     uint32_t fb = (uint32_t)(s->channels * s->bits / 8);
     int gl, gr;
@@ -468,6 +507,13 @@ static void a_startup(void)  { g_t0_ms = SDL_GetTicks(); RET(1, 0); }
 static void a_shutdown(void) {
     for (int i = 0; i < MAX_TIMERS; i++) if (g_timer[i].used) g_timer[i].released = 1;
     if (g_sdl_out) { SDL_DestroyAudioStream(g_sdl_out); g_sdl_out = NULL; }
+    pthread_mutex_lock(&g_mix);
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        if (g_stream[i].f) fclose(g_stream[i].f);
+        free(g_stream[i].pcm_buf);
+        memset(&g_stream[i], 0, sizeof g_stream[i]);
+    }
+    pthread_mutex_unlock(&g_mix);
     RET(0, 0);
 }
 static void a_set_preference(void) { RET(0, 2); }            /* (number, value) -> previous */
@@ -601,25 +647,45 @@ static int wav_parse(stream_t *s) {
     }
 }
 
-/* ---- the radio: L1/R1 in a car (src/platform/pad.c) ------------------------
- * GTA plays one of ten music files, ..//music//trackN.wav, as a car's
- * radio; a station is a track. joyride_radio_step moves the playing music
- * to the next or previous track without stopping it; a car the game starts
- * music for afresh gets its own station again. */
+/* ---- the radio: L1/R1 in a car (src/platform/pad.c) & Pager 3:FM -----------
+ * Fixes the 2004 Rockstar Classics GTA 1 WINO Track1..Track10.wav shift where
+ * Track1.wav is the GTA Theme ("Joyride"), Track2..Track8.wav are the 7 radio
+ * stations, Track9.wav is the Police Radio Scanner, and Track10.wav is on-foot
+ * City Street Ambience — while leaving retail CD and London 1969/1961 untouched.
+ * Also supports a Custom FM playlist from mods/<profile>/radio/ & mods/radio/. */
 #define TRACKS 10
+#define MAX_CUSTOM_TRACKS 128
 static int g_radio_offset;
 static int g_last_radio_track = 1;
+static int g_pending_preset_station;
+static int g_rc_layout = -1; /* -1 unprobed, 0 retail/London, 1 Rockstar Classics GTA1 */
 
-static const char *const k_gta1_stations[TRACKS] = {
-    "The Fix FM",
+/* Logical station names for Rockstar Classics GTA 1 (1..9 + optional 10 Custom FM) */
+static const char *const k_gta1_rc_stations[9] = {
     "Head Radio",
     "B'klyn Underground",
     "N-CT FM",
     "Fergus Buckner FM",
     "It's Unleashed",
+    "The Fix FM",
     "Funkotronic",
-    "GTA Theme FM",
+    "Joyride Theme FM",
     "Police Scanner",
+};
+
+/* Logical station -> physical Track<N>.wav file number on Rockstar Classics GTA 1 */
+static const int k_gta1_rc_phys[9] = { 2, 3, 4, 5, 6, 7, 8, 1, 9 };
+
+static const char *const k_gta1_classic_stations[TRACKS] = {
+    "Head Radio",
+    "B'klyn Underground",
+    "N-CT FM",
+    "Fergus Buckner FM",
+    "It's Unleashed",
+    "The Fix FM",
+    "Funkotronic",
+    "Police Scanner",
+    "Joyride Theme FM",
     "Studio Mix",
 };
 
@@ -635,6 +701,17 @@ static const char *const k_london_stations[TRACKS] = {
     "Pirate 69 FM",
     "Carnaby Beat",
 };
+
+typedef struct {
+    char path[1024];
+    char title[96];
+} custom_track_t;
+
+static custom_track_t g_custom_tracks[MAX_CUSTOM_TRACKS];
+static int g_custom_count;
+static int g_custom_scanned;
+static int g_custom_cur_idx;
+static char g_custom_title[96];
 
 static int is_london_radio(void) {
     const char *p = getenv("JOYRIDE_PROFILE");
@@ -652,83 +729,455 @@ static int is_london_radio(void) {
     return 0;
 }
 
+static int wav_probe_secs(const char *guest_path) {
+    char host[1024];
+    if (!hle_host_path(guest_path, host, sizeof host)) return -1;
+    stream_t t;
+    memset(&t, 0, sizeof t);
+    t.f = fopen(host, "rb");
+    if (!t.f) return -1;
+    int ok = wav_parse(&t);
+    fclose(t.f);
+    if (!ok || t.rate <= 0) return -1;
+    return (int)(stream_frames(&t) / (uint32_t)t.rate);
+}
+
+static int is_rockstar_classics_gta1_layout(void) {
+    if (joyride_game != 1 || is_london_radio()) return 0;
+    if (g_rc_layout >= 0) return g_rc_layout;
+    int d1 = wav_probe_secs("..//music//track1.wav");
+    int d9 = wav_probe_secs("..//music//track9.wav");
+    int d10 = wav_probe_secs("..//music//track10.wav");
+    if (d1 >= 90 && d1 <= 180 && d9 >= 35 && d9 <= 90 && d10 >= 45 && d10 <= 110) {
+        g_rc_layout = 1;
+        fprintf(stderr, "[mss] Rockstar Classics GTA1 WAV layout detected (track1=%ds track9=%ds track10=%ds): remapping radio/scanner/ambience\n",
+                d1, d9, d10);
+    } else {
+        g_rc_layout = 0;
+    }
+    return g_rc_layout;
+}
+
+static int has_audio_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || !dot[1]) return 0;
+    if (!strcasecmp(dot, ".wav")) return 1;
+#ifdef JOYRIDE_WITH_FFMPEG
+    if (!strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".ogg") ||
+        !strcasecmp(dot, ".flac") || !strcasecmp(dot, ".m4a") ||
+        !strcasecmp(dot, ".aac") || !strcasecmp(dot, ".opus"))
+        return 1;
+#endif
+    return 0;
+}
+
+static int cmp_custom_track(const void *a, const void *b) {
+    return strcasecmp(((const custom_track_t *)a)->title, ((const custom_track_t *)b)->title);
+}
+
+static void custom_radio_scan(void) {
+    if (g_custom_scanned) return;
+    g_custom_scanned = 1;
+    g_custom_count = 0;
+    char dirs[2][1024];
+    int nd = joyride_mods_radio_dirs(dirs);
+    for (int di = 0; di < nd && g_custom_count < MAX_CUSTOM_TRACKS; di++) {
+        DIR *d = opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) && g_custom_count < MAX_CUSTOM_TRACKS) {
+            if (e->d_name[0] == '.' || !has_audio_ext(e->d_name)) continue;
+            char full[1024];
+            snprintf(full, sizeof full, "%s/%s", dirs[di], e->d_name);
+            struct stat st;
+            if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            custom_track_t *ct = &g_custom_tracks[g_custom_count++];
+            snprintf(ct->path, sizeof ct->path, "%s", full);
+            snprintf(ct->title, sizeof ct->title, "%s", e->d_name);
+            char *dot = strrchr(ct->title, '.');
+            if (dot) *dot = 0;
+        }
+        closedir(d);
+    }
+    if (g_custom_count > 1)
+        qsort(g_custom_tracks, (size_t)g_custom_count, sizeof g_custom_tracks[0], cmp_custom_track);
+    if (g_custom_count > 0)
+        fprintf(stderr, "[mss] Custom FM: found %d user track%s\n", g_custom_count, g_custom_count == 1 ? "" : "s");
+}
+
+static int base_station_count(void) {
+    if (is_london_radio()) return TRACKS;
+    return is_rockstar_classics_gta1_layout() ? 9 : TRACKS;
+}
+
+static int custom_fm_station_id(void) {
+    custom_radio_scan();
+    return g_custom_count > 0 ? (base_station_count() + 1) : 0;
+}
+
+int joyride_radio_station_count(void) {
+    int base = base_station_count();
+    return custom_fm_station_id() ? (base + 1) : base;
+}
+
+const char *joyride_radio_custom_track_title(void) {
+    return g_custom_title[0] ? g_custom_title : "";
+}
+
 const char *joyride_radio_name(int track) {
-    if (track < 1 || track > TRACKS) track = 1;
-    return is_london_radio() ? k_london_stations[track - 1] : k_gta1_stations[track - 1];
+    int cfm = custom_fm_station_id();
+    if (cfm && track == cfm) return "Custom FM";
+    int base = base_station_count();
+    if (track < 1 || track > base) track = 1;
+    if (is_london_radio()) return k_london_stations[track - 1];
+    if (is_rockstar_classics_gta1_layout()) return k_gta1_rc_stations[track - 1];
+    return k_gta1_classic_stations[track - 1];
 }
 
 int joyride_radio_current(void) {
     pthread_mutex_lock(&g_mix);
     int cur = g_last_radio_track;
     for (int i = 0; i < MAX_STREAMS; i++) {
-        if (g_stream[i].handle && g_stream[i].track) {
+        if (g_stream[i].handle && g_stream[i].is_car_radio && g_stream[i].track) {
             cur = g_stream[i].track;
             break;
         }
     }
     pthread_mutex_unlock(&g_mix);
-    return (cur >= 1 && cur <= TRACKS) ? cur : 1;
+    int max_st = joyride_radio_station_count();
+    return (cur >= 1 && cur <= max_st) ? cur : 1;
+}
+
+static int gta1_player_in_vehicle(void) {
+    if (joyride_game != 1 || !MEM8(0x502F34u)) return 0;
+    if (MEM32(0x4AB2E0u) == 0x0Au) return 0; /* on-foot city ambience active */
+    uint32_t p = MEM32(0x74F83Cu) & 3u;
+    uint32_t rec = 0x74F160u + p * 444u;
+    return MEM32(rec + 0xA4u) != 2u; /* 2 == on foot */
 }
 
 static int track_of(const char *name) {
     const char *t = strstr(name, "track");
+    if (!t) t = strstr(name, "Track");
+    if (!t) t = strstr(name, "TRACK");
     int n;
-    if (!t || !strstr(name, "music") || sscanf(t + 5, "%d", &n) != 1 || n < 1 || n > TRACKS) return 0;
+    if (!t || (!strstr(name, "music") && !strstr(name, "MUSIC") && !strstr(name, "Music")) ||
+        sscanf(t + 5, "%d", &n) != 1 || n < 1 || n > TRACKS)
+        return 0;
     return n;
 }
 
-static FILE *open_track(int n, stream_t *s) {
+static int station_to_phys_file(int station) {
+    if (!is_london_radio() && is_rockstar_classics_gta1_layout()) {
+        if (station >= 1 && station <= 9) return k_gta1_rc_phys[station - 1];
+        return 2;
+    }
+    if (station < 1 || station > TRACKS) return 1;
+    return station;
+}
+
+static int decode_wav_to_s16_stereo(const char *host, int16_t **out_pcm, uint32_t *out_frames) {
+    SDL_AudioSpec src_spec;
+    Uint8 *src_buf = NULL;
+    Uint32 src_len = 0;
+    if (!SDL_LoadWAV(host, &src_spec, &src_buf, &src_len)) return 0;
+    SDL_AudioSpec dst_spec = { SDL_AUDIO_S16, 2, OUT_RATE };
+    Uint8 *dst_buf = NULL;
+    int dst_len = 0;
+    bool ok = SDL_ConvertAudioSamples(&src_spec, src_buf, (int)src_len, &dst_spec, &dst_buf, &dst_len);
+    SDL_free(src_buf);
+    if (!ok || !dst_buf || dst_len < 4) {
+        if (dst_buf) SDL_free(dst_buf);
+        return 0;
+    }
+    int16_t *pcm = (int16_t *)malloc((size_t)dst_len);
+    if (!pcm) { SDL_free(dst_buf); return 0; }
+    memcpy(pcm, dst_buf, (size_t)dst_len);
+    SDL_free(dst_buf);
+    *out_pcm = pcm;
+    *out_frames = (uint32_t)(dst_len / 4);
+    return 1;
+}
+
+#ifdef JOYRIDE_WITH_FFMPEG
+static int decode_ffmpeg_to_s16_stereo(const char *host, int16_t **out_pcm, uint32_t *out_frames) {
+    AVFormatContext *fmt = NULL;
+    if (avformat_open_input(&fmt, host, NULL, NULL) < 0) return 0;
+    if (avformat_find_stream_info(fmt, NULL) < 0) { avformat_close_input(&fmt); return 0; }
+    int si = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    if (si < 0) { avformat_close_input(&fmt); return 0; }
+    AVCodecParameters *par = fmt->streams[si]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+    if (!codec) { avformat_close_input(&fmt); return 0; }
+    AVCodecContext *cc = avcodec_alloc_context3(codec);
+    if (!cc || avcodec_parameters_to_context(cc, par) < 0 || avcodec_open2(cc, codec, NULL) < 0) {
+        if (cc) avcodec_free_context(&cc);
+        avformat_close_input(&fmt);
+        return 0;
+    }
+    int src_ch = cc->ch_layout.nb_channels > 0 ? cc->ch_layout.nb_channels : 2;
+    int src_rate = cc->sample_rate > 0 ? cc->sample_rate : 44100;
+    SDL_AudioSpec src_spec = { SDL_AUDIO_F32, src_ch > 2 ? 2 : src_ch, src_rate };
+    SDL_AudioSpec dst_spec = { SDL_AUDIO_S16, 2, OUT_RATE };
+    SDL_AudioStream *conv = SDL_CreateAudioStream(&src_spec, &dst_spec);
+    if (!conv) {
+        avcodec_free_context(&cc);
+        avformat_close_input(&fmt);
+        return 0;
+    }
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    float *tmp = NULL;
+    size_t tmp_cap = 0;
+    uint8_t *pcm_bytes = NULL;
+    size_t pcm_len = 0, pcm_cap = 0;
+    const size_t max_bytes = 96u * 1024u * 1024u; /* cap 96 MB (~8.5 min stereo 48kHz) per song */
+    int out_ch = src_spec.channels;
+
+    while (pkt && fr && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == si && avcodec_send_packet(cc, pkt) >= 0) {
+            while (avcodec_receive_frame(cc, fr) >= 0) {
+                int ns = fr->nb_samples;
+                size_t need = (size_t)ns * (size_t)out_ch;
+                if (need > tmp_cap) {
+                    float *nt = (float *)realloc(tmp, need * sizeof(float));
+                    if (!nt) break;
+                    tmp = nt;
+                    tmp_cap = need;
+                }
+                int f = fr->format;
+                int planar = av_sample_fmt_is_planar((enum AVSampleFormat)f);
+                int nch = fr->ch_layout.nb_channels > 0 ? fr->ch_layout.nb_channels : src_ch;
+                for (int i = 0; i < ns; i++) {
+                    for (int c = 0; c < out_ch; c++) {
+                        int sc = c < nch ? c : 0;
+                        float v = 0.0f;
+                        if (f == AV_SAMPLE_FMT_FLTP) v = ((const float *)fr->data[sc])[i];
+                        else if (f == AV_SAMPLE_FMT_FLT) v = ((const float *)fr->data[0])[i * nch + sc];
+                        else if (f == AV_SAMPLE_FMT_S16P) v = ((const int16_t *)fr->data[sc])[i] / 32768.0f;
+                        else if (f == AV_SAMPLE_FMT_S16) v = ((const int16_t *)fr->data[0])[i * nch + sc] / 32768.0f;
+                        else if (f == AV_SAMPLE_FMT_S32P) v = (float)(((const int32_t *)fr->data[sc])[i] / 2147483648.0);
+                        else if (f == AV_SAMPLE_FMT_S32) v = (float)(((const int32_t *)fr->data[0])[i * nch + sc] / 2147483648.0);
+                        else if (f == AV_SAMPLE_FMT_DBLP) v = (float)((const double *)fr->data[sc])[i];
+                        else if (f == AV_SAMPLE_FMT_DBL) v = (float)((const double *)fr->data[0])[i * nch + sc];
+                        else if (f == AV_SAMPLE_FMT_U8P) v = (((const uint8_t *)fr->data[sc])[i] - 128) / 128.0f;
+                        else if (f == AV_SAMPLE_FMT_U8) v = (((const uint8_t *)fr->data[0])[i * nch + sc] - 128) / 128.0f;
+                        (void)planar;
+                        tmp[(size_t)i * (size_t)out_ch + (size_t)c] = v;
+                    }
+                }
+                SDL_PutAudioStreamData(conv, tmp, (int)(need * sizeof(float)));
+                int avail = SDL_GetAudioStreamAvailable(conv);
+                if (avail > 0 && pcm_len + (size_t)avail <= max_bytes) {
+                    if (pcm_len + (size_t)avail > pcm_cap) {
+                        size_t nc = pcm_cap ? pcm_cap * 2 : 1024u * 1024u;
+                        while (nc < pcm_len + (size_t)avail) nc *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(pcm_bytes, nc);
+                        if (!nb) break;
+                        pcm_bytes = nb;
+                        pcm_cap = nc;
+                    }
+                    int got = SDL_GetAudioStreamData(conv, pcm_bytes + pcm_len, avail);
+                    if (got > 0) pcm_len += (size_t)got;
+                }
+                av_frame_unref(fr);
+            }
+        }
+        av_packet_unref(pkt);
+        if (pcm_len >= max_bytes) break;
+    }
+    SDL_FlushAudioStream(conv);
+    int avail = SDL_GetAudioStreamAvailable(conv);
+    if (avail > 0 && pcm_len + (size_t)avail <= max_bytes) {
+        if (pcm_len + (size_t)avail > pcm_cap) {
+            uint8_t *nb = (uint8_t *)realloc(pcm_bytes, pcm_len + (size_t)avail);
+            if (nb) { pcm_bytes = nb; pcm_cap = pcm_len + (size_t)avail; }
+        }
+        if (pcm_len + (size_t)avail <= pcm_cap) {
+            int got = SDL_GetAudioStreamData(conv, pcm_bytes + pcm_len, avail);
+            if (got > 0) pcm_len += (size_t)got;
+        }
+    }
+    free(tmp);
+    if (fr) av_frame_free(&fr);
+    if (pkt) av_packet_free(&pkt);
+    SDL_DestroyAudioStream(conv);
+    avcodec_free_context(&cc);
+    avformat_close_input(&fmt);
+    if (!pcm_bytes || pcm_len < 4) { free(pcm_bytes); return 0; }
+    *out_pcm = (int16_t *)pcm_bytes;
+    *out_frames = (uint32_t)(pcm_len / 4);
+    return 1;
+}
+#endif
+
+static int decode_custom_track(int idx, int16_t **out_pcm, uint32_t *out_frames) {
+    if (idx < 0 || idx >= g_custom_count) return 0;
+    const char *path = g_custom_tracks[idx].path;
+    const char *dot = strrchr(path, '.');
+    if (dot && !strcasecmp(dot, ".wav")) {
+        if (decode_wav_to_s16_stereo(path, out_pcm, out_frames)) return 1;
+    }
+#ifdef JOYRIDE_WITH_FFMPEG
+    if (decode_ffmpeg_to_s16_stereo(path, out_pcm, out_frames)) return 1;
+#endif
+    return 0;
+}
+
+static FILE *open_phys_track(int phys_n, stream_t *s) {
     char guest[64], host[1024];
-    snprintf(guest, sizeof guest, "..//music//track%d.wav", n);
+    snprintf(guest, sizeof guest, "..//music//track%d.wav", phys_n);
     if (!hle_host_path(guest, host, sizeof host)) return NULL;
-    stream_t t = *s;
+    stream_t t;
+    memset(&t, 0, sizeof t);
     t.f = fopen(host, "rb");
     if (!t.f) return NULL;
     if (!wav_parse(&t)) { fclose(t.f); return NULL; }
     s->data_off = t.data_off, s->data_len = t.data_len;
     s->channels = t.channels, s->bits = t.bits, s->rate = t.rate;
+    s->adpcm = t.adpcm, s->block_align = t.block_align, s->spb = t.spb;
     return t.f;
 }
 
-void joyride_radio_step(int dir) {
+static int switch_stream_to_station(int target_station, int update_offset) {
+    int cfm = custom_fm_station_id();
+    int total = joyride_radio_station_count();
+    if (target_station < 1 || target_station > total) return 0;
+
+    int16_t *new_pcm = NULL;
+    uint32_t new_pcm_frames = 0;
+    int chosen_cidx = g_custom_cur_idx;
+    if (cfm && target_station == cfm) {
+        if (g_custom_count <= 0) return 0;
+        for (int tries = 0; tries < g_custom_count; tries++) {
+            int ci = (g_custom_cur_idx + tries) % g_custom_count;
+            if (decode_custom_track(ci, &new_pcm, &new_pcm_frames)) {
+                chosen_cidx = ci;
+                break;
+            }
+        }
+        if (!new_pcm) return 0;
+    }
+
     int tuned = 0;
+    int16_t *old_pcm[MAX_STREAMS] = { NULL };
+    int n_old = 0;
     pthread_mutex_lock(&g_mix);
-    g_radio_offset = ((g_radio_offset + dir) % TRACKS + TRACKS) % TRACKS;
     for (int i = 0; i < MAX_STREAMS; i++) {
         stream_t *s = &g_stream[i];
-        if (!s->handle || !s->track) continue;
-        int n = (s->base_track - 1 + g_radio_offset) % TRACKS + 1;
-        FILE *f = open_track(n, s);
-        if (!f) continue;
-        fclose(s->f);
-        s->f = f, s->track = n, s->pos = 0, s->buf_frames = 0;
-        g_last_radio_track = n;
-        tuned = n;
-        fprintf(stderr, "[mss] radio: track %d (%s)\n", n, joyride_radio_name(n));
+        if (!s->handle || !s->is_car_radio) continue;
+        if (cfm && target_station == cfm) {
+            if (s->f) { fclose(s->f); s->f = NULL; }
+            if (s->pcm_buf) old_pcm[n_old++] = s->pcm_buf;
+            s->pcm_buf = new_pcm;
+            s->pcm_frames = new_pcm_frames;
+            new_pcm = NULL; /* ownership transferred (only 1 car radio stream active at once) */
+            s->is_custom = 1;
+            s->custom_idx = chosen_cidx;
+            s->custom_advance = 0;
+            s->channels = 2; s->bits = 16; s->rate = OUT_RATE; s->adpcm = 0;
+            s->track = target_station;
+            s->pos = 0; s->buf_frames = 0;
+            g_custom_cur_idx = chosen_cidx;
+            snprintf(g_custom_title, sizeof g_custom_title, "%s", g_custom_tracks[chosen_cidx].title);
+        } else {
+            int phys = station_to_phys_file(target_station);
+            FILE *f = open_phys_track(phys, s);
+            if (!f) continue;
+            if (s->f) fclose(s->f);
+            if (s->pcm_buf) { old_pcm[n_old++] = s->pcm_buf; s->pcm_buf = NULL; }
+            s->pcm_frames = 0; s->is_custom = 0; s->custom_advance = 0;
+            s->f = f; s->track = target_station; s->pos = 0; s->buf_frames = 0;
+        }
+        g_last_radio_track = target_station;
+        if (update_offset && s->base_track > 0)
+            g_radio_offset = ((target_station - s->base_track) % total + total) % total;
+        tuned = target_station;
+        fprintf(stderr, "[mss] radio: FM %d (%s)%s%s\n", target_station, joyride_radio_name(target_station),
+                (cfm && target_station == cfm) ? " -> " : "",
+                (cfm && target_station == cfm) ? g_custom_title : "");
+        break;
     }
     pthread_mutex_unlock(&g_mix);
-    if (tuned) joyride_toast("FM %d: %s", tuned, joyride_radio_name(tuned));
+    free(new_pcm);
+    for (int i = 0; i < n_old; i++) free(old_pcm[i]);
+    return tuned;
+}
+
+void joyride_radio_poll(void) {
+    if (joyride_game != 1) return;
+    int need_idx = -1;
+    int slot = -1;
+    pthread_mutex_lock(&g_mix);
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        if (g_stream[i].handle && g_stream[i].is_custom && g_stream[i].custom_advance && g_custom_count > 0) {
+            slot = i;
+            need_idx = (g_stream[i].custom_idx + 1) % g_custom_count;
+            g_stream[i].custom_advance = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mix);
+    if (slot < 0 || need_idx < 0) return;
+    int16_t *pcm = NULL;
+    uint32_t frames = 0;
+    int chosen = need_idx;
+    for (int tries = 0; tries < g_custom_count; tries++) {
+        int ci = (need_idx + tries) % g_custom_count;
+        if (decode_custom_track(ci, &pcm, &frames)) { chosen = ci; break; }
+    }
+    if (!pcm) return;
+    int16_t *old = NULL;
+    pthread_mutex_lock(&g_mix);
+    if (g_stream[slot].handle && g_stream[slot].is_custom) {
+        old = g_stream[slot].pcm_buf;
+        g_stream[slot].pcm_buf = pcm;
+        g_stream[slot].pcm_frames = frames;
+        g_stream[slot].custom_idx = chosen;
+        g_stream[slot].pos = 0;
+        g_custom_cur_idx = chosen;
+        snprintf(g_custom_title, sizeof g_custom_title, "%s", g_custom_tracks[chosen].title);
+        pcm = NULL;
+    }
+    pthread_mutex_unlock(&g_mix);
+    free(old);
+    free(pcm);
+}
+
+void joyride_radio_step(int dir) {
+    if (joyride_game == 1 && !gta1_player_in_vehicle()) return;
+    int total = joyride_radio_station_count();
+    if (total <= 0) return;
+    int cur = joyride_radio_current();
+    int next = ((cur - 1 + dir) % total + total) % total + 1;
+    int tuned = switch_stream_to_station(next, 1);
+    if (tuned) {
+        int cfm = custom_fm_station_id();
+        if (cfm && tuned == cfm && g_custom_title[0])
+            joyride_toast("FM %d: Custom FM - %.28s", tuned, g_custom_title);
+        else
+            joyride_toast("FM %d: %s", tuned, joyride_radio_name(tuned));
+    }
 }
 
 int joyride_radio_select(int track) {
-    if (track < 1 || track > TRACKS) return 0;
+    int total = joyride_radio_station_count();
+    if (track < 1 || track > total) return 0;
     int tuned = 0;
-    pthread_mutex_lock(&g_mix);
-    g_last_radio_track = track;
-    for (int i = 0; i < MAX_STREAMS; i++) {
-        stream_t *s = &g_stream[i];
-        if (!s->handle || !s->track) continue;
-        FILE *f = open_track(track, s);
-        if (!f) continue;
-        fclose(s->f);
-        s->f = f, s->track = track, s->pos = 0, s->buf_frames = 0;
-        g_radio_offset = ((track - s->base_track) % TRACKS + TRACKS) % TRACKS;
-        tuned = 1;
-        fprintf(stderr, "[mss] radio select: track %d (%s)\n", track, joyride_radio_name(track));
+    if (joyride_game != 1 || gta1_player_in_vehicle())
+        tuned = switch_stream_to_station(track, 1);
+    if (tuned) {
+        g_pending_preset_station = 0;
+        int cfm = custom_fm_station_id();
+        if (cfm && track == cfm && g_custom_title[0])
+            joyride_toast("FM %d: Custom FM - %.28s", track, g_custom_title);
+        else
+            joyride_toast("FM %d: %s", track, joyride_radio_name(track));
+    } else {
+        g_last_radio_track = track;
+        g_pending_preset_station = track;
+        joyride_toast("Preset FM %d: %s (enter a car)", track, joyride_radio_name(track));
     }
-    pthread_mutex_unlock(&g_mix);
-    if (tuned) joyride_toast("FM %d: %s", track, joyride_radio_name(track));
-    else joyride_toast("Preset FM %d: %s (enter a car)", track, joyride_radio_name(track));
     return tuned;
 }
 
@@ -736,9 +1185,64 @@ int joyride_radio_select(int track) {
 static void a_open_stream(void) {
     const char *name = ASTR(1);
     char host[1024];
-    if (!hle_host_path(name, host, sizeof host)) {
-        fprintf(stderr, "[mss] open_stream %s: not found\n", name);
-        RET(0, 3);
+    char remap_guest[64];
+    const char *open_name = name;
+    int guest_trk = track_of(name);
+    int logical_station = 0;
+    int is_car_radio = 0;
+
+    if (joyride_game == 1 && guest_trk > 0 && g_cur_func != 0x0040C300u) {
+        int in_play = (MEM8(0x502F34u) != 0);
+        int native_paused = (MEM32(0x513240u) == 2u);
+        if (is_rockstar_classics_gta1_layout()) {
+            if (!in_play || native_paused) {
+                /* Front-end menu / pause theme: Track1.wav ("Joyride") stays Track1.wav */
+                logical_station = 0;
+                is_car_radio = 0;
+            } else if (guest_trk == 9) {
+                /* On-foot street ambience: game requests track9.wav, Rockstar Classics put it in Track10.wav */
+                snprintf(remap_guest, sizeof remap_guest, "..//music//track10.wav");
+                open_name = remap_guest;
+                logical_station = 0;
+                is_car_radio = 0;
+            } else if (guest_trk == 8) {
+                /* Emergency / Police car radio scanner: game requests track8.wav -> Track9.wav */
+                snprintf(remap_guest, sizeof remap_guest, "..//music//track9.wav");
+                open_name = remap_guest;
+                logical_station = 9;
+                is_car_radio = 1;
+            } else if (guest_trk >= 1 && guest_trk <= 7) {
+                /* Civilian car radio stations 1..7: shifted +1 to Track2.wav..Track8.wav */
+                snprintf(remap_guest, sizeof remap_guest, "..//music//track%d.wav", guest_trk + 1);
+                open_name = remap_guest;
+                logical_station = guest_trk;
+                is_car_radio = 1;
+            } else {
+                logical_station = 0;
+                is_car_radio = 0;
+            }
+        } else {
+            /* Retail CD / London 1969 / London 1961: preserve original track numbering,
+             * only marking in-vehicle streams as tunable car radio. */
+            if (in_play && !native_paused && MEM32(0x4AB2E0u) != 0x0Au) {
+                logical_station = guest_trk;
+                is_car_radio = 1;
+            }
+        }
+    }
+
+    int preset_use = 0;
+    if (is_car_radio && g_pending_preset_station > 0) {
+        preset_use = g_pending_preset_station;
+        g_pending_preset_station = 0;
+    }
+
+    if (!hle_host_path(open_name, host, sizeof host)) {
+        /* Fallback to original guest name if remapped file is missing */
+        if (open_name == name || !hle_host_path(name, host, sizeof host)) {
+            fprintf(stderr, "[mss] open_stream %s: not found\n", name);
+            RET(0, 3);
+        }
     }
     pthread_mutex_lock(&g_mix);
     for (int i = 0; i < MAX_STREAMS; i++) if (!g_stream[i].handle) {
@@ -749,28 +1253,40 @@ static void a_open_stream(void) {
             if (s->f) fclose(s->f);
             memset(s, 0, sizeof *s);
             pthread_mutex_unlock(&g_mix);
-            fprintf(stderr, "[mss] open_stream %s: not a PCM WAV\n", name);
+            fprintf(stderr, "[mss] open_stream %s: not a PCM WAV\n", open_name);
             RET(0, 3);
         }
         s->handle = new_handle(64);
         s->status = SMP_STOPPED; s->volume = 127; s->loops = 1;
-        if (getenv("JOYRIDE_GTA2_LOG")) fprintf(stderr, "[mss] t=%u stream %s (from 0x%08X)\n", (unsigned)SDL_GetTicks(), name, g_cur_func);
-        if ((s->track = s->base_track = track_of(name))) {
+        s->is_car_radio = is_car_radio;
+        if (getenv("JOYRIDE_GTA2_LOG") || getenv("JOYRIDE_AUDIO_LOG"))
+            fprintf(stderr, "[mss] t=%u stream %s -> %s (station=%d car=%d from 0x%08X)\n",
+                    (unsigned)SDL_GetTicks(), name, open_name, logical_station, is_car_radio, g_cur_func);
+        if (is_car_radio && logical_station > 0) {
+            s->track = s->base_track = logical_station;
             g_radio_offset = 0;   /* a new car's own station */
             g_last_radio_track = s->track;
         }
         uint32_t h = s->handle;
         pthread_mutex_unlock(&g_mix);
+        if (preset_use > 0) switch_stream_to_station(preset_use, 1);
         RET(h, 3);
     }
     pthread_mutex_unlock(&g_mix);
     RET(0, 3);
 }
 static void a_close_stream(void) {
+    int16_t *old_pcm = NULL;
     pthread_mutex_lock(&g_mix);
     stream_t *s = stream_of(A32(0));
-    if (s) { if (s->f) fclose(s->f); hle_free(hle_ptr(s->handle)); memset(s, 0, sizeof *s); }
+    if (s) {
+        if (s->f) fclose(s->f);
+        old_pcm = s->pcm_buf;
+        hle_free(hle_ptr(s->handle));
+        memset(s, 0, sizeof *s);
+    }
     pthread_mutex_unlock(&g_mix);
+    free(old_pcm);
     RET(0, 1);
 }
 

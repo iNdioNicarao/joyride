@@ -113,8 +113,11 @@ int  joyride_pad_connected(void);               /* 1: gamepad attached */
 void joyride_pad_rumble(uint16_t lo, uint16_t hi, uint32_t ms);
 void joyride_radio_step(int dir);
 int  joyride_radio_current(void);
+int  joyride_radio_station_count(void);
 const char *joyride_radio_name(int track);
+const char *joyride_radio_custom_track_title(void);
 int  joyride_radio_select(int track);
+void joyride_radio_poll(void);
 void joyride_game_hold(int on);                 /* the game's sound, timers and clock held (the pause) */
 
 /* the city map (src/platform/map.c) */
@@ -232,6 +235,7 @@ const char *joyride_mods_dir(void);
 int  joyride_mods_count(void);
 int  joyride_mods_resolve(const char *rel_or_name, char *out, size_t n);
 int  joyride_mods_texture_png(uint64_t hash, char *out, size_t n);
+int  joyride_mods_radio_dirs(char out_dirs[2][1024]);
 
 /* mission guidance, briefing log, soft aim-assist & on-screen keyboard (guidance.c) */
 void joyride_guidance_step(void);

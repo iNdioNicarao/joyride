@@ -432,6 +432,8 @@ void joyride_guidance_step(void) {
         }
     }
 
+    joyride_radio_poll();
+
     /* Poll active mission/event timer and latch initial total + start alert */
     {
         joyride_timer_info_t ti;
@@ -2372,7 +2374,7 @@ static int pager_tab_rows(int tab) {
     switch (tab) {
     case PAGER_TAB_MSGS: return g_nbriefs > 0 ? g_nbriefs : 1;
     case PAGER_TAB_GPS:  return joyride_game == 1 ? 6 : 2;
-    case PAGER_TAB_FM:   return joyride_game == 1 ? 10 : 2;
+    case PAGER_TAB_FM:   return joyride_game == 1 ? joyride_radio_station_count() : 2;
     case PAGER_TAB_TAXI: return joyride_game == 1 ? 2 : 1;
     default: return 1;
     }
@@ -2384,7 +2386,8 @@ static void pager_step_tab(int dir) {
     if (g_pager_row[g_pager_tab] >= n) g_pager_row[g_pager_tab] = 0;
     if (g_pager_tab == PAGER_TAB_FM && joyride_game == 1) {
         int cur = joyride_radio_current() - 1;
-        if (cur >= 0 && cur < 10) g_pager_row[PAGER_TAB_FM] = cur;
+        int nst = joyride_radio_station_count();
+        if (cur >= 0 && cur < nst) g_pager_row[PAGER_TAB_FM] = cur;
     }
 }
 
@@ -2714,17 +2717,22 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
         int sel = g_pager_row[PAGER_TAB_FM];
         if (joyride_game == 1) {
             int cur = joyride_radio_current();
-            char hdr[56];
+            int nst = joyride_radio_station_count();
+            if (sel >= nst) sel = 0;
+            char hdr[60];
             snprintf(hdr, sizeof hdr, "TUNED FM %02d: %.28s", cur, joyride_radio_name(cur));
             SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
             SDL_RenderDebugText(r, cx0, cy0, hdr);
+            int per_col = (nst + 1) / 2;
+            if (per_col < 5) per_col = 5;
+            float row_step = per_col > 5 ? 16.0f : 19.0f;
             float col_w = cw * 0.5f;
-            for (int i = 0; i < 10; i++) {
-                int col = i / 5;
-                int rr  = i % 5;
+            for (int i = 0; i < nst; i++) {
+                int col = i / per_col;
+                int rr  = i % per_col;
                 float rx = cx0 + (float)col * col_w;
-                float ry = cy0 + 17.0f + (float)rr * 19.0f;
-                SDL_FRect bar = { rx - 2.0f, ry - 2.0f, col_w - 4.0f, 14.0f };
+                float ry = cy0 + 16.0f + (float)rr * row_step;
+                SDL_FRect bar = { rx - 2.0f, ry - 2.0f, col_w - 4.0f, 13.0f };
                 if (i == sel) {
                     SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
                     SDL_RenderFillRect(r, &bar);
@@ -2736,8 +2744,14 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
                 snprintf(st, sizeof st, "%c%02d %.18s", (i + 1 == cur) ? '*' : ' ', i + 1, joyride_radio_name(i + 1));
                 SDL_RenderDebugText(r, rx + 1.0f, ry + 1.0f, st);
             }
+            const char *ctitle = joyride_radio_custom_track_title();
+            char foot[64];
+            if (!strcmp(joyride_radio_name(cur), "Custom FM") && ctitle[0])
+                snprintf(foot, sizeof foot, "NOW PLAYING: %.32s", ctitle);
+            else
+                snprintf(foot, sizeof foot, "OK: TUNE STATION LIVE IN ANY VEHICLE");
             SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
-            SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "OK: TUNE STATION LIVE IN ANY VEHICLE");
+            SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, foot);
         } else {
             char hdr[56];
             snprintf(hdr, sizeof hdr, "NOW PLAYING: %.28s", joyride_gta2_radio_name());

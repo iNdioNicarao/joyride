@@ -149,7 +149,7 @@ static int join_component(char *out, size_t n, const char *anchor, const char *c
 /* ---- overlays (writes & mods) -------------------------------------------- */
 
 static char *g_overlay_base, *g_overlay;
-static char *g_mods_base, *g_mods_dir;
+static char *g_mods_base, *g_mods_root, *g_mods_dir;
 static int g_mods_count;
 
 void hle_set_overlay(const char *base, const char *overlay) {
@@ -189,8 +189,8 @@ static int count_mod_files(const char *dir, int depth) {
 }
 
 void joyride_mods_init(const char *install_root, const char *data_dir, const char *profile) {
-    free(g_mods_base); free(g_mods_dir);
-    g_mods_base = g_mods_dir = NULL;
+    free(g_mods_base); free(g_mods_root); free(g_mods_dir);
+    g_mods_base = g_mods_root = g_mods_dir = NULL;
     g_mods_count = 0;
     if (!install_root || !data_dir) return;
 
@@ -200,6 +200,9 @@ void joyride_mods_init(const char *install_root, const char *data_dir, const cha
     char root_mods[1024], sub[1024], readme[1056];
     snprintf(root_mods, sizeof root_mods, "%s/mods", data_dir);
     mkdirs_local(root_mods);
+    char global_radio[1056];
+    snprintf(global_radio, sizeof global_radio, "%s/radio", root_mods);
+    mkdirs_local(global_radio);
     static const char *const k_profiles[] = { "gta1", "london1969", "london1961", "gta2" };
     for (int i = 0; i < 4; i++) {
         snprintf(sub, sizeof sub, "%s/%s", root_mods, k_profiles[i]);
@@ -207,9 +210,11 @@ void joyride_mods_init(const char *install_root, const char *data_dir, const cha
     }
     snprintf(sub, sizeof sub, "%s/%s", root_mods, prof);
     mkdirs_local(sub);
-    char texdir[1056];
+    char texdir[1056], radiodir[1056];
     snprintf(texdir, sizeof texdir, "%s/textures", sub);
     mkdirs_local(texdir);
+    snprintf(radiodir, sizeof radiodir, "%s/radio", sub);
+    mkdirs_local(radiodir);
 
     snprintf(readme, sizeof readme, "%s/README.txt", root_mods);
     if (access(readme, F_OK) != 0) {
@@ -223,6 +228,11 @@ void joyride_mods_init(const char *install_root, const char *data_dir, const cha
                 "  mods/london1969/  GTA: London 1969\n"
                 "  mods/london1961/  GTA: London 1961\n"
                 "  mods/gta2/        Grand Theft Auto 2 (1999)\n\n"
+                "Custom FM Radio Station:\n"
+                "  Drop .mp3, .ogg, .flac, .m4a, or .wav songs into:\n"
+                "    mods/<profile>/radio/   (profile-specific Custom FM)\n"
+                "    mods/radio/             (shared Custom FM across profiles)\n"
+                "  Then tune to Custom FM via L1/R1 or the [R3] Pager 3:FM tab in any car.\n\n"
                 "Supported drop-in overrides (preserve subfolders OR drop directly in the profile folder):\n"
                 "  - GTA 1 / London: STYLE001.G24..STYLE004.G24, NYC.CMP, SANB.CMP, MIAMI.CMP, UK.CMP,\n"
                 "                    MISSION.INI, custom soundtrack WAVs\n"
@@ -237,12 +247,27 @@ void joyride_mods_init(const char *install_root, const char *data_dir, const cha
             fclose(f);
         }
     }
+    char radio_readme[1088];
+    snprintf(radio_readme, sizeof radio_readme, "%s/README.txt", global_radio);
+    if (access(radio_readme, F_OK) != 0) {
+        FILE *f = fopen(radio_readme, "w");
+        if (f) {
+            fputs(
+                "Joyride Custom FM Radio\n"
+                "=======================\n\n"
+                "Drop .mp3, .ogg, .flac, .m4a, or .wav tracks here (or in mods/<profile>/radio/)\n"
+                "to enable the selectable Custom FM station in cars and the [R3] Pager 3:FM tab.\n",
+                f);
+            fclose(f);
+        }
+    }
 
     g_mods_base = realpath(install_root, NULL);
+    g_mods_root = realpath(root_mods, NULL);
     g_mods_dir = realpath(sub, NULL);
     if (!g_mods_base || !g_mods_dir) {
-        free(g_mods_base); free(g_mods_dir);
-        g_mods_base = g_mods_dir = NULL;
+        free(g_mods_base); free(g_mods_root); free(g_mods_dir);
+        g_mods_base = g_mods_root = g_mods_dir = NULL;
         return;
     }
     g_mods_count = count_mod_files(g_mods_dir, 0);
@@ -253,6 +278,19 @@ void joyride_mods_init(const char *install_root, const char *data_dir, const cha
 
 const char *joyride_mods_dir(void) { return g_mods_dir ? g_mods_dir : ""; }
 int joyride_mods_count(void) { return g_mods_count; }
+
+int joyride_mods_radio_dirs(char out_dirs[2][1024]) {
+    int n = 0;
+    out_dirs[0][0] = 0;
+    out_dirs[1][0] = 0;
+    if (g_mods_dir && *g_mods_dir) {
+        snprintf(out_dirs[n++], 1024, "%s/radio", g_mods_dir);
+    }
+    if (g_mods_root && *g_mods_root) {
+        snprintf(out_dirs[n++], 1024, "%s/radio", g_mods_root);
+    }
+    return n;
+}
 
 static int mods_lookup_path(const char *rel, char *out, size_t n) {
     if (!g_mods_dir || !rel || !*rel) return 0;
