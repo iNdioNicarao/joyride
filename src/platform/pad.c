@@ -294,9 +294,17 @@ void joyride_pad_throttle(uint32_t car) {
 }
 
 static void driving_modern(const pad_t *p, uint32_t rec) {
-    uint32_t car = 0x4BE248u + (MEM32(rec + 0xA8) & 0xFFFF) * 688u;
+    static uint32_t prev_cid = 0xFFFFFFFFu;
+    static float prev_cx, prev_cy;
+    uint32_t cid = MEM32(rec + 0xA8) & 0xFFFFu;
+    uint32_t car = 0x4BE248u + cid * 688u;
+    float cx = (float)(int32_t)MEM32(car + 0x250u) / 65536.0f;
+    float cy = (float)(int32_t)MEM32(car + 0x254u) / 65536.0f;
+    float spd = (cid == prev_cid) ? hypotf(cx - prev_cx, cy - prev_cy) : 0.0f;
+    if (spd > 200.0f) spd = 0.0f;
+    prev_cid = cid, prev_cx = cx, prev_cy = cy;
+
     int aiming = turret(p, car);
-    if (!aiming) steer((int)lrintf(dead(p->lx, 0.10f) * 7.0f));
     /* Progressive triggers: the game's throttle and brake are on or off
      * (0x40A39B only asks whether the level is nonzero), so joyride keeps
      * them on while a trigger is pressed at all, and scales the engine
@@ -308,6 +316,34 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     if (tf > 0.95f) tf = 1;
     if (tb > 0.95f) tb = 1;
     if (tf > 0) tb = 0;                                      /* both: accelerate wins */
+    int reversing = tb > 0.08f && tf <= 0.0f;
+    if (!aiming) {
+        int car_h = MEM16(car + 0x268u) & 0x3FF;
+        int s = 0;
+        if (joyride_cfg.steer_mode && !reversing) {
+            float sm = hypotf(p->lx, p->ly);
+            if (sm > 0.24f) {
+                int want = (int)lrintf(atan2f(p->lx, p->ly) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                int diff = ((want - car_h + 512) & 0x3FF) - 512;
+                if (diff > 6 || diff < -6) {
+                    s = (int)lrintf(-(float)diff / 16.0f);
+                    if (s == 0) s = diff > 0 ? -1 : 1;
+                    if (s < -7) s = -7;
+                    if (s > 7) s = 7;
+                }
+            }
+        } else {
+            s = (int)lrintf(dead(p->lx, 0.10f) * 7.0f);
+        }
+        /* Road-grid cardinal auto-centering assist (N/S/E/W: 0, 256, 512, 768) */
+        int handbrake = !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH));
+        if (joyride_cfg.steer_assist && s == 0 && !reversing && !handbrake && (tf > 0.10f || spd > 3.0f)) {
+            int rem = ((car_h + 128) & 0xFF) - 128;
+            if (rem >= 4 && rem <= 38) s = rem > 16 ? 2 : 1;
+            else if (rem <= -4 && rem >= -38) s = rem < -16 ? -2 : -1;
+        }
+        steer(s);
+    }
     int fwd = tf > 0 ? 3 : 0, back = tb > 0 ? 3 : 0;
     g_share_fwd = tf, g_share_back = tb, g_share_car = car;
     throttle(fwd, back);

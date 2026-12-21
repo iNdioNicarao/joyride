@@ -144,10 +144,44 @@ static int pace(pace_t *p, float share, int new_step) {
 }
 static pace_t g_steer_p, g_gas_p, g_brake_p;
 
-static uint32_t driving_modern(float lx, float lt, float rt, int new_step) {
+static uint32_t driving_modern(float lx, float ly, float lt, float rt, int new_step, uint32_t buttons) {
     uint32_t bits = 0;
-    float s = fabsf(lx) < 0.12f ? 0 : (fabsf(lx) - 0.12f) / 0.88f;
-    if (pace(&g_steer_p, s, new_step)) bits |= lx < 0 ? BTN(B_LEFT) : BTN(B_RIGHT);
+    float s_mag = 0.0f;
+    int s_dir = 0; /* -1 left, +1 right */
+    int reversing = lt > 0.10f && rt <= 0.05f;
+    int car_h = -1;
+    uint32_t pl = joyride_gta2_player();
+    if (pl >= 0x10000u && pl < 0x7F000000u) {
+        uint32_t car = MEM32(pl + 0x16Cu);
+        uint32_t cspr = (car >= 0x10000u && car < 0x7F000000u) ? MEM32(car + 0x50u) : 0;
+        if (cspr >= 0x10000u && cspr < 0x7F000000u) car_h = (int)(MEM16(cspr) % 1440u);
+    }
+    if (joyride_cfg.steer_mode && !reversing && car_h >= 0) {
+        float sm = hypotf(lx, ly);
+        if (sm > 0.24f) {
+            int want = (int)lroundf(atan2f(lx, ly) * 1440.0f / (2.0f * (float)M_PI));
+            want = (want % 1440 + 1440) % 1440;
+            int diff = want - car_h;
+            if (diff > 720) diff -= 1440;
+            if (diff < -720) diff += 1440;
+            if (diff > 10 || diff < -10) {
+                s_dir = diff > 0 ? -1 : 1;
+                s_mag = fabsf((float)diff) / 140.0f;
+                if (s_mag > 1.0f) s_mag = 1.0f;
+                if (s_mag < 0.22f) s_mag = 0.22f;
+            }
+        }
+    } else {
+        float s = fabsf(lx) < 0.12f ? 0.0f : (fabsf(lx) - 0.12f) / 0.88f;
+        if (s > 0.0f) { s_mag = s; s_dir = lx < 0 ? -1 : 1; }
+    }
+    if (joyride_cfg.steer_assist && s_dir == 0 && !reversing && car_h >= 0 && rt > 0.10f && !(buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH))) {
+        int rem = ((car_h + 180) % 360) - 180;
+        if (rem >= 5 && rem <= 52) { s_dir = 1; s_mag = rem > 22 ? 0.34f : 0.20f; }
+        else if (rem <= -5 && rem >= -52) { s_dir = -1; s_mag = rem < -22 ? 0.34f : 0.20f; }
+    }
+    if (s_dir != 0 && pace(&g_steer_p, s_mag, new_step)) bits |= s_dir < 0 ? BTN(B_LEFT) : BTN(B_RIGHT);
+    else if (s_dir == 0) pace(&g_steer_p, 0.0f, new_step);
     if (pace(&g_gas_p, rt < 0.05f ? 0 : rt, new_step)) bits |= BTN(B_FORWARD);
     if (pace(&g_brake_p, lt < 0.05f ? 0 : lt, new_step)) bits |= BTN(B_BACK);
     return bits;
@@ -287,7 +321,7 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
 
     if (!joyride_controls_modern) bits = classic(lx, ly, ax[4], ax[5]);
     else if (ped && spr) bits = on_foot_modern(lx, ly, rx, ry, ped, spr);
-    else bits = driving_modern(lx, ax[4], ax[5], new_step);
+    else bits = driving_modern(ax[0], ax[1], ax[4], ax[5], new_step, buttons);
     static const struct { int button, bit; } k_btn[] = {
         { SDL_GAMEPAD_BUTTON_WEST, B_ATTACK }, { SDL_GAMEPAD_BUTTON_SOUTH, B_JUMP },
         { SDL_GAMEPAD_BUTTON_NORTH, B_ENTER }, { SDL_GAMEPAD_BUTTON_EAST, B_SPECIAL },

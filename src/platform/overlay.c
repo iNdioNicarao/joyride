@@ -69,6 +69,8 @@ joyride_settings joyride_cfg = {
     .mods = 1,
     .pitch = 2,
     .lookahead = 1,
+    .steer_mode = 0,
+    .steer_assist = 1,
 };
 static char g_path[4096];
 
@@ -274,6 +276,8 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "mods")) joyride_cfg.mods = atoi(val) != 0;
         else if (!strcmp(key, "pitch")) joyride_cfg.pitch = parse_pitch(val);
         else if (!strcmp(key, "lookahead")) joyride_cfg.lookahead = atoi(val) != 0;
+        else if (!strcmp(key, "steering")) joyride_cfg.steer_mode = (!strcmp(val, "screen") || !strcmp(val, "camera") || atoi(val) == 1) ? 1 : 0;
+        else if (!strcmp(key, "steer_assist")) joyride_cfg.steer_assist = atoi(val) != 0;
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -308,6 +312,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_MODS")) && *e) joyride_cfg.mods = *e != '0';
     if ((e = getenv("JOYRIDE_PITCH")) && *e) joyride_cfg.pitch = parse_pitch(e);
     if ((e = getenv("JOYRIDE_LOOKAHEAD")) && *e) joyride_cfg.lookahead = *e != '0';
+    if ((e = getenv("JOYRIDE_STEERING")) && *e) joyride_cfg.steer_mode = (!strcmp(e, "screen") || !strcmp(e, "camera") || *e == '1') ? 1 : 0;
+    if ((e = getenv("JOYRIDE_STEER_ASSIST")) && *e) joyride_cfg.steer_assist = *e != '0';
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -351,6 +357,8 @@ void joyride_config_save(void) {
     fprintf(f, "mods=%d\n", joyride_cfg.mods);
     fprintf(f, "pitch=%s\n", joyride_pitch_key(joyride_cfg.pitch));
     fprintf(f, "lookahead=%d\n", joyride_cfg.lookahead);
+    fprintf(f, "steering=%s\n", joyride_cfg.steer_mode ? "screen" : "hood");
+    fprintf(f, "steer_assist=%d\n", joyride_cfg.steer_assist);
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
@@ -369,7 +377,7 @@ void joyride_config_save(void) {
 
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_MODS,
+       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
@@ -572,6 +580,14 @@ static void change(int dir) {
     case ITEM_CONTROLS:
         joyride_cfg.controls_modern = !joyride_cfg.controls_modern;
         joyride_controls_modern = joyride_cfg.controls_modern;
+        joyride_config_save();
+        break;
+    case ITEM_STEER_MODE:
+        joyride_cfg.steer_mode = !joyride_cfg.steer_mode;
+        joyride_config_save();
+        break;
+    case ITEM_STEER_ASSIST:
+        joyride_cfg.steer_assist = !joyride_cfg.steer_assist;
         joyride_config_save();
         break;
     case ITEM_SMOOTH:
@@ -876,6 +892,14 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_CONTROLS:
             snprintf(label, 32, "Controller");
             snprintf(val, 64, "%s", joyride_cfg.controls_modern ? "modern (twin stick)" : "classic (tank)");
+            break;
+        case ITEM_STEER_MODE:
+            snprintf(label, 32, "Car steering");
+            snprintf(val, 64, "%s", joyride_cfg.steer_mode ? "screen-relative" : "hood (classic)");
+            break;
+        case ITEM_STEER_ASSIST:
+            snprintf(label, 32, "Road-grid assist");
+            snprintf(val, 64, "%s", joyride_cfg.steer_assist ? "on" : "off");
             break;
         case ITEM_RUMBLE:
             snprintf(label, 32, "DS4 feedback");

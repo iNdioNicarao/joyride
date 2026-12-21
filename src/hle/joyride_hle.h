@@ -247,6 +247,8 @@ typedef struct {
     int mods;               /* non-destructive mods/<profile>/ folder overlay */
     int pitch;              /* angled 3D oblique camera pitch (0 classic, 1 subtle 12°, 2 Chinatown 18°) */
     int lookahead;          /* dynamic high-speed velocity camera look-ahead */
+    int steer_mode;         /* car steering: 0 hood-relative (classic), 1 screen-relative (stick-point) */
+    int steer_assist;       /* road-grid cardinal auto-centering steering assist */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
