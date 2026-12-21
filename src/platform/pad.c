@@ -225,11 +225,20 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
      * (its heading written, the game's turning left alone) */
     uint32_t ped = 0x7284E0 + id * 256;
     int diff = 0, s = 0;
-    if (g_aim_set) {
-        float ang = atan2f(g_aim_x, g_aim_y);
-        if (aiming) ang = joyride_aim_assist_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang);
-        int target = (int)lrintf(ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
-        if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+    int snap_hold = !aiming && ((p->lt > 0.35f) || !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
+    if (!joyride_wheel_open()) {
+        if (g_aim_set) {
+            float ang = atan2f(g_aim_x, g_aim_y);
+            if (aiming) ang = joyride_lockon_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang, 0);
+            else if (snap_hold) ang = joyride_lockon_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang, 1);
+            int target = (int)lrintf(ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+            if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+        } else if (snap_hold) {
+            float ang = (float)h * 2.0f * (float)M_PI / 1024.0f;
+            ang = joyride_lockon_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang, 1);
+            int target = (int)lrintf(ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+            if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+        }
     }
     steer(0);
 
@@ -252,7 +261,7 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
     hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
-    hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
+    if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
 }
 
@@ -356,7 +365,7 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
     int horn_l3 = (p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK));
     if (!aiming) hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)) || horn_l3);
-    hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));    /* the weapon, for drive-bys */
+    if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));    /* the weapon, for drive-bys */
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
 }
 
@@ -368,7 +377,7 @@ static void classic(const pad_t *p) {
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
     hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
-    hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
+    if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
 }
 
@@ -645,8 +654,8 @@ void joyride_pad_shutdown(void) {
 
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
-    static uint64_t r3_down_ms, share_down_ms;
-    static int r3_fired, share_fired;
+    static uint64_t r3_down_ms, share_down_ms, l1_down_ms;
+    static int r3_fired, share_fired, l1_tap_steps;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
@@ -698,6 +707,26 @@ void joyride_pad_input(uint32_t word) {
         r3_down_ms = share_down_ms = 0;
         prev = p.buttons;
         return;
+    }
+
+    /* L1 hold (>=180ms) = Radial Weapon Wheel; quick tap = previous weapon */
+    if (joyride_cfg.combat_hud && joyride_controls_modern) {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) l1_down_ms = now;
+        if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) && l1_down_ms && now - l1_down_ms >= 180u) {
+            float sx = hypotf(p.rx, p.ry) > 0.25f ? p.rx : p.lx;
+            float sy = hypotf(p.rx, p.ry) > 0.25f ? p.ry : p.ly;
+            joyride_wheel_update(1, sx, sy);
+        }
+        if (released & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+            if (joyride_wheel_open()) joyride_wheel_commit();
+            else if (l1_down_ms) l1_tap_steps = 2;
+            l1_down_ms = 0;
+        }
+        if (l1_tap_steps > 0) { hold(C_PREV, 1); l1_tap_steps--; }
+        else hold(C_PREV, 0);
+    } else {
+        joyride_wheel_update(0, 0.0f, 0.0f);
+        l1_down_ms = 0; l1_tap_steps = 0;
     }
 
     ds4_step_feedback(rec, on_foot);

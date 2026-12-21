@@ -275,8 +275,8 @@ void joyride_gta2_log_frame(void) {
 /* each poll in play: axes lx, ly, rx, ry, lt, rt (-1..1, 0..1), SDL's buttons */
 void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
     static uint32_t prev_buttons;
-    static uint64_t last_map_ms, r3_down_ms, share_down_ms;
-    static int r3_fired, share_fired;
+    static uint64_t last_map_ms, r3_down_ms, share_down_ms, l1_down_ms;
+    static int r3_fired, share_fired, l1_tap_steps;
     uint32_t released = prev_buttons & ~buttons;
     prev_buttons = buttons;
     uint64_t now = SDL_GetTicks();
@@ -319,16 +319,40 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
     }
     last_map_ms = 0;
 
+    /* L1 hold (>=180ms) = Radial Weapon Wheel; quick tap = previous weapon */
+    if (joyride_cfg.combat_hud && joyride_controls_modern) {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) l1_down_ms = now;
+        if ((buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) && l1_down_ms && now - l1_down_ms >= 180u) {
+            float sx = hypotf(ax[2], ax[3]) > 0.25f ? ax[2] : ax[0];
+            float sy = hypotf(ax[2], ax[3]) > 0.25f ? ax[3] : ax[1];
+            joyride_wheel_update(1, sx, sy);
+        }
+        if (released & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+            if (joyride_wheel_open()) joyride_wheel_commit();
+            else if (l1_down_ms) l1_tap_steps = 2;
+            l1_down_ms = 0;
+        }
+    } else {
+        joyride_wheel_update(0, 0.0f, 0.0f);
+        l1_down_ms = 0; l1_tap_steps = 0;
+    }
+
     if (!joyride_controls_modern) bits = classic(lx, ly, ax[4], ax[5]);
-    else if (ped && spr) bits = on_foot_modern(lx, ly, rx, ry, ped, spr);
+    else if (ped && spr) bits = on_foot_modern(lx, ly, joyride_wheel_open() ? 0.0f : rx, joyride_wheel_open() ? 0.0f : ry, ped, spr);
     else bits = driving_modern(ax[0], ax[1], ax[4], ax[5], new_step, buttons);
     static const struct { int button, bit; } k_btn[] = {
         { SDL_GAMEPAD_BUTTON_WEST, B_ATTACK }, { SDL_GAMEPAD_BUTTON_SOUTH, B_JUMP },
         { SDL_GAMEPAD_BUTTON_NORTH, B_ENTER }, { SDL_GAMEPAD_BUTTON_EAST, B_SPECIAL },
         { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, B_PREV }, { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, B_NEXT },
     };
-    for (size_t i = 0; i < sizeof k_btn / sizeof *k_btn; i++)
+    for (size_t i = 0; i < sizeof k_btn / sizeof *k_btn; i++) {
+        if (k_btn[i].bit == B_PREV && joyride_cfg.combat_hud && joyride_controls_modern) continue;
         if (buttons & BTN(k_btn[i].button)) bits |= BTN(k_btn[i].bit);
+    }
+    if (joyride_cfg.combat_hud && joyride_controls_modern && l1_tap_steps > 0) {
+        bits |= BTN(B_PREV);
+        if (new_step) l1_tap_steps--;
+    }
     if ((buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)))
         bits |= BTN(B_SPECIAL2);
     set_bits(bits);

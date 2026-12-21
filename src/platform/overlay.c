@@ -65,7 +65,7 @@ joyride_settings joyride_cfg = {
     .radar = 1,
     .guidance = 1,
     .autozoom = 1,
-    .aimassist = 1,
+    .aimassist = 2,
     .mods = 1,
     .pitch = 2,
     .lookahead = 1,
@@ -73,6 +73,7 @@ joyride_settings joyride_cfg = {
     .steer_assist = 1,
     .takedowns = 1,
     .audio_cues = 1,
+    .combat_hud = 1,
 };
 static char g_path[4096];
 
@@ -148,6 +149,24 @@ static int parse_pitch(const char *val) {
     if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "classic") || !strcmp(val, "vertical")) return 0;
     if (!strcmp(val, "1") || !strcmp(val, "subtle") || !strcmp(val, "low")) return 1;
     if (!strcmp(val, "2") || !strcmp(val, "chinatown") || !strcmp(val, "angled") || !strcmp(val, "high")) return 2;
+    int n = atoi(val);
+    return n < 0 ? 0 : n > 2 ? 2 : n;
+}
+
+static const char *const k_aim_keys[3]   = { "off", "soft", "lockon" };
+static const char *const k_aim_labels[3] = { "off", "soft (15 deg)", "smart lock-on" };
+
+const char *joyride_aimassist_key(int mode) {
+    return (mode >= 0 && mode < 3) ? k_aim_keys[mode] : "lockon";
+}
+const char *joyride_aimassist_label(int mode) {
+    return (mode >= 0 && mode < 3) ? k_aim_labels[mode] : "smart lock-on";
+}
+static int parse_aimassist(const char *val) {
+    if (!val || !*val) return 2;
+    if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "no")) return 0;
+    if (!strcmp(val, "1") || !strcmp(val, "soft")) return 1;
+    if (!strcmp(val, "2") || !strcmp(val, "lockon") || !strcmp(val, "smart") || !strcmp(val, "on")) return 2;
     int n = atoi(val);
     return n < 0 ? 0 : n > 2 ? 2 : n;
 }
@@ -274,7 +293,8 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "radar")) joyride_cfg.radar = parse_radar(val);
         else if (!strcmp(key, "guidance")) joyride_cfg.guidance = atoi(val) != 0;
         else if (!strcmp(key, "autozoom")) joyride_cfg.autozoom = atoi(val) != 0;
-        else if (!strcmp(key, "aimassist")) joyride_cfg.aimassist = atoi(val) != 0;
+        else if (!strcmp(key, "aimassist")) joyride_cfg.aimassist = parse_aimassist(val);
+        else if (!strcmp(key, "combat_hud")) joyride_cfg.combat_hud = atoi(val) != 0;
         else if (!strcmp(key, "mods")) joyride_cfg.mods = atoi(val) != 0;
         else if (!strcmp(key, "pitch")) joyride_cfg.pitch = parse_pitch(val);
         else if (!strcmp(key, "lookahead")) joyride_cfg.lookahead = atoi(val) != 0;
@@ -312,7 +332,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RADAR")) && *e) joyride_cfg.radar = parse_radar(e);
     if ((e = getenv("JOYRIDE_GUIDANCE")) && *e) joyride_cfg.guidance = *e != '0';
     if ((e = getenv("JOYRIDE_AUTOZOOM")) && *e) joyride_cfg.autozoom = *e != '0';
-    if ((e = getenv("JOYRIDE_AIMASSIST")) && *e) joyride_cfg.aimassist = *e != '0';
+    if ((e = getenv("JOYRIDE_AIMASSIST")) && *e) joyride_cfg.aimassist = parse_aimassist(e);
+    if ((e = getenv("JOYRIDE_COMBAT_HUD")) && *e) joyride_cfg.combat_hud = *e != '0';
     if ((e = getenv("JOYRIDE_MODS")) && *e) joyride_cfg.mods = *e != '0';
     if ((e = getenv("JOYRIDE_PITCH")) && *e) joyride_cfg.pitch = parse_pitch(e);
     if ((e = getenv("JOYRIDE_LOOKAHEAD")) && *e) joyride_cfg.lookahead = *e != '0';
@@ -359,7 +380,8 @@ void joyride_config_save(void) {
     fprintf(f, "radar=%s\n", joyride_radar_key(joyride_cfg.radar));
     fprintf(f, "guidance=%d\n", joyride_cfg.guidance);
     fprintf(f, "autozoom=%d\n", joyride_cfg.autozoom);
-    fprintf(f, "aimassist=%d\n", joyride_cfg.aimassist);
+    fprintf(f, "aimassist=%s\n", joyride_aimassist_key(joyride_cfg.aimassist));
+    fprintf(f, "combat_hud=%d\n", joyride_cfg.combat_hud);
     fprintf(f, "mods=%d\n", joyride_cfg.mods);
     fprintf(f, "pitch=%s\n", joyride_pitch_key(joyride_cfg.pitch));
     fprintf(f, "lookahead=%d\n", joyride_cfg.lookahead);
@@ -385,7 +407,7 @@ void joyride_config_save(void) {
 
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_MODS,
+       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
@@ -640,7 +662,11 @@ static void change(int dir) {
         joyride_config_save();
         break;
     case ITEM_AIMASSIST:
-        joyride_cfg.aimassist = !joyride_cfg.aimassist;
+        joyride_cfg.aimassist = (joyride_cfg.aimassist + dir + 3) % 3;
+        joyride_config_save();
+        break;
+    case ITEM_COMBAT_HUD:
+        joyride_cfg.combat_hud = !joyride_cfg.combat_hud;
         joyride_config_save();
         break;
     case ITEM_TAKEDOWNS:
@@ -942,8 +968,12 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             snprintf(val, 64, "%s", joyride_cfg.autozoom ? "on" : "off");
             break;
         case ITEM_AIMASSIST:
-            snprintf(label, 32, "Aim-assist");
-            snprintf(val, 64, "%s", joyride_cfg.aimassist ? "on (soft)" : "off");
+            snprintf(label, 32, "Aim assist");
+            snprintf(val, 64, "%s", joyride_aimassist_label(joyride_cfg.aimassist));
+            break;
+        case ITEM_COMBAT_HUD:
+            snprintf(label, 32, "Combat HUD/wheel");
+            snprintf(val, 64, "%s", joyride_cfg.combat_hud ? "on" : "off");
             break;
         case ITEM_TAKEDOWNS:
             snprintf(label, 32, "Cop takedowns");

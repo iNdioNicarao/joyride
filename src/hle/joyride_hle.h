@@ -187,8 +187,12 @@ const char *joyride_guidance_brief(int idx);
 int  joyride_hud_overlay_active(int in_play);
 int  joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play);
 float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad);
+float joyride_lockon_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float base_angle_rad, int snap_hold);
 void joyride_gta2_record_ped_sprite(uint32_t sp, uint32_t step);
 float joyride_aim_assist_gta2(uint32_t player_spr, int32_t px, int32_t py, float stick_angle_rad);
+int  joyride_wheel_open(void);
+void joyride_wheel_update(int open, float stick_x, float stick_y);
+int  joyride_wheel_commit(void);
 int  joyride_osk_open(void);
 void joyride_osk_toggle(void);
 void joyride_osk_close(void);
@@ -251,6 +255,7 @@ typedef struct {
     int steer_assist;       /* road-grid cardinal auto-centering steering assist */
     int takedowns;          /* Burnout-style police cruiser takedowns reduce wanted heads */
     int audio_cues;         /* directional off-screen police siren & gunfire threat indicators */
+    int combat_hud;         /* laser sight, rocket blast ring, ammo/armor HUD & L1 weapon wheel */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
@@ -262,6 +267,8 @@ const char *joyride_radar_key(int mode);
 const char *joyride_radar_label(int mode);
 const char *joyride_pitch_key(int mode);
 const char *joyride_pitch_label(int mode);
+const char *joyride_aimassist_key(int mode);
+const char *joyride_aimassist_label(int mode);
 void joyride_toast(const char *fmt, ...);
 int  joyride_toast_active(void);
 const char *joyride_toast_text(uint8_t *alpha_out);
