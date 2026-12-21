@@ -364,8 +364,10 @@ void joyride_debug_give(void) {
     for (int w = 1; w <= 4; w++) MEM8(r + 0x13F + w) = 99;
     joyride_gta1_give_firebombs(-1, 99);
     fprintf(stderr, "[debug] all weapons\n");
-    if (MEM32(r + 0xA4) == 2) return;                    /* on foot: weapons only */
-    uint32_t id = MEM32(r + 0xA8) & 0xFFFF, c = 0x4BE248u + id * 688u;
+    if (MEM32(r + 0xA4u) != 0u) return;                  /* only while driving a car */
+    uint32_t id = MEM32(r + 0xA8u) & 0xFFFFu;
+    if (id >= 400u) return;
+    uint32_t c = 0x4BE248u + id * 688u;
     int cur = (int16_t)MEM16(c + 0x22), next = next_model(cur);
     if (next < 0 || next == cur) return;
     swap_model(c, next);
@@ -377,8 +379,10 @@ void joyride_debug_give(void) {
 int joyride_gta1_cycle_car(int dir) {
     if (joyride_game != 1 || joyride_net_driveby() >= 0 || !joyride_pad_in_play()) return -1;
     uint32_t r = rec();
-    if (MEM32(r + 0xA4u) == 2) return -1;               /* on foot */
-    uint32_t id = MEM32(r + 0xA8u) & 0xFFFFu, c = 0x4BE248u + id * 688u;
+    if (MEM32(r + 0xA4u) != 0u) return -1;               /* only while driving a car */
+    uint32_t id = MEM32(r + 0xA8u) & 0xFFFFu;
+    if (id >= 400u) return -1;
+    uint32_t c = 0x4BE248u + id * 688u;
     int cur = (int16_t)MEM16(c + 0x22u);
     int next = dir < 0 ? prev_model(cur) : next_model(cur);
     if (next < 0 || next == cur) return -1;
@@ -418,18 +422,21 @@ void joyride_gta1_cheats_apply(int in_play) {
         MEM8(0x5031E5u) = 0;
     }
 
-    /* 1: Invulnerable (native ped invuln timer +0x192 / ped+0x8=6, armor +0x190=3, car damage +0x80=0) */
+    /* 1: Invulnerable (native ped invuln timer +0x192 / ped+0x8=6, armor +0x190=3, car damage +0xFC=0) */
     if (on & 2u) {
         if (in_play) {
             MEM16(r + 0x192u) = 300;
             MEM16(r + 0x190u) = 3;
-            if (MEM32(r + 0xA4u) == 2) {
+            if (MEM32(r + 0xA4u) == 2u) {
                 uint32_t ped = 0x7284E0u + (MEM32(r + 0xA8u) & 0xFFFFu) * 256u;
                 MEM8(ped + 0x8u) = 6;
                 MEM8(ped + 0x4Au) = 1;
-            } else {
-                uint32_t car = 0x4BE248u + (MEM32(r + 0xA8u) & 0xFFFFu) * 688u;
-                MEM16(car + 0x80u) = 0;
+            } else if (MEM32(r + 0xA4u) == 0u) {
+                uint32_t cid = MEM32(r + 0xA8u) & 0xFFFFu;
+                if (cid < 400u) {
+                    uint32_t car = 0x4BE248u + cid * 688u;
+                    MEM16(car + 0xFCu) = 0;
+                }
             }
         }
     } else if (was & 2u) {

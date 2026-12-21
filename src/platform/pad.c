@@ -202,8 +202,16 @@ static void steer(int s) {                 /* -7 (left) .. +7 (right) */
 }
 static void throttle(int fwd, int back) {  /* levels 0..3 */
     static const int v[4] = { 0, 22, 64, 106 };   /* the game's (3v + 63) / 127 */
+    if (back != g_back) {
+        g_back = back;
+        analog(C_BACK, v[back]);
+        if (back == 0 && fwd > 0) {
+            g_fwd = 0;
+            MEM8(0x5134D9u) = 0;
+            return;
+        }
+    }
     if (fwd != g_fwd) { g_fwd = fwd; analog(C_FORWARD, v[fwd]); }
-    if (back != g_back) { g_back = back; analog(C_BACK, v[back]); }
 }
 static void hold(int control, int down) {
     if (down == g_held[control]) return;
@@ -421,7 +429,7 @@ static int has_ci(const char *hay, const char *needle) {
     return 0;
 }
 
-static void ds4_step_feedback(uint32_t rec, int on_foot) {
+static void ds4_step_feedback(uint32_t rec, int in_car) {
     static uint8_t prev_ammo[5];
     static int ammo_init;
     static uint32_t prev_car_id = 0xFFFFFFFFu;
@@ -448,8 +456,13 @@ static void ds4_step_feedback(uint32_t rec, int on_foot) {
     ammo_init = 1;
 
     /* Vehicle impact rumble via abrupt deceleration */
-    if (!on_foot) {
-        uint32_t cid = MEM32(rec + 0xA8) & 0xFFFFu;
+    if (in_car) {
+        uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+        if (cid >= 400u) {
+            prev_car_id = 0xFFFFFFFFu;
+            prev_speed = 0;
+            return;
+        }
         uint32_t car = 0x4BE248u + cid * 688u;
         int32_t cx = (int32_t)MEM32(car + 0x250) >> 14;
         int32_t cy = (int32_t)MEM32(car + 0x254) >> 14;
@@ -646,17 +659,22 @@ static void ds4_update_lightbar(uint32_t now_ms, int in_play_now) {
         ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
         return;
     }
-    int on_foot = MEM32(rec + 0xA4) == 2;
-    if (!on_foot) {
-        uint32_t car = 0x4BE248u + (MEM32(rec + 0xA8) & 0xFFFFu) * 688u;
-        if (MEM16(car + 0xEE) != 0) {                      /* police / ambulance / fire truck siren */
-            int phase = (now_ms / 140u) & 1u;
-            ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
-            return;
+    uint32_t pstate = MEM32(rec + 0xA4u);
+    if (pstate == 0u || pstate == 1u) {
+        uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+        if (pstate == 0u && cid < 400u) {
+            uint32_t car = 0x4BE248u + cid * 688u;
+            if (MEM16(car + 0xEE) != 0) {                      /* police / ambulance / fire truck siren */
+                int phase = (now_ms / 140u) & 1u;
+                ds4_set_led(phase ? 255 : 0, 0, phase ? 0 : 255);
+                return;
+            }
         }
-        ds4_set_led(0, 150, 255);                          /* driving: Vice neon cyan-blue */
+        ds4_set_led(0, 150, 255);                              /* driving / transit: Vice neon cyan-blue */
+    } else if (pstate == 2u) {
+        ds4_set_led(0, 210, 85);                               /* on foot: emerald green */
     } else {
-        ds4_set_led(0, 210, 85);                           /* on foot: emerald green */
+        ds4_set_led(235, 155, 15);                             /* wasted / busted transition */
     }
 }
 
@@ -693,7 +711,9 @@ void joyride_pad_input(uint32_t word) {
     }
     g_word = word;
     uint32_t rec = 0x74F160u + MEM32(0x74F83C) * 444u;
-    int on_foot = MEM32(rec + 0xA4) == 2;
+    uint32_t pstate = MEM32(rec + 0xA4u);
+    int on_foot = (pstate == 2u);
+    int in_car = (pstate == 0u);
     uint32_t pressed = p.buttons & ~prev;
     uint32_t released = prev & ~p.buttons;
     uint64_t now = SDL_GetTicks();
@@ -772,10 +792,30 @@ void joyride_pad_input(uint32_t word) {
     if (on_foot && joyride_net_driveby() < 0 && (pressed & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)))
         joyride_gta1_cycle_weapon(+1);
 
-    ds4_step_feedback(rec, on_foot);
-    if (!joyride_controls_modern) classic(&p, on_foot);
-    else if (on_foot) on_foot_modern(&p, rec);
-    else driving_modern(&p, rec);
+    ds4_step_feedback(rec, in_car);
+    if ((pstate == 0u || pstate == 2u) && word && (MEM32(word) & 0x82u) == 0u) {
+        int actual_fwd = ((int8_t)MEM8(rec + 0x17Du) > 0) ? (int)MEM8(rec + 0x179u) : 0;
+        int actual_back = ((int8_t)MEM8(rec + 0x17Du) < 0) ? (int)MEM8(rec + 0x179u) : 0;
+        if (g_fwd > 0 && actual_fwd != g_fwd && MEM8(0x5135F0u) == 0u) {
+            g_fwd = 0;
+            MEM8(0x5134D9u) = 0;
+        }
+        if (g_back > 0 && actual_back != g_back && MEM8(0x5134D9u) == 0u) {
+            g_back = 0;
+            MEM8(0x5135F0u) = 0;
+        }
+    }
+    if (pstate > 2u) {
+        steer(0);
+        throttle(0, 0);
+        for (int c = 0; c < 10; c++) hold(c, 0);
+    } else if (!joyride_controls_modern || pstate == 1u) {
+        classic(&p, on_foot);
+    } else if (on_foot) {
+        on_foot_modern(&p, rec);
+    } else {
+        driving_modern(&p, rec);
+    }
 
     /* Options + R1 = Quick-Save; plain Options = Pause menu */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
@@ -838,10 +878,10 @@ void joyride_pad_input(uint32_t word) {
         ddn_spray_ms = now;
         ddn_spray_fired = 0;
     }
-    if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) && !on_foot && ddn_spray_ms && !ddn_spray_fired &&
+    if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) && in_car && ddn_spray_ms && !ddn_spray_fired &&
         now - ddn_spray_ms >= 420u) {
         uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
-        int dmg = (cid < 1024u) ? (int)(int16_t)MEM16(0x4BE248u + cid * 688u + 0xFCu) : 0;
+        int dmg = (cid < 400u) ? (int)(int16_t)MEM16(0x4BE248u + cid * 688u + 0xFCu) : 0;
         if (dmg >= 65) {
             ddn_spray_fired = 1;
             joyride_guidance_route_nearest_spray();
@@ -853,8 +893,8 @@ void joyride_pad_input(uint32_t word) {
         ddn_spray_fired = 0;
     }
     /* d-pad left / right in a car: the radio station */
-    if (!on_foot && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT))) joyride_radio_step(-1);
-    if (!on_foot && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT))) joyride_radio_step(1);
+    if (in_car && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT))) joyride_radio_step(-1);
+    if (in_car && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT))) joyride_radio_step(1);
     /* L4 / L5 (the left back buttons): debugging (debug.c): a report; all weapons and the next vehicle */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1)) joyride_debug_report();
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2)) joyride_debug_give();

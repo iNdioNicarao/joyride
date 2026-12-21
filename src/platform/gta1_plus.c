@@ -576,6 +576,21 @@ static void step_firebombs_pre(int p, uint32_t rec) {
 
 /* ---- Per-step entry points (called from pad.c:joyride_pad_input) --------- */
 
+static void step_player_car_ignition(int p, uint32_t rec) {
+    if (joyride_net_driveby() >= 0) return;
+    if (MEM32(rec + 0xA4u) != 0u) return;
+    uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+    if (cid >= 400u) return;
+    uint32_t car = 0x4BE248u + cid * 688u;
+    uint16_t ped_id = MEM16(0x74F14Au + (uint32_t)(p & 3) * PLAYER_REC_STEP);
+    if ((int16_t)MEM16(car + 0x8u) == -1 || (int16_t)MEM16(car + 0xFCu) >= 100) return;
+    if (MEM8(car + 0x13Au) != 0u) return;
+    if (MEM16(car + 0x2u) != ped_id || MEM16(car + 0x4u) != 1u) return;
+    if (MEM16(car + 0x88u) == 0u && MEM16(car + 0x80u) == 0u) {
+        MEM16(car + 0x80u) = 4u;
+    }
+}
+
 void joyride_gta1_plus_pre_step(uint32_t word) {
     (void)word;
     if (joyride_game != 1 || MEM8(0x502F34u) == 0u) return;
@@ -589,6 +604,7 @@ void joyride_gta1_plus_pre_step(uint32_t word) {
     }
     int p = active_player(-1);
     uint32_t rec = player_rec(p);
+    step_player_car_ignition(p, rec);
     step_hearts(p, rec);
     step_smash_props(section);
     step_firebombs_pre(p, rec);
