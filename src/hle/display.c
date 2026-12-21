@@ -264,10 +264,28 @@ void joyride_view_blocks(uint32_t rec) {
         if ((int32_t)MEM32(rec + 4 * i) > 64) MEM32(rec + 4 * i) = 64;
 }
 
+/* Dynamic spawn/despawn margin multiplier so oblique camera pitch, velocity
+ * look-ahead, and steady camera zoom don't expose traffic/ped pop-in at the
+ * northern horizon or screen edges. Respects JOYRIDE_NARROW_LIVE for tests. */
+static float live_spawn_margin(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("JOYRIDE_NARROW_LIVE") != NULL;
+    if (off) return 1.0f;
+    float m = 1.0f;
+    if (joyride_cfg.pitch == 2) m += 0.32f;
+    else if (joyride_cfg.pitch == 1) m += 0.22f;
+    if (joyride_cfg.lookahead) m += 0.14f;
+    if (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_STEADY) m += 0.08f;
+    return m;
+}
+
 /* 0x43CA66 / 0x43BB62: the living area's half height (times 3, before
  * the game's shift), as the zoom shows more or less of the city */
 uint32_t joyride_live_zoom(uint32_t h3) {
-    return (uint32_t)(int32_t)((float)(int32_t)h3 / g_zoom);
+    float v = ((float)(int32_t)h3 / g_zoom) * live_spawn_margin();
+    const float max_h3 = 96.0f * 64.0f * 3.0f; /* stay safely inside 256x256 map grid */
+    if (v > max_h3) v = max_h3;
+    return (uint32_t)(int32_t)v;
 }
 
 /* 0x43CA66: the half width (world pixels) of the area peds and cars live
@@ -277,10 +295,13 @@ uint32_t joyride_live_half_width(uint32_t half, uint32_t v) {
     static int off = -1;
     if (off < 0) off = getenv("JOYRIDE_NARROW_LIVE") != NULL;   /* tests: the game's own 4:3 area */
     if (off) return half;
-    half = (uint32_t)(int32_t)((float)(int32_t)half / g_zoom);   /* the zoom shows more or less */
+    float hw = ((float)(int32_t)half / g_zoom) * live_spawn_margin();
     int64_t w = (int32_t)MEM32(v + 8), h = (int32_t)MEM32(v + 0xC);
-    if (h <= 0 || w * 3 <= h * 4) return half;
-    return (uint32_t)((int64_t)(int32_t)half * w * 3 / (h * 4));
+    if (h > 0 && w * 3 > h * 4)
+        hw = hw * (float)(w * 3) / (float)(h * 4);
+    const float max_hw = 96.0f * 64.0f;
+    if (hw > max_hw) hw = max_hw;
+    return (uint32_t)(int32_t)hw;
 }
 
 /* 0x46456E: a view that is not 4:3 gets its y squashed by 5/6, for modes

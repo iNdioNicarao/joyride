@@ -700,6 +700,66 @@ static int active_arrow_pos_ro(int32_t *wx_out, int32_t *wy_out) {
     return 0;
 }
 
+int joyride_savegame_chapter_progress(int32_t *score_out, int32_t *goal_out,
+                                      int *missions_left_out, int *missions_total_out) {
+    static uint32_t s_sect = 0xFFFFFFFFu;
+    static int s_init_missions = 0;
+    if (score_out) *score_out = 0;
+    if (goal_out) *goal_out = 0;
+    if (missions_left_out) *missions_left_out = 0;
+    if (missions_total_out) *missions_total_out = 0;
+    if (joyride_game != 1 || g_menus || !MEM8(0x502F34u)) return 0;
+
+    uint32_t pi = MEM32(0x74F83Cu) & 3u;
+    int32_t score = (int32_t)MEM32(0x74F160u + pi * 444u + 0xDCu);
+    if (score < 0) score = 0;
+
+    int32_t goal = 0;
+    uint32_t nc = g_ncmd ? g_ncmd : (uint32_t)MEM16(0x6998E0u);
+    if (nc > 6000u) nc = 6000u;
+    for (uint32_t c = 0; c < nc; c++) {
+        uint32_t cmd = CMDS + c * 24u;
+        if (MEM16(cmd) == 102u) { /* OP_SCORE_CHECK */
+            int32_t g = (int32_t)MEM32(cmd + 4u);
+            if (g >= 100000 && g <= 50000000) {
+                if (goal == 0 || g < goal) goal = g;
+            }
+        }
+    }
+    int mleft = 0;
+    int have_m = 0;
+    uint32_t nobj = (uint32_t)MEM16(0x511CD0u);
+    if (nobj == 0u || nobj > MAXOBJ) nobj = MAXOBJ;
+    for (uint32_t o = 0; o < nobj; o++) {
+        uint32_t a = OBJS + o * 32u;
+        uint32_t t = MEM32(a);
+        if (t == 41u && goal == 0) { /* TARGET_SCORE */
+            int32_t g = (int32_t)MEM32(a + 4u);
+            if (g < 100000 || g > 50000000) g = (int32_t)MEM32(a + 8u);
+            if (g >= 100000 && g <= 50000000) goal = g;
+        } else if (t == 66u) { /* MISSION_COUNTER */
+            int32_t v = (int32_t)MEM32(a + 4u);
+            if (v >= 0 && v <= 64) {
+                mleft = (int)v;
+                have_m = 1;
+            }
+        }
+    }
+    uint32_t sect = MEM32(0x6B3E28u);
+    if (sect != s_sect) {
+        s_sect = sect;
+        s_init_missions = have_m ? mleft : 0;
+    } else if (have_m && mleft > s_init_missions) {
+        s_init_missions = mleft;
+    }
+
+    if (score_out) *score_out = score;
+    if (goal_out) *goal_out = goal;
+    if (missions_left_out) *missions_left_out = mleft;
+    if (missions_total_out) *missions_total_out = s_init_missions;
+    return goal > 0;
+}
+
 int joyride_savegame_active_timer(joyride_timer_info_t *out) {
     if (out) memset(out, 0, sizeof *out);
     if (joyride_game != 1 || g_menus || g_ncmd == 0 || !out) return 0;

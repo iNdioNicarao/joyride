@@ -1088,8 +1088,11 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
         msg_lines = 1;
         for (const char *q = g_pmsg; *q; q++) if (*q == '\n') msg_lines++;
     }
-    const float pw = (bn > 0 ? 45 : 32) * 8.0f;
-    float ph = (float)(rows * 14 + 48 + (msg_lines ? msg_lines * 11 + 10 : 0) + (bn ? bn * 11 + 26 : 0));
+    int32_t ch_score = 0, ch_goal = 0;
+    int ch_mleft = 0, ch_mtot = 0;
+    int has_ch_goal = (joyride_game == 1 && joyride_savegame_chapter_progress(&ch_score, &ch_goal, &ch_mleft, &ch_mtot) && ch_goal > 0);
+    const float pw = (bn > 0 || has_ch_goal ? 45 : 32) * 8.0f;
+    float ph = (float)(rows * 14 + 48 + (has_ch_goal ? 16 : 0) + (msg_lines ? msg_lines * 11 + 10 : 0) + (bn ? bn * 11 + 26 : 0));
     if (ph > vh - 12.0f) ph = vh - 12.0f;
     SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
     SDL_SetRenderDrawColor(r, 14, 16, 24, 240);
@@ -1098,7 +1101,20 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     SDL_RenderRect(r, &panel);
     float x = panel.x + 12, y = panel.y + 10;
     SDL_RenderDebugText(r, x, y, "PAUSED");
-    y += 20;
+    y += 16;
+    if (has_ch_goal) {
+        int pct = ch_score >= ch_goal ? 100 : (int)((int64_t)(ch_score > 0 ? ch_score : 0) * 100 / ch_goal);
+        char gline[64];
+        if (ch_mtot > 0)
+            snprintf(gline, sizeof gline, "Goal: $%d / $%d (%d%%)  Jobs:%d", (int)ch_score, (int)ch_goal, pct, ch_mleft);
+        else
+            snprintf(gline, sizeof gline, "Goal: $%d / $%d (%d%%)", (int)ch_score, (int)ch_goal, pct);
+        SDL_SetRenderDrawColor(r, ch_score >= ch_goal ? 90 : 185, ch_score >= ch_goal ? 245 : 225, ch_score >= ch_goal ? 140 : 255, 255);
+        SDL_RenderDebugText(r, x, y, gline);
+        y += 14;
+    } else {
+        y += 4;
+    }
     static const char *const label[P_COUNT] = { "Continue", "Save game", "End level", "Quit to Launcher", "Exit to Desktop" };
     int can = joyride_savegame_can_save();
     for (int i = 0; i < P_COUNT; i++, y += 14) {

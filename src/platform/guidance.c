@@ -1326,6 +1326,72 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
     }
 }
 
+static void format_money_compact(int32_t v, char *out, size_t n) {
+    if (v >= 1000000) {
+        int tenths = (int)(((int64_t)v + 50000) / 100000);
+        if (tenths % 10 == 0) snprintf(out, n, "$%dM", tenths / 10);
+        else snprintf(out, n, "$%d.%dM", tenths / 10, tenths % 10);
+    } else if (v >= 1000) {
+        snprintf(out, n, "$%dK", (int)((v + 500) / 1000));
+    } else {
+        snprintf(out, n, "$%d", (int)v);
+    }
+}
+
+static void draw_chapter_goal_hud(SDL_Renderer *r, int w, int h) {
+    (void)h;
+    if (joyride_game != 1 || joyride_net_driveby() >= 0 || joyride_pager_open()) return;
+    if (!joyride_cfg.guidance && !joyride_cfg.combat_hud) return;
+    int32_t score = 0, goal = 0;
+    int mleft = 0, mtot = 0;
+    if (!joyride_savegame_chapter_progress(&score, &goal, &mleft, &mtot) || goal <= 0) return;
+
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    uint32_t heads = gta1_wanted_heads(rec);
+    float by = (heads > 0u && joyride_cfg.takedowns) ? 56.0f : 34.0f;
+
+    float frac = (float)score / (float)goal;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    int pct = score >= goal ? 100 : (int)((int64_t)score * 100 / goal);
+    int met = (score >= goal);
+
+    char lbl[64];
+    if (met) {
+        char gs[16];
+        format_money_compact(goal, gs, sizeof gs);
+        snprintf(lbl, sizeof lbl, "GOAL %s MET - EXIT OPEN!", gs);
+    } else {
+        char ss[16], gs[16];
+        format_money_compact(score, ss, sizeof ss);
+        format_money_compact(goal, gs, sizeof gs);
+        if (mtot > 0) snprintf(lbl, sizeof lbl, "GOAL %s/%s %d%% J:%d", ss, gs, pct, mleft);
+        else snprintf(lbl, sizeof lbl, "GOAL %s/%s (%d%%)", ss, gs, pct);
+    }
+    float pw = (float)((int)strlen(lbl) * 8 + 14);
+    if (pw < 146.0f) pw = 146.0f;
+    if (pw > (float)w * 0.45f) pw = (float)w * 0.45f;
+    float ph = 20.0f;
+    SDL_FRect box = { (float)w - pw - 8.0f, by, pw, ph };
+    SDL_SetRenderDrawColor(r, 12, met ? 28 : 14, met ? 16 : 22, 220);
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, met ? 65 : 235, met ? 235 : 195, met ? 120 : 50, 235);
+    SDL_RenderRect(r, &box);
+
+    /* Sleek bottom progress fill track */
+    SDL_FRect track = { box.x + 5.0f, box.y + ph - 5.0f, pw - 10.0f, 3.0f };
+    SDL_SetRenderDrawColor(r, 38, 44, 58, 220);
+    SDL_RenderFillRect(r, &track);
+    if (frac > 0.0f) {
+        SDL_FRect fill = { track.x, track.y, track.w * frac, track.h };
+        if (met) SDL_SetRenderDrawColor(r, 65, 240, 125, 255);
+        else SDL_SetRenderDrawColor(r, 245, 200, 48, 255);
+        SDL_RenderFillRect(r, &fill);
+    }
+    SDL_SetRenderDrawColor(r, met ? 155 : 240, met ? 255 : 242, met ? 185 : 248, 255);
+    SDL_RenderDebugText(r, box.x + 7.0f, box.y + 4.0f, lbl);
+}
+
 static void draw_takedown_hud(SDL_Renderer *r, int w, int h) {
     (void)h;
     if (joyride_game != 1 || joyride_net_driveby() >= 0) return;
@@ -1471,6 +1537,90 @@ static void draw_threat_cues(SDL_Renderer *r, int w, int h) {
         };
         SDL_RenderGeometry(r, NULL, tri, 3, NULL, 0);
         drawn_shots++;
+    }
+
+    /* 3. Oncoming Train / Subway / Tram Rail Hazard Warnings (0x7514A8 + i * 1480) */
+    if (MEM8(0x75377Au) != 0u) {
+        int pz = on_foot ? ((int32_t)MEM32(0x7284E0u + pid * 256u + 0x98u) >> 16)
+                         : ((int32_t)MEM32(0x4BE248u + pid * 688u + 0x258u) >> 16);
+        uint32_t n_lines = MEM8(0x75377Bu);
+        if (n_lines > 20u) n_lines = 20u;
+        int drawn_trains = 0;
+        for (uint32_t i = 0; i < n_lines && drawn_trains < 2; i++) {
+            uint32_t line = 0x7514A8u + i * 1480u;
+            uint8_t kind = MEM8(line + 0x00u);   /* 1 = train/subway, 2 = tram */
+            uint8_t st   = MEM8(line + 0x02u);   /* 2 = stopped at station, 0xD = inactive */
+            uint8_t spd  = MEM8(line + 0x22u);
+            if ((kind != 1u && kind != 2u) || st == 2u || st == 0x0Du || spd <= 3u) continue;
+            float best_d = 1e9f, best_tx = 0.0f, best_ty = 0.0f;
+            int found_carr = 0;
+            uint32_t n_carr = (kind == 1u) ? 4u : 1u;
+            for (uint32_t c = 0; c < n_carr; c++) {
+                float tx = 0.0f, ty = 0.0f;
+                int tz = 0;
+                uint32_t tang = 0;
+                if (kind == 2u) {
+                    tx = (float)(int32_t)MEM32(line + 0x24u) / 65536.0f;
+                    ty = (float)(int32_t)MEM32(line + 0x28u) / 65536.0f;
+                    tz = (int32_t)MEM32(line + 0x2Cu) >> 16;
+                    tang = MEM16(line + 0x3Cu) & 0x3FFu;
+                    if (tx < 1.0f && ty < 1.0f) {
+                        uint32_t carr = line + 0x100u;
+                        if (MEM8(carr + 0x5Du) != 0x0Eu) continue;
+                        tx = (float)(int32_t)MEM32(carr + 0x00u) / 65536.0f;
+                        ty = (float)(int32_t)MEM32(carr + 0x04u) / 65536.0f;
+                        tz = (int32_t)MEM32(carr + 0x08u) >> 16;
+                        tang = MEM16(carr + 0x18u) & 0x3FFu;
+                    }
+                } else {
+                    uint32_t carr = line + 0x100u + c * 360u;
+                    if (MEM8(carr + 0x5Du) != 0x0Eu) continue;
+                    tx = (float)(int32_t)MEM32(carr + 0x00u) / 65536.0f;
+                    ty = (float)(int32_t)MEM32(carr + 0x04u) / 65536.0f;
+                    tz = (int32_t)MEM32(carr + 0x08u) >> 16;
+                    tang = MEM16(carr + 0x18u) & 0x3FFu;
+                }
+                if (tx < 1.0f || ty < 1.0f || tx > 16384.0f || ty > 16384.0f) continue;
+                if (abs(tz - pz) > 112) continue; /* different elevation level (underground vs street) */
+                float d = hypotf(tx - px, ty - py);
+                if (d > 900.0f) continue;
+                if (d >= 260.0f) {
+                    /* Only warn at medium-long range if train heading approaches player */
+                    float rad = (float)tang * (6.2831853f / 1024.0f);
+                    float fx = sinf(rad), fy = cosf(rad);
+                    float to_x = (px - tx) / d, to_y = (py - ty) / d;
+                    if (fx * to_x + fy * to_y < 0.15f) continue;
+                }
+                if (d < best_d) {
+                    best_d = d;
+                    best_tx = tx;
+                    best_ty = ty;
+                    found_carr = 1;
+                }
+            }
+            if (!found_carr) continue;
+            float vx, vy;
+            if (!project_world(best_tx, best_ty, 0.0f, w, h, &vx, &vy)) continue;
+            float dx = vx - cx, dy = vy - cy, len = hypotf(dx, dy);
+            float ux = len > 1e-3f ? dx / len : 0.0f;
+            float uy = len > 1e-3f ? dy / len : -1.0f;
+            int on_scr = (vx >= 28.0f && vx <= (float)w - 28.0f && vy >= 28.0f && vy <= (float)h - 28.0f);
+            float ex, ey;
+            if (on_scr) {
+                ex = vx;
+                ey = vy - 18.0f;
+                if (ey < 18.0f) ey = vy + 18.0f;
+            } else {
+                float t = fminf(fabsf(ux) > 1e-4f ? (mx - 34.0f) / fabsf(ux) : 1e9f,
+                                fabsf(uy) > 1e-4f ? (my - 14.0f) / fabsf(uy) : 1e9f);
+                ex = cx + ux * t;
+                ey = cy + uy * t;
+            }
+            const char *tag = (kind == 2u) ? "! TRAM !" : "! TRAIN !";
+            uint8_t cr = 255, cg = strobe ? 65 : 200, cb = strobe ? 35 : 25;
+            draw_pill(r, ex, ey, tag, cr, cg, cb, 248);
+            drawn_trains++;
+        }
     }
 }
 
@@ -1707,6 +1857,56 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
             SDL_RenderFillRect(r, &pip);
             SDL_SetRenderDrawColor(r, 120, 70, 70, 210);
             SDL_RenderRect(r, &pip);
+        }
+    }
+
+    /* Live Vehicle Integrity / Damage Gauge + Critical Smoke Warning while driving */
+    if (!on_foot && pid < 1024u) {
+        uint32_t car = 0x4BE248u + pid * 688u;
+        int dmg = (int)(int16_t)MEM16(car + 0xFCu);
+        if (dmg < 0) dmg = 0;
+        if (dmg > 100) dmg = 100;
+        int hp = 100 - dmg;
+        float vbw = pw < 132.0f ? 132.0f : pw;
+        float vbh = 16.0f;
+        float vbx = (float)w - vbw - 8.0f;
+        float vby = by - vbh - 4.0f;
+        int crit = (dmg >= 75);
+        int warn = (dmg >= 40 && dmg < 75);
+        int flash = (int)((now / 150u) & 1u);
+        SDL_FRect vbox = { vbx, vby, vbw, vbh };
+        SDL_SetRenderDrawColor(r, crit && flash ? 48 : 12, 14, 22, 224);
+        SDL_RenderFillRect(r, &vbox);
+        SDL_SetRenderDrawColor(r, crit ? 255 : (warn ? 245 : 65), crit ? 55 : (warn ? 185 : 220), crit ? 45 : (warn ? 35 : 115), 240);
+        SDL_RenderRect(r, &vbox);
+        char vlbl[20];
+        snprintf(vlbl, sizeof vlbl, "CAR %3d%%", hp);
+        SDL_SetRenderDrawColor(r, 245, 246, 250, 255);
+        SDL_RenderDebugText(r, vbx + 6.0f, vby + 4.0f, vlbl);
+        float bar_x = vbx + 74.0f;
+        float bar_w = vbw - 80.0f;
+        if (bar_w >= 16.0f) {
+            SDL_FRect tr = { bar_x, vby + 4.0f, bar_w, 8.0f };
+            SDL_SetRenderDrawColor(r, 34, 38, 50, 235);
+            SDL_RenderFillRect(r, &tr);
+            if (hp > 0) {
+                SDL_FRect fl = { tr.x + 1.0f, tr.y + 1.0f, (tr.w - 2.0f) * ((float)hp / 100.0f), tr.h - 2.0f };
+                SDL_SetRenderDrawColor(r, crit ? 255 : (warn ? 245 : 55), crit ? 48 : (warn ? 185 : 225), crit ? 40 : (warn ? 30 : 105), 255);
+                SDL_RenderFillRect(r, &fl);
+            }
+        }
+        if (crit) {
+            const char *cmsg = joyride_pad_connected()
+                ? "CRITICAL! [HOLD D-DN] SPRAY"
+                : "ENGINE CRITICAL! [G] SPRAY";
+            float cw = (float)((int)strlen(cmsg) * 8 + 12);
+            SDL_FRect cbox = { (float)w - cw - 8.0f, vby - 17.0f, cw, 15.0f };
+            SDL_SetRenderDrawColor(r, flash ? 185 : 90, 14, 14, 238);
+            SDL_RenderFillRect(r, &cbox);
+            SDL_SetRenderDrawColor(r, 255, flash ? 225 : 85, 60, 255);
+            SDL_RenderRect(r, &cbox);
+            SDL_SetRenderDrawColor(r, 255, 248, 225, 255);
+            SDL_RenderDebugText(r, cbox.x + 6.0f, cbox.y + 4.0f, cmsg);
         }
     }
 }
@@ -2481,6 +2681,19 @@ static void pager_activate(void) {
     }
 }
 
+int joyride_guidance_route_nearest_spray(void) {
+    if (joyride_game != 1) return 0;
+    float u = 0.0f, v = 0.0f, dm = 0.0f;
+    if (joyride_map_nearest_shop(0, &u, &v, &dm)) {
+        joyride_gps_set_waypoint(u, v, "Pay 'n' Spray");
+        joyride_toast("GPS -> Nearest Pay 'n' Spray (%dm)", (int)lrintf(dm));
+        if (joyride_cfg.rumble) joyride_pad_rumble(10000, 18000, 55);
+        return 1;
+    }
+    joyride_toast("No Pay 'n' Spray found on this map");
+    return 0;
+}
+
 int joyride_pager_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
     if (!g_pager_open) return 0;
     const uint32_t B_UP    = 1u << SDL_GAMEPAD_BUTTON_DPAD_UP;
@@ -2490,9 +2703,15 @@ int joyride_pager_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
     const uint32_t B_L1    = 1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
     const uint32_t B_R1    = 1u << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
     const uint32_t B_OK    = 1u << SDL_GAMEPAD_BUTTON_SOUTH;
+    const uint32_t B_SPRAY = 1u << SDL_GAMEPAD_BUTTON_NORTH;
     const uint32_t B_BACK  = (1u << SDL_GAMEPAD_BUTTON_EAST) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     (void)buttons;
     if (pressed & B_BACK) { joyride_pager_close(); return 1; }
+    if (joyride_game == 1 && (pressed & B_SPRAY)) {
+        joyride_guidance_route_nearest_spray();
+        joyride_pager_close();
+        return 1;
+    }
     if (pressed & (B_L1 | B_LEFT)) { pager_step_tab(-1); return 1; }
     if (pressed & (B_R1 | B_RIGHT)) { pager_step_tab(+1); return 1; }
     if (pressed & B_UP) { pager_step_row(-1); return 1; }
@@ -2671,8 +2890,17 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
                 p += take;
             }
             SDL_SetRenderScale(r, psc, psc);
-            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
-            SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "UP/DN: OLDER MSGS   OK: PULSE BEACON");
+            int32_t gs = 0, gg = 0; int ml = 0, mt = 0;
+            if (joyride_game == 1 && joyride_savegame_chapter_progress(&gs, &gg, &ml, &mt) && gg > 0) {
+                char gft[56];
+                int gpct = gs >= gg ? 100 : (int)((int64_t)gs * 100 / gg);
+                snprintf(gft, sizeof gft, "GOAL $%d/$%d (%d%%)  JOBS:%d", (int)gs, (int)gg, gpct, ml);
+                SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+                SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, gft);
+            } else {
+                SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+                SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "UP/DN: OLDER MSGS   OK: PULSE BEACON");
+            }
         }
     } else if (g_pager_tab == PAGER_TAB_GPS) {
         int sel = g_pager_row[PAGER_TAB_GPS];
@@ -2686,9 +2914,16 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
         SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
         SDL_RenderDebugText(r, cx0, cy0, status);
 
-        static const char *const k_gps1[6] = {
+        char spray_row[48];
+        float su = 0.0f, sv = 0.0f, sdm = 0.0f;
+        if (joyride_game == 1 && joyride_map_nearest_shop(0, &su, &sv, &sdm))
+            snprintf(spray_row, sizeof spray_row, "Route: Nearest Pay 'n' Spray (%dm)", (int)lrintf(sdm));
+        else
+            snprintf(spray_row, sizeof spray_row, "Route: Nearest Pay 'n' Spray");
+
+        const char *k_gps1[6] = {
             "Route: Active Mission Target (Auto)",
-            "Route: Nearest Pay 'n' Spray",
+            spray_row,
             "Route: Nearest Bomb Shop",
             "Route: Nearest Export Crane",
             "Reveal All City Shops on Map",
@@ -2849,6 +3084,7 @@ int joyride_hud_overlay_active(int in_play) {
         if (g_wheel_open) return 1;
         if (player_is_under_roof(NULL, NULL, NULL, NULL, NULL)) return 1;
         if (joyride_game == 1 && joyride_net_driveby() < 0) {
+            if (joyride_cfg.guidance || joyride_cfg.combat_hud) return 1;
             if (g_td_banner[0] && SDL_GetTicks() < g_td_banner_until_ms) return 1;
             uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
             if (joyride_cfg.takedowns && gta1_wanted_heads(rec) > 0u) return 1;
@@ -2881,6 +3117,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
                 draw_threat_cues(r, w, h);
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);
                 draw_takedown_hud(r, w, h);
+                draw_chapter_goal_hud(r, w, h);
                 draw_weapon_wheel(r, w, h);
                 draw_active_timer_hud(r, w, h, src_ph);
                 draw_recall_banner(r, w, h);

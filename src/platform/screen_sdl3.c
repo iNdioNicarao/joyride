@@ -1830,6 +1830,11 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         joyride_retry_prompt_trigger();
         return;
     }
+    if (sc == SDL_SCANCODE_G && down && !repeat && joyride_game == 1 && !joyride_overlay_open() &&
+        !joyride_map_open() && !joyride_pager_open() && !joyride_osk_open() && joyride_pad_in_play()) {
+        joyride_guidance_route_nearest_spray();
+        return;
+    }
     if (joyride_map_open() && !joyride_overlay_open()) {
         if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_M) {
             if (down && !repeat) { joyride_map_toggle(); joyride_screen_refresh(); }

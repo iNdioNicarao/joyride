@@ -178,6 +178,7 @@ typedef struct {
     char what[68];          /* concrete action: WHAT TO DO */
 } joyride_timer_info_t;
 int  joyride_savegame_active_timer(joyride_timer_info_t *out);
+int  joyride_savegame_chapter_progress(int32_t *score_out, int32_t *goal_out, int *missions_left_out, int *missions_total_out);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
 int  joyride_pause_open(void);
@@ -270,6 +271,7 @@ void joyride_pager_toggle(void);
 void joyride_pager_close(void);
 int  joyride_pager_pad(uint32_t buttons, uint32_t pressed, float lx, float ly);
 int  joyride_pager_key(int sdl_scancode, int down, int repeat);
+int  joyride_guidance_route_nearest_spray(void);
 
 /* frames between the game's steps (smooth.c) */
 extern int joyride_smooth;

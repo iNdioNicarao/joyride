@@ -660,8 +660,8 @@ void joyride_pad_shutdown(void) {
 
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
-    static uint64_t r3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms;
-    static int r3_fired, share_fired, l1_tap_steps, tri_retry_fired;
+    static uint64_t r3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms, ddn_spray_ms;
+    static int r3_fired, share_fired, l1_tap_steps, tri_retry_fired, ddn_spray_fired;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
@@ -814,9 +814,27 @@ void joyride_pad_input(uint32_t word) {
             r3_down_ms = 0; r3_fired = 0;
         }
     }
-    /* d-pad up / down: zoom the game in / out (display.c) */
+    /* d-pad up / down: zoom the game in / out (display.c); holding D-Pad Down
+     * while driving a damaged car (>= 65% dmg) routes GPS to nearest Pay 'n' Spray */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) joyride_camera_zoom(+1);
-    if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) joyride_camera_zoom(-1);
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) {
+        ddn_spray_ms = now;
+        ddn_spray_fired = 0;
+    }
+    if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) && !on_foot && ddn_spray_ms && !ddn_spray_fired &&
+        now - ddn_spray_ms >= 420u) {
+        uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+        int dmg = (cid < 1024u) ? (int)(int16_t)MEM16(0x4BE248u + cid * 688u + 0xFCu) : 0;
+        if (dmg >= 65) {
+            ddn_spray_fired = 1;
+            joyride_guidance_route_nearest_spray();
+        }
+    }
+    if (released & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) {
+        if (ddn_spray_ms && !ddn_spray_fired) joyride_camera_zoom(-1);
+        ddn_spray_ms = 0;
+        ddn_spray_fired = 0;
+    }
     /* d-pad left / right in a car: the radio station */
     if (!on_foot && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT))) joyride_radio_step(-1);
     if (!on_foot && (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT))) joyride_radio_step(1);
