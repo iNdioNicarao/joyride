@@ -882,7 +882,9 @@ static void ensure_city_geom(void) {
                 if (off + 2 > col_size) continue;
                 const uint8_t *c = cols + off;
                 int empty = u16(c), n = 6 - empty;
-                uint8_t lm = 0, wm = 0, rd = 0, rz = 4;
+                uint8_t lm = 0, wm = 0, fm = 0, rd = 0, rz = 4;
+                struct { int L, btype, arr, sides, lid; } cb[6];
+                int nb = 0;
                 for (int k = 0; k < n && k < 6; k++) {
                     if ((size_t)(c + 2 + 2 * k + 2 - cols) > col_size) break;
                     uint32_t bi = u16(c + 2 + 2 * k);
@@ -892,13 +894,23 @@ static void ensure_city_geom(void) {
                     if (L < 0 || L > 5) continue;
                     uint16_t tm = u16(b);
                     int btype = (tm >> 4) & 7;
+                    int arr = tm & 0xF;
+                    int sides = (b[3] || b[4] || b[5] || b[6]);
                     if (b[7] != 0) lm |= (uint8_t)(1u << L);
-                    if (btype == 2 || (tm & 0xFu) != 0) {
+                    if (btype == 5 || sides) wm |= (uint8_t)(1u << L);
+                    if (btype == 4 || btype == 1) fm |= (uint8_t)(1u << L);
+                    cb[nb].L = L; cb[nb].btype = btype; cb[nb].arr = arr; cb[nb].sides = sides; cb[nb].lid = b[7];
+                    nb++;
+                }
+                for (int j = 0; j < nb; j++) {
+                    int L = cb[j].L, btype = cb[j].btype;
+                    if ((btype == 2 || cb[j].arr != 0) && btype != 1 && btype != 4 && btype != 5) {
                         rd = 2;
                         rz = (uint8_t)(L < 5 ? L + 1 : 5);
-                    } else if (btype == 5 || (b[3] || b[4] || b[5] || b[6])) {
-                        wm |= (uint8_t)(1u << L);
-                    } else if (!rd && b[7] != 0 && (btype == 0 || btype == 1) && L >= 3) {
+                    } else if (!rd && btype == 3 && !cb[j].sides && !(wm & (1u << L)) && !(fm & (1u << L))) {
+                        rd = 1;
+                        rz = (uint8_t)(L < 5 ? L + 1 : 5);
+                    } else if (!rd && btype == 0 && cb[j].lid != 0 && L >= 3 && L == empty) {
                         rd = 1;
                         rz = (uint8_t)L;
                     }
@@ -978,22 +990,54 @@ int joyride_map_nearest_safe_curb(int bx, int by, int *wx_out, int *wy_out, int 
     ensure_city_geom();
     if (bx < 1) bx = 1; if (bx > 254) bx = 254;
     if (by < 1) by = 1; if (by > 254) by = 254;
-    /* Prefer a drivable road or sidewalk cell 1..4 blocks away so player doesn't spawn inside a booth */
-    for (int rad = 1; rad <= 6; rad++) {
-        for (int dy = -rad; dy <= rad; dy++) {
-            for (int dx = -rad; dx <= rad; dx++) {
-                if (abs(dx) != rad && abs(dy) != rad) continue;
-                int nx = bx + dx, ny = by + dy;
-                if (nx < 1 || nx > 254 || ny < 1 || ny > 254) continue;
-                if (g_road[ny][nx] >= 1) {
-                    if (wx_out) *wx_out = nx * 64 + 32;
-                    if (wy_out) *wy_out = ny * 64 + 32;
-                    if (wz_out) {
-                        int L = g_road_z[ny][nx];
-                        *wz_out = joyride_game == 2 ? L : (L >= 1 ? L * 64 - 1 : 63);
+    /* Prefer an open, connected drivable street curb (never a fenced park/alley pocket) */
+    static const struct { int want_rd, rmin, rmax; } k_tiers[4] = {
+        { 2, 1,  5 },  /* Tier 1: nearby open drivable street curb */
+        { 1, 1,  6 },  /* Tier 2: nearby unobstructed open plaza/sidewalk */
+        { 2, 6, 16 },  /* Tier 3: nearest street outside large compounds */
+        { 1, 7, 16 },  /* Tier 4: extended open ground fallback */
+    };
+    static const int kdx[4] = { 0, 1, 0, -1 };
+    static const int kdy[4] = { -1, 0, 1, 0 };
+    for (int t = 0; t < 4; t++) {
+        int want_rd = k_tiers[t].want_rd;
+        int best_x = -1, best_y = -1, best_score = 0x3FFFFFFF;
+        for (int rad = k_tiers[t].rmin; rad <= k_tiers[t].rmax; rad++) {
+            for (int dy = -rad; dy <= rad; dy++) {
+                for (int dx = -rad; dx <= rad; dx++) {
+                    if (abs(dx) != rad && abs(dy) != rad) continue;
+                    int nx = bx + dx, ny = by + dy;
+                    if (nx < 1 || nx > 254 || ny < 1 || ny > 254) continue;
+                    if (g_road[ny][nx] < want_rd) continue;
+                    int rz = g_road_z[ny][nx];
+                    int stand_L = joyride_game == 2 ? rz : (rz > 0 ? rz - 1 : 0);
+                    if (stand_L >= 0 && stand_L < 8 && (g_col_wallmask[ny][nx] & (1u << stand_L))) continue;
+                    int open_nb = 0, road2_nb = 0;
+                    for (int d = 0; d < 4; d++) {
+                        int mx = nx + kdx[d], my = ny + kdy[d];
+                        int rnb = g_road[my][mx];
+                        int nb_rz = g_road_z[my][mx];
+                        int nb_L = joyride_game == 2 ? nb_rz : (nb_rz > 0 ? nb_rz - 1 : 0);
+                        if (rnb >= 1 && !(nb_L >= 0 && nb_L < 8 && (g_col_wallmask[my][mx] & (1u << nb_L)))) {
+                            open_nb++;
+                            if (rnb == 2) road2_nb++;
+                        }
                     }
-                    return 1;
+                    if (open_nb < 2 || (want_rd == 2 && road2_nb < 1)) continue;
+                    int score = (dx * dx + dy * dy) * 10 - road2_nb * 2 - open_nb;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_x = nx;
+                        best_y = ny;
+                    }
                 }
+            }
+            if (best_x >= 0) {
+                int L = g_road_z[best_y][best_x];
+                if (wx_out) *wx_out = best_x * 64 + 32;
+                if (wy_out) *wy_out = best_y * 64 + 32;
+                if (wz_out) *wz_out = joyride_game == 2 ? L : (L >= 1 ? L * 64 - 1 : 63);
+                return 1;
             }
         }
     }

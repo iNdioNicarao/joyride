@@ -127,6 +127,19 @@ void joyride_guidance_recall(void) {
     }
 }
 
+int joyride_brief_card_active(void) {
+    return g_nbriefs > 0 && SDL_GetTicks() < g_recall_until_ms &&
+           !joyride_pager_open() && !joyride_map_open() && !joyride_overlay_open();
+}
+
+int joyride_brief_dismiss(void) {
+    if (g_nbriefs > 0 && SDL_GetTicks() < g_recall_until_ms) {
+        g_recall_until_ms = 0;
+        return 1;
+    }
+    return 0;
+}
+
 float joyride_guidance_pulse_boost(void) {
     uint64_t now = SDL_GetTicks();
     if (now >= g_boost_until_ms) return 0.0f;
@@ -1953,12 +1966,12 @@ static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
     SDL_SetRenderDrawColor(r, 240, 200, 45, alpha);
     SDL_RenderRect(r, &box);
 
-    /* Header row + Pager hint */
+    /* Header row + Dismiss hint */
     SDL_SetRenderDrawColor(r, 240, 200, 45, alpha);
     SDL_RenderDebugText(r, bx + 9.0f, by + 5.0f, "MISSION BRIEF");
-    const char *hint = joyride_pad_is_playstation() ? "[R3] Pager" : "[F9] Pager";
+    const char *hint = joyride_pad_is_playstation() ? "[R3] Dismiss" : "[F9/Bksp] Dismiss";
     float hw = (float)((int)strlen(hint) * 8);
-    if (bw > hw + 130.0f) {
+    if (bw > hw + 122.0f) {
         SDL_SetRenderDrawColor(r, 155, 205, 55, alpha);
         SDL_RenderDebugText(r, bx + bw - hw - 9.0f, by + 5.0f, hint);
     }
@@ -2113,6 +2126,7 @@ void joyride_pager_toggle(void) {
     int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
     if (!in_play || joyride_overlay_open()) return;
     if (joyride_map_open()) joyride_map_toggle();
+    g_recall_until_ms = 0; /* clear active pop-up card so closing Pager never leaves it lingering */
     g_pager_open = 1;
     g_pager_row[PAGER_TAB_FM] = joyride_game == 1 ? (joyride_radio_current() - 1) : 0;
     if (g_pager_row[PAGER_TAB_FM] < 0) g_pager_row[PAGER_TAB_FM] = 0;

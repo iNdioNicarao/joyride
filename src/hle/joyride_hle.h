@@ -210,6 +210,8 @@ int  joyride_mods_texture_png(uint64_t hash, char *out, size_t n);
 /* mission guidance, briefing log, soft aim-assist & on-screen keyboard (guidance.c) */
 void joyride_guidance_step(void);
 void joyride_guidance_recall(void);
+int  joyride_brief_card_active(void);
+int  joyride_brief_dismiss(void);
 float joyride_guidance_pulse_boost(void);
 int  joyride_guidance_brief_count(void);
 const char *joyride_guidance_brief(int idx);

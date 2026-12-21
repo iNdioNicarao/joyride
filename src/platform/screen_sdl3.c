@@ -1796,8 +1796,19 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         return;
     }
     if (sc == SDL_SCANCODE_F9 && down && !repeat && !joyride_overlay_open()) {
+        if (!joyride_pager_open() && joyride_brief_dismiss()) {
+            joyride_screen_refresh();
+            return;
+        }
         joyride_pager_toggle();
         return;
+    }
+    if (sc == SDL_SCANCODE_BACKSPACE && down && !repeat && !joyride_overlay_open() &&
+        !joyride_pager_open() && !joyride_map_open() && !joyride_osk_open()) {
+        if ((joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && joyride_brief_dismiss()) {
+            joyride_screen_refresh();
+            return;
+        }
     }
     if (joyride_pager_open() && !joyride_overlay_open()) {
         if (joyride_pager_key((int)sc, down, repeat)) {

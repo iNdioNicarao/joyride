@@ -74,7 +74,9 @@
  *
  * Not in a network game: everyone must play the same game.
  */
+#include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,7 +182,7 @@ typedef struct {
 } city_t;
 static uint32_t g_nobj;          /* this level's objects */
 static int32_t *g_oline;         /* each one's script line */
-static city_t g_ccity, g_rcity;  /* at the checkpoint; the one a retry goes back to */
+static city_t g_ccity, g_rcity, g_scity, g_scity_cand; /* chapter checkpoint, active retry, mid-mission sub-phone stage */
 static int g_retry;              /* a failed mission to put back */
 static uint64_t g_fail_t;        /* when it failed (ms) */
 #define RETRY_MIN_MS 2600        /* not before, after the failure */
@@ -188,6 +190,14 @@ static int g_fail_on;            /* the failure message up, the last step */
 static char g_failtxt[2][48];
 static int g_have_last_phone;
 static int32_t g_last_phone_wx, g_last_phone_wy, g_last_phone_wz;
+static int g_stage_active;
+static int g_stage_cand_idx = -1, g_stage_committed_idx = -1;
+static uint64_t g_stage_cand_t0;
+static int32_t g_stage_wx, g_stage_wy, g_stage_wz;
+static int32_t g_stage_cand_wx, g_stage_cand_wy, g_stage_cand_wz;
+static uint8_t g_pprev[MAXPHONE];
+static int32_t g_cprev_a[MAXCOUNT];
+static uint64_t g_death_banner_ms;
 
 /* the log: what saving and retrying did, printed and kept for the L4 report */
 #define NLOG 40
@@ -360,12 +370,20 @@ static int g_failed;                 /* a mission failed since: the checkpoint i
 
 static void checkpoint(int settle) {
     g_snap_sig = proc_sig(), g_failed = 0, g_cp_t = SDL_GetTicks();
-    for (int i = 0; i < g_n; i++) g_check[i].a = (int32_t)MEM32(g_obj[i] + 4), g_check[i].b = (int32_t)MEM32(g_obj[i] + 8);
-    for (int i = 0; i < g_np; i++) g_pgone[i] = (uint8_t)phone_gone(i);
+    for (int i = 0; i < g_n; i++) {
+        g_check[i].a = (int32_t)MEM32(g_obj[i] + 4), g_check[i].b = (int32_t)MEM32(g_obj[i] + 8);
+        g_cprev_a[i] = g_check[i].a;
+    }
+    for (int i = 0; i < g_np; i++) g_pgone[i] = g_pprev[i] = (uint8_t)phone_gone(i);
     if (g_ccmd) take_script(g_cproc, g_ccmd);
     memcpy(g_base, g_check, sizeof g_base), memcpy(g_bgone, g_pgone, sizeof g_bgone);
     if (joyride_cfg.retry) city_take(&g_ccity);
     g_started = 0;
+    g_stage_active = 0;
+    g_stage_cand_idx = -1;
+    g_stage_committed_idx = -1;
+    g_stage_cand_t0 = 0;
+    g_death_banner_ms = 0;
     if (settle) g_settle = SDL_GetTicks() + SETTLE_MS, g_settle_base = 0;
 }
 
@@ -386,8 +404,11 @@ static void refresh(void) {
 
 /* only the baseline: the city as a failure left it */
 static void baseline(void) {
-    for (int i = 0; i < g_n; i++) g_base[i].a = (int32_t)MEM32(g_obj[i] + 4), g_base[i].b = (int32_t)MEM32(g_obj[i] + 8);
-    for (int i = 0; i < g_np; i++) g_bgone[i] = (uint8_t)phone_gone(i);
+    for (int i = 0; i < g_n; i++) {
+        g_base[i].a = (int32_t)MEM32(g_obj[i] + 4), g_base[i].b = (int32_t)MEM32(g_obj[i] + 8);
+        g_cprev_a[i] = g_base[i].a;
+    }
+    for (int i = 0; i < g_np; i++) g_bgone[i] = g_pprev[i] = (uint8_t)phone_gone(i);
 }
 
 /* ---- saving ---------------------------------------------------------------- */
@@ -604,10 +625,32 @@ static void retry_now(void) {
     }
     for (int k = 0; k < nheld; k++) MEM8(car_at(held[k]) + 0x139) = 0;
     g_retry = 0;
-    checkpoint(1);
-    slog("retry: the city before the mission (%d cars and %d people of the mission taken away, %d cars made again, %d of them left to who is in them)\n",
-            cars, peds, made, kept);
-    joyride_retry_ready_notify(g_have_last_phone ? g_last_phone_wx : -1, g_last_phone_wy, g_last_phone_wz);
+    if (g_stage_active && g_scity.objs) {
+        /* Mid-mission sub-phone stage retry: keep chapter checkpoint (g_check/g_ccity) intact for disk saves */
+        memcpy(g_base, g_check, sizeof g_base);
+        memcpy(g_bgone, g_pgone, sizeof g_bgone);
+        g_failed = 0;
+        g_settle = 0;
+        g_death_banner_ms = 0;
+        g_stage_cand_idx = -1;
+        g_stage_cand_t0 = 0;
+        if (!g_started) g_started = SDL_GetTicks() ? SDL_GetTicks() : 1;
+        for (int i = 0; i < g_np; i++) g_pprev[i] = (uint8_t)phone_gone(i);
+        for (int i = 0; i < g_n; i++) g_cprev_a[i] = (int32_t)MEM32(g_obj[i] + 4);
+        city_take(&g_scity);
+        g_last_phone_wx = g_stage_wx;
+        g_last_phone_wy = g_stage_wy;
+        g_last_phone_wz = g_stage_wz;
+        g_have_last_phone = 1;
+        slog("retry: stage sub-phone checkpoint restored (%d cars and %d people taken away, %d cars made again, %d kept)\n",
+             cars, peds, made, kept);
+        joyride_retry_ready_notify(g_stage_wx, g_stage_wy, g_stage_wz);
+    } else {
+        checkpoint(1);
+        slog("retry: the city before the mission (%d cars and %d people of the mission taken away, %d cars made again, %d of them left to who is in them)\n",
+                cars, peds, made, kept);
+        joyride_retry_ready_notify(g_have_last_phone ? g_last_phone_wx : -1, g_last_phone_wy, g_last_phone_wz);
+    }
 }
 
 int joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz) {
@@ -642,6 +685,18 @@ int joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy) {
     MEM32(ped_va + 0x94u) = (uint32_t)(wy << 16);
     MEM32(ped_va + 0x98u) = (uint32_t)(wz << 16);
     MEM32(ped_va + 0x9Cu) = (uint32_t)(wz << 16);
+    MEM16(ped_va + 0x50u) = 0;
+    MEM16(ped_va + 0x02u) = 0;
+    MEM16(ped_va + 0x04u) = 0;
+    MEM16(ped_va + 0x06u) = 0;
+    {
+        float tx = (float)((target_wx & ~63) + 32) - (float)wx;
+        float ty = (float)((target_wy & ~63) + 32) - (float)wy;
+        if (fabsf(tx) > 1.0f || fabsf(ty) > 1.0f) {
+            int ang = (int)lrintf(atan2f(tx, ty) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+            MEM16(ped_va + 0xA8u) = (uint16_t)ang;
+        }
+    }
     uint32_t l_args[6] = { 1u, pid, ped_va, ped_va + 0x90u, (uint32_t)(wx << 16), (uint32_t)(wy << 16) };
     hle_call_guest(0x436C30u, 6, l_args);
     MEM32(r + 0x1Cu) = (uint32_t)wx;
@@ -752,9 +807,16 @@ void joyride_savegame_step(void) {
             int32_t o = (int16_t)MEM16(LINES + 2 * line);
             if (o >= 0 && (uint32_t)o < g_nobj && g_oline[o] < 0) g_oline[o] = (int32_t)line;
         }
-        if (!g_oline || !city_alloc(&g_ccity) || !city_alloc(&g_rcity)) city_free(&g_ccity), city_free(&g_rcity);
+        if (!g_oline || !city_alloc(&g_ccity) || !city_alloc(&g_rcity) ||
+            !city_alloc(&g_scity) || !city_alloc(&g_scity_cand)) {
+            city_free(&g_ccity), city_free(&g_rcity), city_free(&g_scity), city_free(&g_scity_cand);
+        }
         g_retry = g_fail_on = 0;
         g_have_last_phone = 0;
+        g_stage_active = 0;
+        g_stage_cand_idx = g_stage_committed_idx = -1;
+        g_stage_cand_t0 = 0;
+        g_death_banner_ms = 0;
         fail_texts();
         load();
         find_counters();
@@ -786,38 +848,129 @@ void joyride_savegame_step(void) {
         retry_now();
         return;
     }
-    if (fail && !g_fail_on) {                             /* "MISSION FAILED!": what the mission was, kept */
-        if (joyride_cfg.retry && g_ccity.objs) {
-            city_copy(&g_rcity, &g_ccity);
-            g_retry = 1, g_fail_t = now;
+    if (g_started && MEM8(0x785102u)) {
+        char btxt[48];
+        for (uint32_t i = 0; i < 44u; i++) {
+            uint8_t ch = MEM8(0x77EC80u + i);
+            btxt[i] = ch ? (char)toupper((unsigned char)ch) : ' ';
         }
-        g_failed = 1;
-        g_started = 0;                                    /* nothing under way; the checkpoint stays */
-        baseline();
-        g_settle = SDL_GetTicks() + FAIL_SETTLE_MS, g_settle_base = 1;
-        slog("a mission failed%s\n", g_retry ? ": it is put back once the script has tidied up" : "");
+        btxt[44] = 0;
+        if (strstr(btxt, "WAST") || strstr(btxt, "BUST")) g_death_banner_ms = now;
     }
-    g_fail_on = fail;
-    int passed = 0, changed = 0;
+    int passed = 0, changed = 0, silent_fail = 0;
     for (int i = 0; i < g_n; i++) {
         int32_t a = (int32_t)MEM32(g_obj[i] + 4), b = (int32_t)MEM32(g_obj[i] + 8), t = (int32_t)MEM32(g_obj[i]);
         if (a != g_base[i].a || b != g_base[i].b) changed = 1;
         if ((t == T_MISSIONS || t == T_SECRETS) && a < g_base[i].a) passed = 1;
+        if (g_started && !g_retry && !fail && !g_fail_on && t == T_COUNTER &&
+            g_death_banner_ms && (now - g_death_banner_ms <= 12000u) &&
+            g_cprev_a[i] > g_check[i].a && a == g_check[i].a)
+            silent_fail = 1;
+        g_cprev_a[i] = a;
     }
+    if (passed) silent_fail = 0;
+    if ((fail && !g_fail_on) || silent_fail) {            /* "MISSION FAILED!" or silent Wasted/Busted fail */
+        g_death_banner_ms = 0;
+        if (joyride_cfg.retry && g_ccity.objs) {
+            const city_t *src = (g_stage_active && g_scity.objs) ? &g_scity : &g_ccity;
+            city_copy(&g_rcity, src);
+            g_retry = 1, g_fail_t = now;
+        } else {
+            g_stage_active = 0;
+            g_stage_committed_idx = -1;
+        }
+        g_stage_cand_idx = -1;
+        g_stage_cand_t0 = 0;
+        g_failed = 1;
+        g_started = 0;                                    /* nothing under way; the checkpoint stays */
+        baseline();
+        g_settle = SDL_GetTicks() + FAIL_SETTLE_MS, g_settle_base = 1;
+        slog("a mission %s%s\n", silent_fail ? "ended after wasted/busted" : "failed",
+             g_retry ? (g_stage_active ? ": stage sub-phone checkpoint will be restored once script tidies up"
+                                       : ": it is put back once the script has tidied up")
+                     : "");
+        g_fail_on = fail;
+        return;
+    }
+    g_fail_on = fail;
     int took = 0;                                         /* a job's phone taken out: a mission starting */
     for (int i = 0; i < g_np; i++) {
         int gone = phone_gone(i);
         if (gone != g_bgone[i]) {
             changed = 1;
-            if (gone) {
-                took = 1;
-                int32_t px = 0, py = 0, pz = 0, prot = 0;
-                obj_where(g_pline[i], &px, &py, &pz, &prot);
-                if (px > 0 && py > 0) {
-                    g_last_phone_wx = px, g_last_phone_wy = py, g_last_phone_wz = pz;
-                    g_have_last_phone = 1;
+            if (gone) took = 1;
+        }
+        if (gone && !g_pprev[i]) {                        /* rising edge: newly answered phone this step */
+            int32_t px = 0, py = 0, pz = 0, prot = 0;
+            obj_where(g_pline[i], &px, &py, &pz, &prot);
+            if (px > 0 && py > 0) {
+                g_last_phone_wx = px, g_last_phone_wy = py, g_last_phone_wz = pz;
+                g_have_last_phone = 1;
+            }
+            if (g_started && i == g_stage_cand_idx && g_stage_committed_idx != i &&
+                joyride_cfg.retry && g_scity.objs && g_scity_cand.objs) {
+                city_copy(&g_scity, &g_scity_cand);
+                g_stage_active = 1;
+                g_stage_committed_idx = i;
+                g_stage_wx = g_stage_cand_wx;
+                g_stage_wy = g_stage_cand_wy;
+                g_stage_wz = g_stage_cand_wz;
+                g_last_phone_wx = g_stage_wx;
+                g_last_phone_wy = g_stage_wy;
+                g_last_phone_wz = g_stage_wz;
+                g_have_last_phone = 1;
+                slog("stage checkpoint (answered): sub-phone line %d at (%d,%d)\n",
+                     g_pline[i], g_stage_wx >> 6, g_stage_wy >> 6);
+            }
+        }
+        g_pprev[i] = (uint8_t)gone;
+    }
+    if (g_started && !g_retry && !fail && !g_fail_on && !passed) {
+        /* Detect mid-mission sub-phone stage (e.g. ARROW 72 -> ANSWER 72) and checkpoint before it is answered */
+        int arrow_phone = -1;
+        if (MEM32(0x784234u) != 0u && MEM32(0x784744u) == 1u) {
+            int32_t ax = (int32_t)MEM32(0x78474Cu) >> 16;
+            int32_t ay = (int32_t)MEM32(0x784750u) >> 16;
+            for (int i = 0; i < g_np; i++) {
+                if (phone_gone(i)) continue;
+                int32_t pbx = (int32_t)MEM32(g_pobj[i] + 0x10u) * 64 + 32;
+                int32_t pby = (int32_t)MEM32(g_pobj[i] + 0x14u) * 64 + 32;
+                if (abs(pbx - ax) <= 96 && abs(pby - ay) <= 96) {
+                    arrow_phone = i;
+                    break;
                 }
             }
+        }
+        if (arrow_phone >= 0) {
+            if (arrow_phone != g_stage_cand_idx) {
+                int32_t px = 0, py = 0, pz = 0, prot = 0;
+                obj_where(g_pline[arrow_phone], &px, &py, &pz, &prot);
+                if (px > 0 && py > 0) {
+                    if (joyride_cfg.retry && g_scity_cand.objs) city_take(&g_scity_cand);
+                    g_stage_cand_idx = arrow_phone;
+                    g_stage_cand_t0 = now;
+                    g_stage_cand_wx = px;
+                    g_stage_cand_wy = py;
+                    g_stage_cand_wz = pz;
+                }
+            } else if (now - g_stage_cand_t0 >= 750u && g_stage_committed_idx != arrow_phone) {
+                if (joyride_cfg.retry && g_scity.objs && g_scity_cand.objs)
+                    city_copy(&g_scity, &g_scity_cand);
+                g_stage_active = 1;
+                g_stage_committed_idx = arrow_phone;
+                g_stage_wx = g_stage_cand_wx;
+                g_stage_wy = g_stage_cand_wy;
+                g_stage_wz = g_stage_cand_wz;
+                g_last_phone_wx = g_stage_wx;
+                g_last_phone_wy = g_stage_wy;
+                g_last_phone_wz = g_stage_wz;
+                g_have_last_phone = 1;
+                slog("stage checkpoint: sub-phone line %d at (%d,%d)\n",
+                     g_pline[arrow_phone], g_stage_wx >> 6, g_stage_wy >> 6);
+            }
+        } else {
+            g_stage_cand_idx = -1;
+            g_stage_cand_t0 = 0;
         }
     }
     if (g_settle && !g_started && SDL_GetTicks() >= g_settle && !took) {   /* settled: the checkpoint as it is now */
@@ -840,6 +993,10 @@ void joyride_savegame_step(void) {
     } else if (changed && !g_started) {                   /* a mission starts: saved as it was */
         g_started = SDL_GetTicks() ? SDL_GetTicks() : 1;
         g_retry = 0;
+        g_stage_active = 0;
+        g_stage_cand_idx = g_stage_committed_idx = -1;
+        g_stage_cand_t0 = 0;
+        g_death_banner_ms = 0;
         char msg[64];
         write_save(msg, sizeof msg, "autosaved (a mission starts)");
     }

@@ -807,7 +807,10 @@ void joyride_pad_input(uint32_t word) {
             ds4_rumble(10000, 16000, 45);
         }
         if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
-            if (r3_down_ms && !r3_fired) joyride_pager_toggle();
+            if (r3_down_ms && !r3_fired) {
+                if (joyride_brief_dismiss()) ds4_rumble(6000, 10000, 25);
+                else joyride_pager_toggle();
+            }
             r3_down_ms = 0; r3_fired = 0;
         }
     }
