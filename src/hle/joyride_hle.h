@@ -147,6 +147,8 @@ int  joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz);
 int  joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
+int  joyride_pause_open(void);
+void joyride_overlay_dirty(void);
 int  joyride_quit_asking(void);                 /* the game's "Ya want out?" is up, from the menu's Quit */
 int  joyride_pad_in_play(void);
 void joyride_screen_snapshot(const char *dir);     /* the next frame presented, saved there */                /* each pump: the pad in menus (pad.c) */

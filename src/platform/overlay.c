@@ -431,6 +431,13 @@ static const char *language_name(char c) {
 }
 
 static int g_open, g_sel;
+static int g_dirty = 1, g_in_hold = 0;
+
+void joyride_overlay_dirty(void) { g_dirty = 1; }
+static void request_redraw(void) {
+    g_dirty = 1;
+    if (!g_in_hold) joyride_screen_refresh();
+}
 
 /* GTA2 (joyride_game 2) has the items that mean something there: its
  * picture is Direct3D's (no texture filter, motion smoothing or HUD size of
@@ -480,14 +487,15 @@ enum { P_CONTINUE, P_SAVE, P_END_LEVEL, P_QUIT_LAUNCHER, P_EXIT_OS, P_COUNT };
 static int g_pause, g_psel, g_quit, g_pconfirm;
 static int g_asking;                 /* the game's "Ya want out?" is up, from Quit */
 int joyride_quit_asking(void) { return g_asking; }
+int joyride_pause_open(void) { return g_open && g_pause; }
 static char g_pmsg[160];
 
 void joyride_pause_toggle(void) {
-    if (g_open && g_pause) { g_open = g_pause = 0; joyride_screen_refresh(); return; }
+    if (g_open && g_pause) { g_open = g_pause = 0; request_redraw(); return; }
     if (g_open || !(joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play())) return;
     joyride_pager_close();
     g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0;
-    joyride_screen_refresh();
+    request_redraw();
 }
 
 static int pause_item_visible(int i) {
@@ -533,7 +541,7 @@ static int pause_key(int sc) {
         break;
     default: break;
     }
-    joyride_screen_refresh();
+    request_redraw();
     return 1;
 }
 
@@ -547,7 +555,7 @@ static void set_open(int on) {
         if (g_start_res_w < 0) g_start_res_w = joyride_cfg.res_w, g_start_res_h = joyride_cfg.res_h, g_start_hw = joyride_cfg.hwrender,
                                g_start_lang = joyride_cfg.language;
     }
-    joyride_screen_refresh();
+    request_redraw();
 }
 
 static void change(int dir) {
@@ -744,7 +752,7 @@ int joyride_overlay_key(int sc, int down, int repeat) {
         break;
     default: break;
     }
-    joyride_screen_refresh();
+    request_redraw();
     return 1;
 }
 
@@ -785,14 +793,14 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     int rows = 0;
     for (int i = 0; i < P_COUNT; i++) rows += pause_item_visible(i);
     int bcnt = joyride_guidance_brief_count();
-    char blines[6][48];
-    int bcolor[6];
+    char blines[8][48];
+    int bcolor[8];
     int bn = 0;
-    for (int bi = 0; bi < bcnt && bi < 2 && bn < 6; bi++) {
+    for (int bi = 0; bi < bcnt && bi < 2 && bn < 8; bi++) {
         const char *txt = joyride_guidance_brief(bi);
-        int cap = bi == 0 ? 4 : 2;
-        if (bn + cap > 6) cap = 6 - bn;
-        int added = wrap_brief_lines(txt, 40, blines + bn, cap);
+        int cap = bi == 0 ? 5 : 3;
+        if (bn + cap > 8) cap = 8 - bn;
+        int added = wrap_brief_lines(txt, 42, blines + bn, cap);
         for (int k = 0; k < added; k++) bcolor[bn + k] = bi;
         bn += added;
     }
@@ -801,24 +809,24 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
         msg_lines = 1;
         for (const char *q = g_pmsg; *q; q++) if (*q == '\n') msg_lines++;
     }
-    const float pw = (bn > 0 ? 43 : 32) * 8.0f;
-    float ph = (float)(rows * 12 + 46 + (msg_lines ? msg_lines * 10 + 10 : 0) + (bn ? bn * 10 + 24 : 0));
+    const float pw = (bn > 0 ? 45 : 32) * 8.0f;
+    float ph = (float)(rows * 14 + 48 + (msg_lines ? msg_lines * 11 + 10 : 0) + (bn ? bn * 11 + 26 : 0));
     if (ph > vh - 12.0f) ph = vh - 12.0f;
     SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
-    SDL_SetRenderDrawColor(r, 16, 16, 24, 235);
+    SDL_SetRenderDrawColor(r, 14, 16, 24, 240);
     SDL_RenderFillRect(r, &panel);
-    SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
+    SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
     SDL_RenderRect(r, &panel);
     float x = panel.x + 12, y = panel.y + 10;
-    SDL_RenderDebugText(r, x, y, "Paused");
+    SDL_RenderDebugText(r, x, y, "PAUSED");
     y += 20;
     static const char *const label[P_COUNT] = { "Continue", "Save game", "End level", "Quit to Launcher", "Exit to Desktop" };
     int can = joyride_savegame_can_save();
-    for (int i = 0; i < P_COUNT; i++, y += 12) {
-        if (!pause_item_visible(i)) { y -= 12; continue; }
+    for (int i = 0; i < P_COUNT; i++, y += 14) {
+        if (!pause_item_visible(i)) { y -= 14; continue; }
         if (i == g_psel) {
-            SDL_FRect bar = { panel.x + 4, y - 2, pw - 8, 12 };
-            SDL_SetRenderDrawColor(r, 70, 60, 10, 255);
+            SDL_FRect bar = { panel.x + 4, y - 3, pw - 8, 13 };
+            SDL_SetRenderDrawColor(r, 78, 66, 12, 255);
             SDL_RenderFillRect(r, &bar);
         }
         int off = i == P_SAVE && !can;
@@ -828,10 +836,10 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     }
     if (g_pmsg[0]) {
         y += 8;
-        SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
+        SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
         char lines[sizeof g_pmsg];                         /* the message, a line at a time */
         snprintf(lines, sizeof lines, "%s", g_pmsg);
-        for (char *l = strtok(lines, "\n"); l; l = strtok(NULL, "\n"), y += 10) SDL_RenderDebugText(r, x, y, l);
+        for (char *l = strtok(lines, "\n"); l; l = strtok(NULL, "\n"), y += 11) SDL_RenderDebugText(r, x, y, l);
     }
     if (bn > 0 && y + 22 < panel.y + panel.h) {
         y += 8;
@@ -840,10 +848,10 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
         y += 6;
         SDL_SetRenderDrawColor(r, 235, 200, 50, 255);
         SDL_RenderDebugText(r, x, y, "Recent Mission Briefs");
-        y += 12;
-        for (int i = 0; i < bn && y + 8 < panel.y + panel.h; i++, y += 10) {
-            if (bcolor[i] == 0) SDL_SetRenderDrawColor(r, 240, 240, 240, 255);
-            else SDL_SetRenderDrawColor(r, 155, 155, 165, 255);
+        y += 13;
+        for (int i = 0; i < bn && y + 9 < panel.y + panel.h; i++, y += 11) {
+            if (bcolor[i] == 0) SDL_SetRenderDrawColor(r, 250, 248, 240, 255);
+            else SDL_SetRenderDrawColor(r, 175, 180, 190, 255);
             SDL_RenderDebugText(r, x, y, blines[i]);
         }
     }
@@ -858,10 +866,12 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     if (g_pause) {
-        int k = h / 320 < 1 ? 1 : h / 320;
-        while (k > 1 && (360.0f > (float)w / k || 240.0f > (float)h / k)) k--;
-        float vw = (float)w / k, vh = (float)h / k;
-        SDL_SetRenderScale(r, (float)k, (float)k);
+        float fk = (float)h / 270.0f;
+        if (fk < 1.0f) fk = 1.0f;
+        if (380.0f * fk > (float)w) fk = (float)w / 380.0f;
+        if (fk < 1.0f) fk = 1.0f;
+        float vw = (float)w / fk, vh = (float)h / fk;
+        SDL_SetRenderScale(r, fk, fk);
         SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
         SDL_RenderFillRect(r, NULL);
         draw_pause(r, vw, vh);
@@ -1056,18 +1066,19 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         if (changed && (i != ITEM_RES || (joyride_cfg.res_w == g_sizes[g_size_i][0] && joyride_cfg.res_h == g_sizes[g_size_i][1])))
             strncat(vals[i], " (next start)", 63 - strlen(vals[i]));
     }
-    int shown_n = 0;
-    for (int i = 0; i < ITEM_COUNT; i++) shown_n += item_on(i);
+    int vis_idx[ITEM_COUNT], vis_n = 0, sel_pos = 0;
     for (int i = 0; i < ITEM_COUNT; i++) {
         if (!item_on(i)) continue;
+        if (i == g_sel) sel_pos = vis_n;
+        vis_idx[vis_n++] = i;
         int n = LABEL_COL + (int)strlen(vals[i]) + 4;
         if (n > cols) cols = n;
     }
     int groups = 0;
-    for (int i = 0; i < ITEM_COUNT; i++) groups += item_on(i) && item_group(i) != NULL;
+    for (int v = 0; v < vis_n; v++) groups += item_group(vis_idx[v]) != NULL;
     int row_h = 12, grp_h = 16;
     float pw = (float)(cols * 8 + 24);
-    float ph = (float)(shown_n * row_h + groups * grp_h + 62);
+    float ph = (float)(vis_n * row_h + groups * grp_h + 62);
     int k = h / (int)(ph + 20.0f);
     if (k > h / 320) k = h / 320;
     if (k < 1) k = 1;
@@ -1075,7 +1086,25 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     float vw = (float)w / k, vh = (float)h / k;
     if (ph + 12.0f > vh) {
         row_h = 10, grp_h = 12;
-        ph = (float)(shown_n * row_h + groups * grp_h + 50);
+        ph = (float)(vis_n * row_h + groups * grp_h + 50);
+    }
+    int scroll = 0, scroll_end = vis_n;
+    if (ph + 12.0f > vh) {
+        int max_vis = (int)((vh - 76.0f) / (float)row_h) - 3;
+        if (max_vis < 8) max_vis = 8;
+        if (max_vis < vis_n) {
+            static int s_scroll;
+            if (sel_pos < s_scroll) s_scroll = sel_pos;
+            if (sel_pos >= s_scroll + max_vis) s_scroll = sel_pos - max_vis + 1;
+            if (s_scroll < 0) s_scroll = 0;
+            if (s_scroll + max_vis > vis_n) s_scroll = vis_n - max_vis;
+            scroll = s_scroll;
+            scroll_end = scroll + max_vis;
+            int sg = 0;
+            for (int v = scroll; v < scroll_end; v++) sg += item_group(vis_idx[v]) != NULL;
+            ph = (float)(max_vis * row_h + sg * grp_h + 74);
+            if (ph > vh - 8.0f) ph = vh - 8.0f;
+        }
     }
     SDL_SetRenderScale(r, (float)k, (float)k);
     SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
@@ -1088,9 +1117,13 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
 
     float x = panel.x + 12, y = panel.y + 10;
     SDL_RenderDebugText(r, x, y, "joyride settings");
+    if (scroll > 0) {
+        SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
+        SDL_RenderDebugText(r, panel.x + pw - 76.0f, y, "^ more ^");
+    }
     y += 18;
-    for (int i = 0; i < ITEM_COUNT; i++, y += row_h) {
-        if (!item_on(i)) { y -= row_h; continue; }
+    for (int v = scroll; v < scroll_end; v++, y += row_h) {
+        int i = vis_idx[v];
         if (item_group(i)) {                              /* a group's name */
             y += grp_h - row_h;
             SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
@@ -1103,7 +1136,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             SDL_RenderFillRect(r, &bar);
         }
         int is_action = (i == ITEM_RESUME || i == ITEM_QUIT_LAUNCHER || i == ITEM_EXIT_OS);
-        SDL_SetRenderDrawColor(r, i == ITEM_EXIT_OS ? 255 : 255, i == ITEM_EXIT_OS ? 150 : 255, i == ITEM_EXIT_OS ? 140 : 255, 255);
+        SDL_SetRenderDrawColor(r, 255, i == ITEM_EXIT_OS ? 150 : 255, i == ITEM_EXIT_OS ? 140 : 255, 255);
         SDL_RenderDebugText(r, x + (is_action ? 0 : 8), y, labels[i]);
         if (vals[i][0]) {
             char shown[80];
@@ -1112,7 +1145,11 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             SDL_RenderDebugText(r, x + LABEL_COL * 8 - 16, y, shown);
         }
     }
-    y += 6;
+    if (scroll_end < vis_n) {
+        SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
+        SDL_RenderDebugText(r, panel.x + pw - 76.0f, panel.y + ph - 14.0f, "v more v");
+    }
+    y = panel.y + ph - 14.0f;
     SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
     int pending = g_sizes[g_size_i][0] != joyride_cfg.res_w || g_sizes[g_size_i][1] != joyride_cfg.res_h;
     int ps = joyride_pad_is_playstation();
@@ -1135,11 +1172,18 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
 void joyride_overlay_hold_point(void) {
     if (!g_open) return;
     joyride_game_hold(1);
+    g_in_hold = 1;
+    g_dirty = 1;
     while (g_open) {
         hle_screen_pump();
-        joyride_screen_refresh();
-        SDL_Delay(16);
+        if (g_dirty) {
+            g_dirty = 0;
+            joyride_screen_refresh();
+        } else {
+            SDL_Delay(4);
+        }
     }
+    g_in_hold = 0;
     joyride_game_hold(0);
     if (g_quit) {                                  /* the pause menu's Quit: the game's Esc, its question */
         g_quit = 0, g_asking = 1;
@@ -1157,11 +1201,18 @@ void joyride_safe_point(void) {
     joyride_display_apply();
     if (g_open) {
         joyride_game_hold(1);                      /* its sound, timers and clock too (mss.c) */
+        g_in_hold = 1;
+        g_dirty = 1;
         while (g_open) {
             hle_screen_pump();
-            joyride_screen_refresh();
-            SDL_Delay(16);
+            if (g_dirty) {
+                g_dirty = 0;
+                joyride_screen_refresh();
+            } else {
+                SDL_Delay(4);
+            }
         }
+        g_in_hold = 0;
         joyride_game_hold(0);
         joyride_display_apply();
     }

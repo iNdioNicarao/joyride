@@ -104,6 +104,8 @@ static void open_pad(SDL_JoystickID id) {
     if (joyride_cfg.rumble) ds4_set_led(235, 155, 15);
 }
 
+static uint32_t g_btn_downs;
+
 void joyride_pad_event(const void *ev) {
     const SDL_Event *e = ev;
     if (e->type == SDL_EVENT_GAMEPAD_ADDED && !g_pad) {
@@ -111,7 +113,11 @@ void joyride_pad_event(const void *ev) {
     } else if (e->type == SDL_EVENT_GAMEPAD_REMOVED && g_pad && SDL_GetGamepadID(g_pad) == e->gdevice.which) {
         SDL_CloseGamepad(g_pad);
         g_pad = NULL;
+        g_btn_downs = 0;
         g_led_r = g_led_g = g_led_b = -1;
+    } else if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g_pad &&
+               SDL_GetGamepadID(g_pad) == e->gbutton.which && e->gbutton.button < 32) {
+        g_btn_downs |= BTN(e->gbutton.button);
     }
 }
 
@@ -825,19 +831,35 @@ void joyride_pad_input(uint32_t word) {
  * a key does), A is Enter, B is Esc (back), Start is Enter. */
 void joyride_pad_poll(void) {
     static uint32_t prev, next_ms;
-    static int held_dir = -1;
+    static int held_dir = -1, was_ovl_open = 0;
     if (joyride_game == 1 && !joyride_pad_in_play()) joyride_gta1_cheats_apply(0);
     pad_t p;
     read_pad(&p);
-    if (!p.present) { prev = 0; held_dir = -1; return; }
-    uint32_t now = (uint32_t)SDL_GetTicks(), pressed = p.buttons & ~prev;
+    if (!p.present) { prev = 0; g_btn_downs = 0; held_dir = -1; was_ovl_open = joyride_overlay_open(); return; }
+    uint32_t now = (uint32_t)SDL_GetTicks();
+    uint32_t latched = g_btn_downs;
+    g_btn_downs = 0;
+    uint32_t pressed = (p.buttons & ~prev) | latched;
     const uint32_t l3r3 = BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK) | BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     if (((p.buttons & l3r3) == l3r3 && (pressed & l3r3)) || (pressed & BTN(SDL_GAMEPAD_BUTTON_GUIDE))) {
         if (joyride_osk_open()) joyride_osk_close();
         joyride_screen_key(SDL_SCANCODE_F1, 1);
         joyride_screen_key(SDL_SCANCODE_F1, 0);
+        prev = p.buttons;
+        held_dir = -1;
+        was_ovl_open = joyride_overlay_open();
+        return;
     }
-    int in_play_now = !joyride_overlay_open() &&
+    int ovl_open = joyride_overlay_open();
+    if (ovl_open && !was_ovl_open) {
+        /* Swallow the opening button press (e.g. Options) so it never double-fires into Continue */
+        prev = p.buttons;
+        held_dir = -1;
+        was_ovl_open = 1;
+        return;
+    }
+    was_ovl_open = ovl_open;
+    int in_play_now = !ovl_open &&
                       (joyride_game == 2 ? joyride_gta2_in_play() : (g_play_ms && now - g_play_ms <= 300));
     ds4_update_lightbar(now, in_play_now);
     if (in_play_now && joyride_osk_open()) joyride_osk_close();
@@ -855,7 +877,11 @@ void joyride_pad_poll(void) {
     if (!menus) { prev = p.buttons; held_dir = -1; return; }
 
     static const SDL_Scancode arrow[4] = { SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT };
-    int in_frontend = !joyride_overlay_open() && !joyride_movie_playing() &&
+    static const int dpad_btn[4] = {
+        SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT
+    };
+    int in_frontend = !ovl_open && !joyride_movie_playing() &&
                       !(joyride_game == 2 && joyride_gta2_prompt()) && !joyride_quit_asking();
     if (in_frontend && joyride_osk_open()) {
         if (held_dir >= 0) joyride_screen_key(arrow[held_dir], 0), held_dir = -1;
@@ -874,35 +900,54 @@ void joyride_pad_poll(void) {
             joyride_osk_backspace();
         }
     }
+    /* Catch feather-quick D-pad taps that went down and up between polls */
+    for (int d = 0; d < 4; d++) {
+        uint32_t bit = BTN(dpad_btn[d]);
+        if ((latched & bit) && !(p.buttons & bit)) {
+            joyride_screen_key(arrow[d], 1);
+            joyride_screen_key(arrow[d], 0);
+        }
+    }
     int dir = -1;
     if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_UP)) dir = 0;
     else if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) dir = 1;
     else if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) dir = 2;
     else if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) dir = 3;
-    else if (hypotf(p.lx, p.ly) > 0.6f) dir = fabsf(p.ly) >= fabsf(p.lx) ? (p.ly < 0 ? 0 : 1) : (p.lx < 0 ? 2 : 3);
+    else if (hypotf(p.lx, p.ly) > 0.55f) dir = fabsf(p.ly) >= fabsf(p.lx) ? (p.ly < 0 ? 0 : 1) : (p.lx < 0 ? 2 : 3);
     if (dir != held_dir) {
         if (held_dir >= 0) joyride_screen_key(arrow[held_dir], 0);
-        if (dir >= 0) joyride_screen_key(arrow[dir], 1), next_ms = now + 400;   /* first repeat after 0.4 s */
+        if (dir >= 0) joyride_screen_key(arrow[dir], 1), next_ms = now + 210;   /* snappy 210 ms initial repeat */
         held_dir = dir;
     } else if (dir >= 0 && (int32_t)(now - next_ms) >= 0) {
-        joyride_screen_key(arrow[dir], 1);                                   /* then every 0.12 s */
-        next_ms = now + 120;
+        joyride_screen_key(arrow[dir], 1);                                      /* 75 ms repeat rate */
+        next_ms = now + 75;
     }
-    static const struct { int button; SDL_Scancode key; } k_keys[] = {
-        { SDL_GAMEPAD_BUTTON_SOUTH, SDL_SCANCODE_RETURN },                   /* A: accept */
-        { SDL_GAMEPAD_BUTTON_START, SDL_SCANCODE_RETURN },
-        { SDL_GAMEPAD_BUTTON_EAST, SDL_SCANCODE_ESCAPE },                    /* B: back */
-    };
     uint32_t released = prev & ~p.buttons;
+    if (joyride_pause_open() && (pressed & BTN(SDL_GAMEPAD_BUTTON_START))) {
+        /* Options while Paused cleanly unpauses (instead of firing RETURN on End level / Exit) */
+        joyride_screen_key(SDL_SCANCODE_F6, 1);
+        joyride_screen_key(SDL_SCANCODE_F6, 0);
+        prev = p.buttons;
+        return;
+    }
     if (joyride_game == 2 && joyride_gta2_prompt() && (pressed & BTN(SDL_GAMEPAD_BUTTON_START))) {
         joyride_screen_key(SDL_SCANCODE_ESCAPE, 1);          /* GTA2's quit prompt: Start plays on, as Esc */
         joyride_screen_key(SDL_SCANCODE_ESCAPE, 0);
         prev = p.buttons;
         return;
     }
+    static const struct { int button; SDL_Scancode key; } k_keys[] = {
+        { SDL_GAMEPAD_BUTTON_SOUTH, SDL_SCANCODE_RETURN },                   /* Cross: accept */
+        { SDL_GAMEPAD_BUTTON_START, SDL_SCANCODE_RETURN },
+        { SDL_GAMEPAD_BUTTON_EAST, SDL_SCANCODE_ESCAPE },                    /* Circle: back */
+    };
     for (size_t i = 0; i < sizeof k_keys / sizeof *k_keys; i++) {
-        if (pressed & BTN(k_keys[i].button)) joyride_screen_key(k_keys[i].key, 1);
-        if (released & BTN(k_keys[i].button)) joyride_screen_key(k_keys[i].key, 0);
+        uint32_t bit = BTN(k_keys[i].button);
+        if (pressed & bit) {
+            joyride_screen_key(k_keys[i].key, 1);
+            if (!(p.buttons & bit)) joyride_screen_key(k_keys[i].key, 0);
+        }
+        if (released & bit) joyride_screen_key(k_keys[i].key, 0);
     }
     prev = p.buttons;
 }

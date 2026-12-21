@@ -79,18 +79,36 @@ static void read_guest_utf16(uint32_t va, char *out, size_t cap) {
 
 #define MAX_BRIEFS 16
 static char g_briefs[MAX_BRIEFS][240];
+static uint64_t g_brief_ms[MAX_BRIEFS];
 static int g_nbriefs;
 static uint64_t g_recall_until_ms;
+static uint64_t g_recall_dur_ms;
 static uint64_t g_boost_until_ms;
 
 static void brief_push(const char *txt) {
     if (!txt || strlen(txt) < 4) return;
     if (g_nbriefs > 0 && !strcmp(g_briefs[0], txt)) return;
     if (g_nbriefs > 1 && !strcmp(g_briefs[1], txt)) return;
+    uint64_t now = SDL_GetTicks();
     int top = g_nbriefs < MAX_BRIEFS ? g_nbriefs : MAX_BRIEFS - 1;
-    for (int i = top; i > 0; i--) memcpy(g_briefs[i], g_briefs[i - 1], sizeof g_briefs[0]);
+    for (int i = top; i > 0; i--) {
+        memcpy(g_briefs[i], g_briefs[i - 1], sizeof g_briefs[0]);
+        g_brief_ms[i] = g_brief_ms[i - 1];
+    }
     snprintf(g_briefs[0], sizeof g_briefs[0], "%s", txt);
+    g_brief_ms[0] = now;
     if (g_nbriefs < MAX_BRIEFS) g_nbriefs++;
+
+    /* Auto-display large readable Mission Briefing Card for 12..22 seconds */
+    uint64_t dur = 11500u + (uint64_t)strlen(txt) * 75u;
+    if (dur < 12000u) dur = 12000u;
+    if (dur > 20000u) dur = 20000u;
+    if (g_nbriefs >= 2 && now - g_brief_ms[1] < 14000u) {
+        dur += 4000u;
+        if (dur > 22000u) dur = 22000u;
+    }
+    g_recall_dur_ms = dur;
+    g_recall_until_ms = now + dur;
 }
 
 int joyride_guidance_brief_count(void) { return g_nbriefs; }
@@ -102,7 +120,8 @@ void joyride_guidance_recall(void) {
     uint64_t now = SDL_GetTicks();
     g_boost_until_ms = now + 3200u;
     if (g_nbriefs > 0) {
-        g_recall_until_ms = now + 5200u;
+        g_recall_dur_ms = 12000u;
+        g_recall_until_ms = now + 12000u;
     } else {
         joyride_toast("Objective beacons pulsed (no brief yet)");
     }
@@ -1665,18 +1684,10 @@ static void draw_map_hud(SDL_Renderer *r, int w, int h) {
     }
 }
 
-static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
-    uint64_t now = SDL_GetTicks();
-    if (g_nbriefs <= 0 || now >= g_recall_until_ms) return;
-    uint64_t left = g_recall_until_ms - now;
-    uint8_t alpha = left < 450u ? (uint8_t)(left * 255u / 450u) : 255u;
-    int maxc = (w - 48) / 8;
-    if (maxc > 56) maxc = 56;
-    if (maxc < 20) maxc = 20;
-    char lines[4][64];
-    int nlines = 0;
-    const char *p = g_briefs[0];
-    while (*p && nlines < 4) {
+static int wrap_card_text(const char *src, int maxc, char out[][64], int max_lines) {
+    int n = 0;
+    const char *p = src;
+    while (*p && n < max_lines) {
         while (*p == ' ') p++;
         if (!*p) break;
         int len = 0, last_sp = -1;
@@ -1686,31 +1697,107 @@ static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
         }
         int take = (p[len] && last_sp > 0) ? last_sp : len;
         if (take > 63) take = 63;
-        memcpy(lines[nlines], p, (size_t)take);
-        lines[nlines][take] = 0;
-        nlines++;
+        memcpy(out[n], p, (size_t)take);
+        out[n][take] = 0;
+        n++;
         p += take;
     }
+    return n;
+}
+
+static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
+    uint64_t now = SDL_GetTicks();
+    if (g_nbriefs <= 0 || now >= g_recall_until_ms || joyride_pager_open()) return;
+    uint64_t left = g_recall_until_ms - now;
+    uint8_t alpha = left < 700u ? (uint8_t)(left * 255u / 700u) : 255u;
+
+    /* Large 1.35x high-contrast subtitle card (~43px tall per char at 2560x1600) */
+    const float sc = 1.35f;
+    float sw = (float)w / sc;
+    float sh = (float)h / sc;
+    float radar_r_px = joyride_cfg.radar > 0
+        ? ((float)h * (joyride_cfg.radar == 2 ? 0.27f : 0.20f) + fmaxf((float)h * 0.025f, 12.0f) + 10.0f)
+        : 10.0f;
+    float left_x = radar_r_px / sc;
+    float right_x = sw - 8.0f;
+    float avail_w = right_x - left_x;
+    if (avail_w < 200.0f) { left_x = 8.0f; avail_w = right_x - left_x; }
+
+    int maxc = (int)((avail_w - 22.0f) / 8.0f);
+    if (maxc > 44) maxc = 44;
+    if (maxc < 20) maxc = 20;
+
+    char lines[6][64];
+    int lkind[6]; /* 0 = current msg, 1 = stacked previous payphone sentence */
+    int nlines = 0;
+    int stack_prev = (g_nbriefs >= 2 && g_brief_ms[0] >= g_brief_ms[1] &&
+                      (g_brief_ms[0] - g_brief_ms[1]) < 14000u &&
+                      (now - g_brief_ms[1]) < 22000u);
+    if (stack_prev) {
+        int np = wrap_card_text(g_briefs[1], maxc, lines, 2);
+        for (int i = 0; i < np; i++) lkind[i] = 1;
+        nlines = np;
+    }
+    int nc = wrap_card_text(g_briefs[0], maxc, lines + nlines, 6 - nlines);
+    for (int i = 0; i < nc; i++) lkind[nlines + i] = 0;
+    nlines += nc;
     if (!nlines) return;
-    int longest = 16;
+
+    int longest = 28;
     for (int i = 0; i < nlines; i++) {
         int l = (int)strlen(lines[i]);
         if (l > longest) longest = l;
     }
-    float bw = (float)(longest * 8 + 24);
-    float bh = (float)(18 + nlines * 11 + 8);
-    float by = joyride_toast_active() ? 36.0f : 12.0f;
-    if (by + bh > (float)h - 10.0f) by = 10.0f;
-    SDL_FRect box = { ((float)w - bw) * 0.5f, by, bw, bh };
-    SDL_SetRenderDrawColor(r, 14, 14, 24, (Uint8)((230u * alpha) / 255u));
+    float bw = (float)(longest * 8 + 20);
+    if (bw > avail_w) bw = avail_w;
+    float bh = (float)(18 + nlines * 11 + 9);
+    /* Anchor cleanly above bottom-right Weapon/Armor pill (which shifts up 28px while raw subtitle is active) */
+    float bottom_margin = (MEM8(0x784740u) != 0 || MEM8(0x77E7A4u) != 0) ? 40.0f : 24.0f;
+    float by = sh - bh - bottom_margin;
+    if (by < 8.0f) by = 8.0f;
+    float bx = left_x + (avail_w - bw) * 0.5f;
+
+    SDL_SetRenderScale(r, sc, sc);
+    SDL_FRect shad = { bx + 2.0f, by + 2.0f, bw, bh };
+    SDL_SetRenderDrawColor(r, 0, 0, 0, (Uint8)((140u * alpha) / 255u));
+    SDL_RenderFillRect(r, &shad);
+
+    SDL_FRect box = { bx, by, bw, bh };
+    SDL_SetRenderDrawColor(r, 12, 15, 24, (Uint8)((242u * alpha) / 255u));
     SDL_RenderFillRect(r, &box);
-    SDL_SetRenderDrawColor(r, 235, 200, 45, alpha);
+    SDL_SetRenderDrawColor(r, 240, 200, 45, alpha);
     SDL_RenderRect(r, &box);
-    SDL_SetRenderDrawColor(r, 235, 200, 45, alpha);
-    SDL_RenderDebugText(r, box.x + 12.0f, box.y + 6.0f, "MISSION BRIEFING");
-    SDL_SetRenderDrawColor(r, 248, 248, 248, alpha);
-    for (int i = 0; i < nlines; i++)
-        SDL_RenderDebugText(r, box.x + 12.0f, box.y + 19.0f + (float)(i * 11), lines[i]);
+
+    /* Header row + Pager hint */
+    SDL_SetRenderDrawColor(r, 240, 200, 45, alpha);
+    SDL_RenderDebugText(r, bx + 9.0f, by + 5.0f, "MISSION BRIEF");
+    const char *hint = joyride_pad_is_playstation() ? "[R3] Pager" : "[F9] Pager";
+    float hw = (float)((int)strlen(hint) * 8);
+    if (bw > hw + 130.0f) {
+        SDL_SetRenderDrawColor(r, 155, 205, 55, alpha);
+        SDL_RenderDebugText(r, bx + bw - hw - 9.0f, by + 5.0f, hint);
+    }
+
+    /* Word-wrapped mission lines with 1px drop-shadow */
+    float ty = by + 18.0f;
+    for (int i = 0; i < nlines; i++, ty += 11.0f) {
+        SDL_SetRenderDrawColor(r, 0, 0, 0, alpha);
+        SDL_RenderDebugText(r, bx + 10.0f, ty + 1.0f, lines[i]);
+        if (lkind[i] == 1) SDL_SetRenderDrawColor(r, 195, 202, 182, alpha);
+        else SDL_SetRenderDrawColor(r, 255, 252, 238, alpha);
+        SDL_RenderDebugText(r, bx + 9.0f, ty, lines[i]);
+    }
+
+    /* Subtle remaining-time progress bar along bottom edge */
+    if (g_recall_dur_ms > 0u) {
+        float frac = (float)left / (float)g_recall_dur_ms;
+        if (frac > 1.0f) frac = 1.0f;
+        if (frac < 0.0f) frac = 0.0f;
+        SDL_FRect bar = { bx + 2.0f, by + bh - 3.0f, (bw - 4.0f) * frac, 2.0f };
+        SDL_SetRenderDrawColor(r, 155, 205, 55, alpha);
+        SDL_RenderFillRect(r, &bar);
+    }
+    SDL_SetRenderScale(r, 1.0f, 1.0f);
 }
 
 static void draw_osk(SDL_Renderer *r, int w, int h) {
@@ -2012,9 +2099,9 @@ int joyride_pager_key(int sc, int down, int repeat) {
 static void draw_pager(SDL_Renderer *r, int w, int h) {
     if (!g_pager_open) return;
     float pw = (float)w - 20.0f;
-    if (pw > 416.0f) pw = 416.0f;
+    if (pw > 460.0f) pw = 460.0f;
     float ph = (float)h - 24.0f;
-    if (ph > 224.0f) ph = 224.0f;
+    if (ph > 242.0f) ph = 242.0f;
     float px = ((float)w - pw) * 0.5f;
     float py = ((float)h - ph) * 0.5f;
 
@@ -2108,15 +2195,21 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
             SDL_RenderDebugText(r, cx0, cy0 + 36.0f, "ANSWER A RINGING PAYPHONE FOR A JOB.");
             SDL_RenderDebugText(r, cx0, cy0 + 54.0f, "OK: PULSE OBJECTIVE BEACONS");
         } else {
+            const float msc = 1.25f;
+            int mcols = (int)((cw / msc) / 8.0f);
+            if (mcols > 44) mcols = 44;
+            if (mcols < 18) mcols = 18;
             const char *txt = g_briefs[row];
             const char *p = txt;
-            float ly = cy0 + 16.0f;
+            float ly = (cy0 + 16.0f) / msc;
+            float mx = cx0 / msc;
             int line_i = 0;
+            SDL_SetRenderScale(r, msc, msc);
             while (*p && line_i < 8) {
                 while (*p == ' ') p++;
                 if (!*p) break;
                 int len = 0, last_sp = -1;
-                while (p[len] && len < max_cols) {
+                while (p[len] && len < mcols) {
                     if (p[len] == ' ') last_sp = len;
                     len++;
                 }
@@ -2126,11 +2219,12 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
                 memcpy(lbuf, p, (size_t)take);
                 lbuf[take] = 0;
                 SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
-                SDL_RenderDebugText(r, cx0, ly, lbuf);
-                ly += 12.0f;
+                SDL_RenderDebugText(r, mx, ly, lbuf);
+                ly += 11.5f;
                 line_i++;
                 p += take;
             }
+            SDL_SetRenderScale(r, 1.0f, 1.0f);
             SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
             SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "UP/DN: OLDER MSGS   OK: PULSE BEACON");
         }

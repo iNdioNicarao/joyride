@@ -888,19 +888,42 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
     return 1;
 }
 
-/* ---- joyride's settings over a GPU picture (GTA2's) ---------------------------
- * The overlay is drawn onto a transparent layer at the game's size, sent up
- * into the frame texture, and blended over a copy of the picture (a copy:
- * the game may show the same frame again with the overlay closed). */
-static SDL_GPUTexture *g_ovl;
-static int g_ovw, g_ovh;
-static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph, int w, int h) {
+/* ---- joyride's Pause & F1 settings over any GPU picture ------------------
+ * Drawn into a compact virtual texture (tw x th, ~9x smaller than 1600p/4K),
+ * premultiplied, uploaded to g_ovl_src, and blended over a copy of `pic`
+ * (keeping the frozen 3D city intact in g_world/d3dpic while paused). */
+static SDL_GPUTexture *g_ovl, *g_ovl_src;
+static SDL_GPUTransferBuffer *g_ovl_up;
+static int g_ovw, g_ovh, g_ovl_sw, g_ovl_sh;
+static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
     if (!joyride_overlay_open() || !filter_init() || !g_ovlpipe) return pic;
-    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
+    int scale = ph / 480;
+    if (scale < 1) scale = 1;
+    int tw = (pw + scale - 1) / scale, th = (ph + scale - 1) / scale;
+    if (tw < 320 || th < 200 || tw > 2048 || th > 2048) { scale = 1; tw = pw; th = ph; }
+    if (!g_ovl_src || g_ovl_sw != tw || g_ovl_sh != th) {
+        if (g_ovl_src) SDL_ReleaseGPUTexture(g_gpu, g_ovl_src);
+        if (g_ovl_up) SDL_ReleaseGPUTransferBuffer(g_gpu, g_ovl_up);
+        g_ovl_src = make_tex(tw, th, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)((size_t)tw * (size_t)th * 4) };
+        g_ovl_up = SDL_CreateGPUTransferBuffer(g_gpu, &bi);
+        g_ovl_sw = tw, g_ovl_sh = th;
+    }
+    if (!g_ovl_src || !g_ovl_up) return pic;
+    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_ovl_up, true);
     if (!map) return pic;
-    memset(map, 0, (size_t)w * (size_t)h * 4);
-    joyride_overlay_draw(map, w, h);
-    SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
+    memset(map, 0, (size_t)tw * (size_t)th * 4);
+    joyride_overlay_draw(map, tw, th);
+    int n = tw * th;
+    for (int i = 0; i < n; i++) {
+        uint32_t p = map[i];
+        uint32_t a = p >> 24;
+        if (a == 0 || a == 255) continue;
+        uint32_t rb = (((p & 0x00FF00FFu) * a) >> 8) & 0x00FF00FFu;
+        uint32_t g  = (((p & 0x0000FF00u) * a) >> 8) & 0x0000FF00u;
+        map[i] = (a << 24) | rb | g;
+    }
+    SDL_UnmapGPUTransferBuffer(g_gpu, g_ovl_up);
     if (!g_ovl || g_ovw != pw || g_ovh != ph) {
         if (g_ovl) SDL_ReleaseGPUTexture(g_gpu, g_ovl);
         g_ovl = make_tex(pw, ph, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
@@ -908,8 +931,8 @@ static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *p
     }
     if (!g_ovl) return pic;
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src = { .transfer_buffer = g_upload, .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
-    SDL_GPUTextureRegion dst = { .texture = g_tex, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
+    SDL_GPUTextureTransferInfo src = { .transfer_buffer = g_ovl_up, .pixels_per_row = (Uint32)tw, .rows_per_layer = (Uint32)th };
+    SDL_GPUTextureRegion dst = { .texture = g_ovl_src, .w = (Uint32)tw, .h = (Uint32)th, .d = 1 };
     SDL_UploadToGPUTexture(cp, &src, &dst, true);
     SDL_EndGPUCopyPass(cp);
     SDL_GPUBlitInfo bl = { .source = { .texture = pic, .w = (Uint32)pw, .h = (Uint32)ph },
@@ -919,9 +942,9 @@ static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *p
     SDL_GPUColorTargetInfo ct = { .texture = g_ovl, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
     if (!rp) return pic;
-    float prm[4] = { (float)pw / (float)w, 0, 0, 0 };
+    float prm[4] = { (float)scale, 0, 0, 0 };
     SDL_BindGPUGraphicsPipeline(rp, g_ovlpipe);
-    SDL_GPUTextureSamplerBinding fb = { g_tex, g_near };
+    SDL_GPUTextureSamplerBinding fb = { g_ovl_src, g_near };
     SDL_BindGPUFragmentSamplers(rp, 0, &fb, 1);
     SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
@@ -1521,18 +1544,23 @@ static void present(int flip) {
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
         if (!(d3dpic = joyride_d3d_picture(cmd, &dpw, &dph))) SDL_SubmitGPUCommandBuffer(cmd);
     }
+    int use_gpu_ovl = joyride_overlay_open() && filter_init() && g_ovlpipe;
+    int reuse_world = use_gpu_ovl && !d3dpic && last_was_gpu && g_world && bpp == 32;
     if (d3dpic) {
         /* the whole frame is on the GPU already */
+    } else if (reuse_world) {
+        /* paused over the GPU hardware renderer: keep frozen 3D city in g_world without 16MB CPU copy */
+        if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
     } else if (joyride_hw_active() && bpp == 32 && !joyride_overlay_open()) {
         /* the hardware renderer: only the CPU's few pixels go up */
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
         if (!hw_upload(cmd, px, w, h, pitch)) { SDL_SubmitGPUCommandBuffer(cmd); return; }
     } else {
-        /* converted straight into the upload buffer, the overlay drawn on it */
+        /* converted straight into the upload buffer; overlay composited on GPU when available */
         uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
         if (!map) return;
         int ok = convert_to(map, px, w, h, pitch, bpp, pal);
-        if (ok) joyride_overlay_draw(map, w, h);
+        if (ok && !use_gpu_ovl) joyride_overlay_draw(map, w, h);
         SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
         if (!ok) return;
         if (joyride_hw_active() && bpp == 32) hw_scan(px, w, h, pitch, NULL);
@@ -1545,22 +1573,24 @@ static void present(int flip) {
         SDL_EndGPUCopyPass(cp);
     }
 
-    SDL_GPUTexture *pic = d3dpic ? d3dpic : g_tex;       /* what goes to the window */
-    int pw = d3dpic ? dpw : w, ph = d3dpic ? dph : h;    /* its size */
-    if (d3dpic) pic = overlay_pass(cmd, pic, pw, ph, w, h);   /* F1 over it */
-    if (bpp == 32) joyride_gbuf_size(pitch / 4, h);      /* texfilter.c and hwrender.c use this */
-    const joyride_quad *quads;
-    int nq = joyride_hw_quads(&quads);
-    last_was_gpu = nq >= 0 || (last_was_gpu && !flip);
-    if (nq >= 0) {                                       /* the world was drawn by the GPU */
-        if (hw_pass(cmd, quads, nq, w, h, &pw, &ph)) pic = g_world;
-        joyride_hw_done();
-    } else if (joyride_texfilter == 2 && filter_init()) {
-        const uint32_t *gb;
-        int gw, gh;
-        if (joyride_gbuf_frame(&gb, &gw, &gh) && gw >= w && gh >= h && filter_pass(cmd, gb, gw, gh, w, h)) pic = g_filt;
+    SDL_GPUTexture *pic = d3dpic ? d3dpic : (reuse_world ? g_world : g_tex);       /* what goes to the window */
+    int pw = d3dpic ? dpw : (reuse_world ? g_ww : w), ph = d3dpic ? dph : (reuse_world ? g_wh : h);
+    if (!reuse_world) {
+        if (bpp == 32) joyride_gbuf_size(pitch / 4, h);      /* texfilter.c and hwrender.c use this */
+        const joyride_quad *quads;
+        int nq = joyride_hw_quads(&quads);
+        last_was_gpu = nq >= 0 || (last_was_gpu && !flip);
+        if (nq >= 0) {                                       /* the world was drawn by the GPU */
+            if (hw_pass(cmd, quads, nq, w, h, &pw, &ph)) pic = g_world;
+            joyride_hw_done();
+        } else if (joyride_texfilter == 2 && filter_init()) {
+            const uint32_t *gb;
+            int gw, gh;
+            if (joyride_gbuf_frame(&gb, &gw, &gh) && gw >= w && gh >= h && filter_pass(cmd, gb, gw, gh, w, h)) pic = g_filt;
+        }
+        joyride_gbuf_done();
     }
-    joyride_gbuf_done();
+    if (use_gpu_ovl) pic = overlay_pass(cmd, pic, pw, ph);   /* fast GPU-composited F1/Pause overlay */
     int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
     if (in_play) joyride_guidance_step();
     int need_overlay = (in_play && joyride_cfg.radar > 0 && !joyride_map_open() && !joyride_overlay_open()) ||
@@ -1849,6 +1879,7 @@ void hle_screen_pump(void) {
             break;
         }
         case SDL_EVENT_GAMEPAD_ADDED: case SDL_EVENT_GAMEPAD_REMOVED:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
             joyride_pad_event(&e);                       /* src/platform/pad.c */
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
@@ -1863,6 +1894,7 @@ void hle_screen_pump(void) {
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_EXPOSED:
             g_shown_seq = ~0u;
+            joyride_overlay_dirty();
             break;
         default: break;
         }
@@ -1870,7 +1902,7 @@ void hle_screen_pump(void) {
     joyride_osk_pump();
     joyride_pad_poll();                                  /* the pad in menus, L3+R3; GTA2's in play (pad.c) */
     if (hle_screen_poll_hook) hle_screen_poll_hook();
-    present(0);
+    if (!joyride_overlay_open()) present(0);
 }
 
 /* ---- set-up -------------------------------------------------------------- */
