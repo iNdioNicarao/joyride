@@ -334,7 +334,21 @@ uint32_t joyride_gta2_arrows_shown(void) { return g_arrows_shown; }
  * is joyride's settings; the d-pad (pad_gta2.c) asks here, and the request
  * goes in at the next frame's start (gbh.c), on the game's own thread. */
 static volatile int g_radio_ask;
-void joyride_gta2_radio(int dir) { g_radio_ask = dir; }
+static int g_gta2_station_idx;
+static const char *const k_gta2_stations[11] = {
+    "Head Radio", "Rockstar Radio", "KREZ", "Lo-Fi FM", "Futuro FM",
+    "Funami FM", "Lithium FM", "Rebel Radio", "Osmosis", "Heavenly Radio", "KGBH"
+};
+const char *joyride_gta2_radio_name(void) {
+    int idx = g_gta2_station_idx;
+    if (idx < 0 || idx >= 11) idx = 0;
+    return k_gta2_stations[idx];
+}
+void joyride_gta2_radio(int dir) {
+    g_gta2_station_idx = (g_gta2_station_idx + (dir >= 0 ? 1 : -1) + 11) % 11;
+    g_radio_ask = dir;
+    joyride_toast("FM: %s", k_gta2_stations[g_gta2_station_idx]);
+}
 void joyride_gta2_frame_start(void) {
     joyride_overlay_hold_point();                        /* the settings open: the game held (overlay.c) */
     joyride_gta2_cheats_apply();                         /* the cheats that are on */

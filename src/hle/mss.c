@@ -490,6 +490,67 @@ static int wav_parse(stream_t *s) {
  * music for afresh gets its own station again. */
 #define TRACKS 10
 static int g_radio_offset;
+static int g_last_radio_track = 1;
+
+static const char *const k_gta1_stations[TRACKS] = {
+    "The Fix FM",
+    "Head Radio",
+    "B'klyn Underground",
+    "N-CT FM",
+    "Fergus Buckner FM",
+    "It's Unleashed",
+    "Funkotronic",
+    "GTA Theme FM",
+    "Police Scanner",
+    "Studio Mix",
+};
+
+static const char *const k_london_stations[TRACKS] = {
+    "Bush Sounds",
+    "Heavy Monster Sound",
+    "Blowup Radio",
+    "Kaleidoscope",
+    "Sound of Soho",
+    "Radio Penelope",
+    "Radio Andorra",
+    "Westminster Wireless",
+    "Pirate 69 FM",
+    "Carnaby Beat",
+};
+
+static int is_london_radio(void) {
+    const char *p = getenv("JOYRIDE_PROFILE");
+    if (p) {
+        for (const char *s = p; *s; s++) {
+            if ((s[0] == 'l' || s[0] == 'L') && (s[1] == 'o' || s[1] == 'O') &&
+                (s[2] == 'n' || s[2] == 'N') && (s[3] == 'd' || s[3] == 'D'))
+                return 1;
+        }
+    }
+    if (joyride_game == 1) {
+        uint8_t c0 = MEM8(0x6B3E88u), c1 = MEM8(0x6B3E89u);
+        if ((c0 == 'u' || c0 == 'U') && (c1 == 'k' || c1 == 'K')) return 1;
+    }
+    return 0;
+}
+
+const char *joyride_radio_name(int track) {
+    if (track < 1 || track > TRACKS) track = 1;
+    return is_london_radio() ? k_london_stations[track - 1] : k_gta1_stations[track - 1];
+}
+
+int joyride_radio_current(void) {
+    pthread_mutex_lock(&g_mix);
+    int cur = g_last_radio_track;
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        if (g_stream[i].handle && g_stream[i].track) {
+            cur = g_stream[i].track;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mix);
+    return (cur >= 1 && cur <= TRACKS) ? cur : 1;
+}
 
 static int track_of(const char *name) {
     const char *t = strstr(name, "track");
@@ -512,6 +573,7 @@ static FILE *open_track(int n, stream_t *s) {
 }
 
 void joyride_radio_step(int dir) {
+    int tuned = 0;
     pthread_mutex_lock(&g_mix);
     g_radio_offset = ((g_radio_offset + dir) % TRACKS + TRACKS) % TRACKS;
     for (int i = 0; i < MAX_STREAMS; i++) {
@@ -522,10 +584,34 @@ void joyride_radio_step(int dir) {
         if (!f) continue;
         fclose(s->f);
         s->f = f, s->track = n, s->pos = 0, s->buf_frames = 0;
-        fprintf(stderr, "[mss] radio: track %d\n", n);
-        joyride_toast("Radio: Track %d", n);
+        g_last_radio_track = n;
+        tuned = n;
+        fprintf(stderr, "[mss] radio: track %d (%s)\n", n, joyride_radio_name(n));
     }
     pthread_mutex_unlock(&g_mix);
+    if (tuned) joyride_toast("FM %d: %s", tuned, joyride_radio_name(tuned));
+}
+
+int joyride_radio_select(int track) {
+    if (track < 1 || track > TRACKS) return 0;
+    int tuned = 0;
+    pthread_mutex_lock(&g_mix);
+    g_last_radio_track = track;
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        stream_t *s = &g_stream[i];
+        if (!s->handle || !s->track) continue;
+        FILE *f = open_track(track, s);
+        if (!f) continue;
+        fclose(s->f);
+        s->f = f, s->track = track, s->pos = 0, s->buf_frames = 0;
+        g_radio_offset = ((track - s->base_track) % TRACKS + TRACKS) % TRACKS;
+        tuned = 1;
+        fprintf(stderr, "[mss] radio select: track %d (%s)\n", track, joyride_radio_name(track));
+    }
+    pthread_mutex_unlock(&g_mix);
+    if (tuned) joyride_toast("FM %d: %s", track, joyride_radio_name(track));
+    else joyride_toast("Preset FM %d: %s (enter a car)", track, joyride_radio_name(track));
+    return tuned;
 }
 
 /* (drv, char *filename, s32 stream_mem) -> HSTREAM */
@@ -551,7 +637,10 @@ static void a_open_stream(void) {
         s->handle = new_handle(64);
         s->status = SMP_STOPPED; s->volume = 127; s->loops = 1;
         if (getenv("JOYRIDE_GTA2_LOG")) fprintf(stderr, "[mss] t=%u stream %s (from 0x%08X)\n", (unsigned)SDL_GetTicks(), name, g_cur_func);
-        if ((s->track = s->base_track = track_of(name))) g_radio_offset = 0;   /* a new car's own station */
+        if ((s->track = s->base_track = track_of(name))) {
+            g_radio_offset = 0;   /* a new car's own station */
+            g_last_radio_track = s->track;
+        }
         uint32_t h = s->handle;
         pthread_mutex_unlock(&g_mix);
         RET(h, 3);

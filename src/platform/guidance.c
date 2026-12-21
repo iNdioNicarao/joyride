@@ -77,7 +77,7 @@ static void read_guest_utf16(uint32_t va, char *out, size_t cap) {
 
 /* ---- persistent mission briefing / pager history log --------------------- */
 
-#define MAX_BRIEFS 5
+#define MAX_BRIEFS 16
 static char g_briefs[MAX_BRIEFS][240];
 static int g_nbriefs;
 static uint64_t g_recall_until_ms;
@@ -338,6 +338,68 @@ void joyride_guidance_step(void) {
         prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
     }
     takedown_step_gta1(now);
+    /* Forgiving Wasted / Busted penalties (GTA 1 / London) */
+    if (joyride_net_driveby() < 0) {
+        static int fg_have;
+        static int fg_kind; /* 0 none, 1 wasted, 2 busted */
+        static uint64_t fg_banner_ms;
+        static uint32_t fg_mult, fg_wpn;
+        static uint16_t fg_armor;
+        static uint8_t fg_ammo[4];
+        static int32_t fg_section = -9999;
+        int32_t sec = (int32_t)MEM32(0x6B3E28u);
+        if (sec != fg_section) {
+            fg_section = sec;
+            fg_have = 0;
+            fg_kind = 0;
+        }
+        int big_up = MEM8(0x785102u) != 0;
+        if (big_up) {
+            char btxt[48];
+            for (uint32_t i = 0; i < 44u; i++) {
+                uint8_t ch = MEM8(0x77EC80u + i);
+                btxt[i] = ch ? (char)toupper((unsigned char)ch) : ' ';
+            }
+            btxt[44] = 0;
+            if (strstr(btxt, "BUST")) { fg_kind = 2; fg_banner_ms = now; }
+            else if (strstr(btxt, "WAST")) { fg_kind = 1; fg_banner_ms = now; }
+        } else if (fg_kind != 0) {
+            if (fg_have && joyride_cfg.forgiving && now - fg_banner_ms <= 9000u) {
+                uint32_t keep_m = fg_mult > 1u ? fg_mult - 1u : 1u;
+                if (MEM32(rec + 0xE0u) < keep_m) MEM32(rec + 0xE0u) = keep_m;
+                if (fg_kind == 1) {
+                    for (int w = 0; w < 4; w++) {
+                        if (MEM8(rec + 0x140u + (uint32_t)w) < fg_ammo[w])
+                            MEM8(rec + 0x140u + (uint32_t)w) = fg_ammo[w];
+                    }
+                    if (fg_wpn <= 4u) MEM32(rec + 0x148u) = fg_wpn;
+                    if (MEM16(rec + 0x190u) < 1u) MEM16(rec + 0x190u) = 1u;
+                    joyride_toast("Hospital release: gear kept, mult x%u", (unsigned)MEM32(rec + 0xE0u));
+                } else {
+                    for (int w = 0; w < 4; w++) {
+                        uint8_t keep_a = fg_ammo[w] ? (uint8_t)((fg_ammo[w] + 1u) / 2u) : 0u;
+                        if (MEM8(rec + 0x140u + (uint32_t)w) < keep_a)
+                            MEM8(rec + 0x140u + (uint32_t)w) = keep_a;
+                    }
+                    if (fg_wpn <= 4u) MEM32(rec + 0x148u) = fg_wpn;
+                    joyride_toast("Bail posted: 50%% ammo kept, mult x%u", (unsigned)MEM32(rec + 0xE0u));
+                }
+            }
+            fg_kind = 0;
+            fg_mult = MEM32(rec + 0xE0u);
+            for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
+            fg_wpn = MEM32(rec + 0x148u);
+            fg_armor = MEM16(rec + 0x190u);
+            fg_have = 1;
+        } else {
+            fg_mult = MEM32(rec + 0xE0u);
+            for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
+            fg_wpn = MEM32(rec + 0x148u);
+            fg_armor = MEM16(rec + 0x190u);
+            fg_have = 1;
+        }
+        (void)fg_armor;
+    }
     joyride_gps_step();
 }
 
@@ -1707,11 +1769,524 @@ static void draw_osk(SDL_Renderer *r, int w, int h) {
     SDL_RenderDebugText(r, px + (pw - foot_w) * 0.5f, py + ph - 14.0f, foot);
 }
 
+/* ---- Post-Fail Instant Taxi Retry Prompt & 1997 DMA PAGE-97 Belt Pager ---- */
+
+static int32_t g_retry_wx, g_retry_wy;
+static uint64_t g_retry_until_ms;
+
+void joyride_retry_ready_notify(int32_t wx, int32_t wy, int32_t wz) {
+    (void)wz;
+    if (wx > 0 && wy > 0) {
+        g_retry_wx = wx;
+        g_retry_wy = wy;
+        g_retry_until_ms = SDL_GetTicks() + 12000u;
+        joyride_toast(joyride_pad_is_playstation()
+            ? "Contract restored! Hold Triangle for Taxi"
+            : "Contract restored! Press R for Taxi");
+    } else {
+        g_retry_until_ms = 0;
+        joyride_toast("Contract restored! Ready to retry");
+    }
+}
+
+int joyride_retry_prompt_active(void) {
+    return joyride_game == 1 && g_retry_wx > 0 && g_retry_wy > 0 &&
+           SDL_GetTicks() < g_retry_until_ms &&
+           !joyride_pager_open() && !joyride_map_open() && !joyride_overlay_open();
+}
+
+int joyride_retry_prompt_trigger(void) {
+    if (!joyride_retry_prompt_active()) return 0;
+    int ok = joyride_taxi_warp_gta1(g_retry_wx, g_retry_wy);
+    g_retry_until_ms = 0;
+    if (ok) joyride_toast("Taxi Express: back at contract payphone!");
+    else joyride_toast("Taxi unavailable right now");
+    return ok;
+}
+
+static void draw_retry_banner(SDL_Renderer *r, int w, int h) {
+    (void)h;
+    if (!joyride_retry_prompt_active()) return;
+    uint64_t left = g_retry_until_ms - SDL_GetTicks();
+    uint8_t a = left < 500u ? (uint8_t)(left * 255u / 500u) : 255u;
+    const char *msg = joyride_pad_is_playstation()
+        ? "[Hold Triangle] Taxi Back to Contract Payphone"
+        : "[Press R] Taxi Back to Contract Payphone";
+    float pw = (float)((int)strlen(msg) * 8 + 22);
+    if (pw > (float)(w - 16)) pw = (float)(w - 16);
+    float by = (g_td_banner[0] && SDL_GetTicks() < g_td_banner_until_ms) ? 64.0f : 36.0f;
+    SDL_FRect box = { ((float)w - pw) * 0.5f, by, pw, 20.0f };
+    SDL_SetRenderDrawColor(r, 15, 28, 16, (Uint8)((232u * a) / 255u));
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, 155, 220, 45, a);
+    SDL_RenderRect(r, &box);
+    SDL_SetRenderDrawColor(r, 230, 255, 165, a);
+    SDL_RenderDebugText(r, box.x + 11.0f, box.y + 6.0f, msg);
+}
+
+enum { PAGER_TAB_MSGS = 0, PAGER_TAB_GPS = 1, PAGER_TAB_FM = 2, PAGER_TAB_TAXI = 3, PAGER_TABS = 4 };
+static int g_pager_open;
+static int g_pager_tab;
+static int g_pager_row[PAGER_TABS];
+static uint64_t g_pager_nav_ms;
+
+int joyride_pager_open(void) { return g_pager_open; }
+void joyride_pager_close(void) { g_pager_open = 0; }
+
+void joyride_pager_toggle(void) {
+    if (g_pager_open) {
+        g_pager_open = 0;
+        return;
+    }
+    int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
+    if (!in_play || joyride_overlay_open()) return;
+    if (joyride_map_open()) joyride_map_toggle();
+    g_pager_open = 1;
+    g_pager_row[PAGER_TAB_FM] = joyride_game == 1 ? (joyride_radio_current() - 1) : 0;
+    if (g_pager_row[PAGER_TAB_FM] < 0) g_pager_row[PAGER_TAB_FM] = 0;
+    if (g_pager_row[PAGER_TAB_MSGS] >= g_nbriefs) g_pager_row[PAGER_TAB_MSGS] = 0;
+}
+
+static int pager_tab_rows(int tab) {
+    switch (tab) {
+    case PAGER_TAB_MSGS: return g_nbriefs > 0 ? g_nbriefs : 1;
+    case PAGER_TAB_GPS:  return joyride_game == 1 ? 6 : 2;
+    case PAGER_TAB_FM:   return joyride_game == 1 ? 10 : 2;
+    case PAGER_TAB_TAXI: return joyride_game == 1 ? 2 : 1;
+    default: return 1;
+    }
+}
+
+static void pager_step_tab(int dir) {
+    g_pager_tab = (g_pager_tab + dir + PAGER_TABS) % PAGER_TABS;
+    int n = pager_tab_rows(g_pager_tab);
+    if (g_pager_row[g_pager_tab] >= n) g_pager_row[g_pager_tab] = 0;
+    if (g_pager_tab == PAGER_TAB_FM && joyride_game == 1) {
+        int cur = joyride_radio_current() - 1;
+        if (cur >= 0 && cur < 10) g_pager_row[PAGER_TAB_FM] = cur;
+    }
+}
+
+static void pager_step_row(int dir) {
+    int n = pager_tab_rows(g_pager_tab);
+    if (n <= 1) return;
+    g_pager_row[g_pager_tab] = (g_pager_row[g_pager_tab] + dir + n) % n;
+}
+
+static void pager_activate(void) {
+    int row = g_pager_row[g_pager_tab];
+    if (g_pager_tab == PAGER_TAB_MSGS) {
+        joyride_guidance_recall();
+        joyride_pager_close();
+        return;
+    }
+    if (g_pager_tab == PAGER_TAB_GPS) {
+        if (joyride_game == 2) {
+            if (row == 0) {
+                joyride_gps_clear_waypoint();
+                joyride_toast("GPS: Auto-routing to mission target");
+                joyride_pager_close();
+            } else {
+                joyride_pager_close();
+                joyride_map_toggle();
+            }
+            return;
+        }
+        if (row == 0) {
+            joyride_gps_clear_waypoint();
+            joyride_toast("GPS: Auto-routing to mission target");
+            joyride_pager_close();
+        } else if (row >= 1 && row <= 3) {
+            static const char *const k_sname[3] = { "Pay 'n' Spray", "Bomb Shop", "Export Crane" };
+            int kind = row - 1;
+            float u = 0.0f, v = 0.0f, dm = 0.0f;
+            if (joyride_map_nearest_shop(kind, &u, &v, &dm)) {
+                joyride_gps_set_waypoint(u, v, k_sname[kind]);
+                joyride_toast("GPS: %s (%dm)", k_sname[kind], (int)lrintf(dm));
+                joyride_pager_close();
+            } else {
+                joyride_toast("No %s found on this map", k_sname[kind]);
+            }
+        } else if (row == 4) {
+            joyride_map_reveal_all_shops();
+        } else if (row == 5) {
+            joyride_pager_close();
+            joyride_map_toggle();
+        }
+        return;
+    }
+    if (g_pager_tab == PAGER_TAB_FM) {
+        if (joyride_game == 1) {
+            joyride_radio_select(row + 1);
+        } else {
+            joyride_gta2_radio(row == 0 ? -1 : +1);
+        }
+        return;
+    }
+    if (g_pager_tab == PAGER_TAB_TAXI) {
+        if (joyride_game != 1) {
+            joyride_toast("Taxi Express is available in GTA 1 / London");
+            return;
+        }
+        if (row == 0) {
+            int32_t wx = 0, wy = 0, wz = 0;
+            if (!joyride_savegame_last_phone(&wx, &wy, &wz)) {
+                joyride_toast("Answer a payphone contract first");
+                return;
+            }
+            if (joyride_taxi_warp_gta1(wx, wy)) {
+                joyride_pager_close();
+                joyride_toast("Taxi Express: arrived at contract payphone!");
+            } else {
+                joyride_toast("Taxi unavailable right now");
+            }
+        } else {
+            float u = 0.0f, v = 0.0f;
+            char lbl[48] = "";
+            if (!joyride_gps_waypoint(&u, &v, lbl, sizeof lbl)) {
+                joyride_toast("Drop a GPS pin on the City Map first");
+                return;
+            }
+            if (joyride_taxi_warp_gta1((int32_t)(u * 16384.0f), (int32_t)(v * 16384.0f))) {
+                joyride_pager_close();
+                joyride_toast("Taxi Express: arrived at %s!", lbl[0] ? lbl : "GPS pin");
+            } else {
+                joyride_toast("Taxi unavailable right now");
+            }
+        }
+    }
+}
+
+int joyride_pager_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
+    if (!g_pager_open) return 0;
+    const uint32_t B_UP    = 1u << SDL_GAMEPAD_BUTTON_DPAD_UP;
+    const uint32_t B_DOWN  = 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    const uint32_t B_LEFT  = 1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+    const uint32_t B_RIGHT = 1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+    const uint32_t B_L1    = 1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+    const uint32_t B_R1    = 1u << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    const uint32_t B_OK    = 1u << SDL_GAMEPAD_BUTTON_SOUTH;
+    const uint32_t B_BACK  = (1u << SDL_GAMEPAD_BUTTON_EAST) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+    (void)buttons;
+    if (pressed & B_BACK) { joyride_pager_close(); return 1; }
+    if (pressed & (B_L1 | B_LEFT)) { pager_step_tab(-1); return 1; }
+    if (pressed & (B_R1 | B_RIGHT)) { pager_step_tab(+1); return 1; }
+    if (pressed & B_UP) { pager_step_row(-1); return 1; }
+    if (pressed & B_DOWN) { pager_step_row(+1); return 1; }
+    if (pressed & B_OK) { pager_activate(); return 1; }
+    uint64_t now = SDL_GetTicks();
+    if (now - g_pager_nav_ms >= 210u) {
+        if (fabsf(lx) > 0.65f && fabsf(lx) >= fabsf(ly)) {
+            pager_step_tab(lx > 0.0f ? +1 : -1);
+            g_pager_nav_ms = now;
+        } else if (fabsf(ly) > 0.65f) {
+            pager_step_row(ly > 0.0f ? +1 : -1);
+            g_pager_nav_ms = now;
+        }
+    }
+    return 1;
+}
+
+int joyride_pager_key(int sc, int down, int repeat) {
+    if (!g_pager_open) return 0;
+    (void)repeat;
+    if (!down) {
+        return sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_TAB ||
+               sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN ||
+               sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT ||
+               sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER ||
+               sc == SDL_SCANCODE_SPACE || sc == SDL_SCANCODE_Q || sc == SDL_SCANCODE_E;
+    }
+    switch (sc) {
+    case SDL_SCANCODE_ESCAPE: joyride_pager_close(); return 1;
+    case SDL_SCANCODE_LEFT: case SDL_SCANCODE_Q: pager_step_tab(-1); return 1;
+    case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_E: case SDL_SCANCODE_TAB: pager_step_tab(+1); return 1;
+    case SDL_SCANCODE_UP: pager_step_row(-1); return 1;
+    case SDL_SCANCODE_DOWN: pager_step_row(+1); return 1;
+    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+        pager_activate(); return 1;
+    default: return 0;
+    }
+}
+
+static void draw_pager(SDL_Renderer *r, int w, int h) {
+    if (!g_pager_open) return;
+    float pw = (float)w - 20.0f;
+    if (pw > 416.0f) pw = 416.0f;
+    float ph = (float)h - 24.0f;
+    if (ph > 224.0f) ph = 224.0f;
+    float px = ((float)w - pw) * 0.5f;
+    float py = ((float)h - ph) * 0.5f;
+
+    /* Drop shadow + molded 1997 charcoal plastic pager body */
+    SDL_FRect shad = { px + 4.0f, py + 4.0f, pw, ph };
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
+    SDL_RenderFillRect(r, &shad);
+
+    SDL_FRect body = { px, py, pw, ph };
+    SDL_SetRenderDrawColor(r, 28, 31, 38, 248);
+    SDL_RenderFillRect(r, &body);
+    SDL_SetRenderDrawColor(r, 76, 82, 96, 255);
+    SDL_RenderRect(r, &body);
+    SDL_FRect inner_rim = { px + 2.0f, py + 2.0f, pw - 4.0f, ph - 4.0f };
+    SDL_SetRenderDrawColor(r, 48, 52, 62, 255);
+    SDL_RenderRect(r, &inner_rim);
+
+    /* Status LED + DMA PAGE-97 header */
+    uint64_t now = SDL_GetTicks();
+    int led_hi = ((now / 420u) & 1u) == 0u;
+    SDL_FRect led = { px + 13.0f, py + 8.0f, 7.0f, 7.0f };
+    SDL_SetRenderDrawColor(r, led_hi ? 255 : 140, led_hi ? 45 : 22, led_hi ? 35 : 20, 255);
+    SDL_RenderFillRect(r, &led);
+    SDL_SetRenderDrawColor(r, 12, 12, 16, 255);
+    SDL_RenderRect(r, &led);
+
+    SDL_SetRenderDrawColor(r, 218, 222, 232, 255);
+    SDL_RenderDebugText(r, px + 26.0f, py + 8.0f, "DMA PAGE-97");
+
+    const char *city = joyride_map_city_label();
+    int clen = (int)strlen(city);
+    SDL_SetRenderDrawColor(r, 165, 175, 192, 255);
+    SDL_RenderDebugText(r, px + pw - (float)(clen * 8) - 14.0f, py + 8.0f, city);
+
+    /* Recessed bezel & backlit pea-green 1997 dot-matrix LCD screen */
+    SDL_FRect bezel = { px + 11.0f, py + 22.0f, pw - 22.0f, ph - 46.0f };
+    SDL_SetRenderDrawColor(r, 14, 22, 14, 255);
+    SDL_RenderFillRect(r, &bezel);
+    SDL_SetRenderDrawColor(r, 56, 66, 56, 255);
+    SDL_RenderRect(r, &bezel);
+
+    SDL_FRect lcd = { bezel.x + 3.0f, bezel.y + 3.0f, bezel.w - 6.0f, bezel.h - 6.0f };
+    SDL_SetRenderDrawColor(r, 155, 188, 15, 252);   /* #9BBC0F iconic backlit LCD green */
+    SDL_RenderFillRect(r, &lcd);
+    SDL_SetRenderDrawColor(r, 139, 172, 15, 110);   /* subtle dot-matrix scanlines */
+    for (float sy = lcd.y + 2.0f; sy < lcd.y + lcd.h - 1.0f; sy += 2.0f)
+        SDL_RenderLine(r, lcd.x, sy, lcd.x + lcd.w - 1.0f, sy);
+    SDL_SetRenderDrawColor(r, 48, 98, 48, 220);
+    SDL_RenderRect(r, &lcd);
+
+    /* Top LCD Tab Bar */
+    static const char *const k_tabs[PAGER_TABS] = { "1:MSGS", "2:GPS", "3:FM", "4:TAXI" };
+    float tab_w = (lcd.w - 8.0f) / (float)PAGER_TABS;
+    for (int t = 0; t < PAGER_TABS; t++) {
+        SDL_FRect tb = { lcd.x + 4.0f + (float)t * tab_w, lcd.y + 4.0f, tab_w - 3.0f, 15.0f };
+        int act = (t == g_pager_tab);
+        if (act) {
+            SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+            SDL_RenderFillRect(r, &tb);
+            SDL_SetRenderDrawColor(r, 155, 188, 15, 255);
+        } else {
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 220);
+            SDL_RenderRect(r, &tb);
+            SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+        }
+        int tl = (int)strlen(k_tabs[t]);
+        SDL_RenderDebugText(r, tb.x + (tb.w - (float)(tl * 8)) * 0.5f, tb.y + 4.0f, k_tabs[t]);
+    }
+    SDL_SetRenderDrawColor(r, 15, 56, 15, 220);
+    SDL_RenderLine(r, lcd.x + 4.0f, lcd.y + 22.0f, lcd.x + lcd.w - 5.0f, lcd.y + 22.0f);
+
+    float cx0 = lcd.x + 7.0f;
+    float cy0 = lcd.y + 27.0f;
+    float cw  = lcd.w - 14.0f;
+    int max_cols = (int)(cw / 8.0f);
+    if (max_cols > 46) max_cols = 46;
+    if (max_cols < 20) max_cols = 20;
+
+    if (g_pager_tab == PAGER_TAB_MSGS) {
+        int row = g_pager_row[PAGER_TAB_MSGS];
+        if (row >= g_nbriefs) row = 0;
+        char hdr[52];
+        int msec = (joyride_game == 1) ? joyride_savegame_mission_secs() : -1;
+        if (msec >= 0) snprintf(hdr, sizeof hdr, "MSG %02d/%02d   CONTRACT %02d:%02d", g_nbriefs ? row + 1 : 0, g_nbriefs, msec / 60, msec % 60);
+        else snprintf(hdr, sizeof hdr, "INBOX %02d/%02d   FREE ROAM", g_nbriefs ? row + 1 : 0, g_nbriefs);
+        SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+        SDL_RenderDebugText(r, cx0, cy0, hdr);
+        if (g_nbriefs <= 0) {
+            SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+            SDL_RenderDebugText(r, cx0, cy0 + 22.0f, "NO PAGER MESSAGES RECEIVED YET.");
+            SDL_RenderDebugText(r, cx0, cy0 + 36.0f, "ANSWER A RINGING PAYPHONE FOR A JOB.");
+            SDL_RenderDebugText(r, cx0, cy0 + 54.0f, "OK: PULSE OBJECTIVE BEACONS");
+        } else {
+            const char *txt = g_briefs[row];
+            const char *p = txt;
+            float ly = cy0 + 16.0f;
+            int line_i = 0;
+            while (*p && line_i < 8) {
+                while (*p == ' ') p++;
+                if (!*p) break;
+                int len = 0, last_sp = -1;
+                while (p[len] && len < max_cols) {
+                    if (p[len] == ' ') last_sp = len;
+                    len++;
+                }
+                int take = (p[len] && last_sp > 0) ? last_sp : len;
+                char lbuf[52];
+                if (take > 48) take = 48;
+                memcpy(lbuf, p, (size_t)take);
+                lbuf[take] = 0;
+                SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                SDL_RenderDebugText(r, cx0, ly, lbuf);
+                ly += 12.0f;
+                line_i++;
+                p += take;
+            }
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+            SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "UP/DN: OLDER MSGS   OK: PULSE BEACON");
+        }
+    } else if (g_pager_tab == PAGER_TAB_GPS) {
+        int sel = g_pager_row[PAGER_TAB_GPS];
+        char wplbl[48] = "";
+        float wpu = 0.0f, wpv = 0.0f;
+        char status[56];
+        if (joyride_gps_waypoint(&wpu, &wpv, wplbl, sizeof wplbl))
+            snprintf(status, sizeof status, "ACTIVE PIN: %.30s", wplbl);
+        else
+            snprintf(status, sizeof status, "GPS MODE: AUTO MISSION TARGET");
+        SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+        SDL_RenderDebugText(r, cx0, cy0, status);
+
+        static const char *const k_gps1[6] = {
+            "Route: Active Mission Target (Auto)",
+            "Route: Nearest Pay 'n' Spray",
+            "Route: Nearest Bomb Shop",
+            "Route: Nearest Export Crane",
+            "Reveal All City Shops on Map",
+            "Open Full Poster City Map",
+        };
+        static const char *const k_gps2[2] = {
+            "Route: Active Mission Target (Auto)",
+            "Open Full Poster City Map",
+        };
+        int nr = joyride_game == 1 ? 6 : 2;
+        for (int i = 0; i < nr; i++) {
+            float ry = cy0 + 16.0f + (float)i * 17.0f;
+            SDL_FRect bar = { cx0 - 2.0f, ry - 2.0f, cw + 4.0f, 14.0f };
+            if (i == sel) {
+                SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                SDL_RenderFillRect(r, &bar);
+                SDL_SetRenderDrawColor(r, 155, 188, 15, 255);
+            } else {
+                SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+            }
+            char line[56];
+            snprintf(line, sizeof line, "%c %s", i == sel ? '>' : ' ', joyride_game == 1 ? k_gps1[i] : k_gps2[i]);
+            SDL_RenderDebugText(r, cx0 + 2.0f, ry + 1.0f, line);
+        }
+    } else if (g_pager_tab == PAGER_TAB_FM) {
+        int sel = g_pager_row[PAGER_TAB_FM];
+        if (joyride_game == 1) {
+            int cur = joyride_radio_current();
+            char hdr[56];
+            snprintf(hdr, sizeof hdr, "TUNED FM %02d: %.28s", cur, joyride_radio_name(cur));
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+            SDL_RenderDebugText(r, cx0, cy0, hdr);
+            float col_w = cw * 0.5f;
+            for (int i = 0; i < 10; i++) {
+                int col = i / 5;
+                int rr  = i % 5;
+                float rx = cx0 + (float)col * col_w;
+                float ry = cy0 + 17.0f + (float)rr * 19.0f;
+                SDL_FRect bar = { rx - 2.0f, ry - 2.0f, col_w - 4.0f, 14.0f };
+                if (i == sel) {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                    SDL_RenderFillRect(r, &bar);
+                    SDL_SetRenderDrawColor(r, 155, 188, 15, 255);
+                } else {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                }
+                char st[28];
+                snprintf(st, sizeof st, "%c%02d %.18s", (i + 1 == cur) ? '*' : ' ', i + 1, joyride_radio_name(i + 1));
+                SDL_RenderDebugText(r, rx + 1.0f, ry + 1.0f, st);
+            }
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+            SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "OK: TUNE STATION LIVE IN ANY VEHICLE");
+        } else {
+            char hdr[56];
+            snprintf(hdr, sizeof hdr, "NOW PLAYING: %.28s", joyride_gta2_radio_name());
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+            SDL_RenderDebugText(r, cx0, cy0, hdr);
+            static const char *const k_fm2[2] = { "Previous Radio Station", "Next Radio Station" };
+            for (int i = 0; i < 2; i++) {
+                float ry = cy0 + 22.0f + (float)i * 20.0f;
+                SDL_FRect bar = { cx0 - 2.0f, ry - 2.0f, cw + 4.0f, 15.0f };
+                if (i == sel) {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                    SDL_RenderFillRect(r, &bar);
+                    SDL_SetRenderDrawColor(r, 155, 188, 15, 255);
+                } else {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                }
+                char line[48];
+                snprintf(line, sizeof line, "%c %s", i == sel ? '>' : ' ', k_fm2[i]);
+                SDL_RenderDebugText(r, cx0 + 2.0f, ry + 2.0f, line);
+            }
+        }
+    } else if (g_pager_tab == PAGER_TAB_TAXI) {
+        int sel = g_pager_row[PAGER_TAB_TAXI];
+        SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+        SDL_RenderDebugText(r, cx0, cy0, "TRIP SKIP / EXPRESS CAB DISPATCH");
+        if (joyride_game != 1) {
+            SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+            SDL_RenderDebugText(r, cx0, cy0 + 24.0f, "TAXI WARP IS AVAILABLE IN GTA 1 / LONDON.");
+        } else {
+            float pl[2] = { 0.5f, 0.5f }, obj[1][2];
+            joyride_map_dots(pl, obj, 1);
+            int32_t pwx = 0, pwy = 0, pwz = 0;
+            int has_phone = joyride_savegame_last_phone(&pwx, &pwy, &pwz);
+            float wpu = 0.0f, wpv = 0.0f;
+            char wplbl[48] = "";
+            int has_pin = joyride_gps_waypoint(&wpu, &wpv, wplbl, sizeof wplbl);
+
+            char r0[56], r1[56];
+            if (has_phone) {
+                float dm = hypotf((float)pwx / 16384.0f - pl[0], (float)pwy / 16384.0f - pl[1]) * 256.0f * 5.0f;
+                snprintf(r0, sizeof r0, "Cab to Contract Payphone (%dm)", (int)lrintf(dm));
+            } else {
+                snprintf(r0, sizeof r0, "Cab to Contract Payphone (none yet)");
+            }
+            if (has_pin) {
+                float dm = hypotf(wpu - pl[0], wpv - pl[1]) * 256.0f * 5.0f;
+                snprintf(r1, sizeof r1, "Cab to %.18s (%dm)", wplbl[0] ? wplbl : "GPS Pin", (int)lrintf(dm));
+            } else {
+                snprintf(r1, sizeof r1, "Cab to GPS Pin (set pin on Map)");
+            }
+            const char *rows[2] = { r0, r1 };
+            for (int i = 0; i < 2; i++) {
+                float ry = cy0 + 20.0f + (float)i * 22.0f;
+                SDL_FRect bar = { cx0 - 2.0f, ry - 2.0f, cw + 4.0f, 16.0f };
+                if (i == sel) {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                    SDL_RenderFillRect(r, &bar);
+                    SDL_SetRenderDrawColor(r, 155, 188, 15, 255);
+                } else {
+                    SDL_SetRenderDrawColor(r, 15, 56, 15, 255);
+                }
+                char line[60];
+                snprintf(line, sizeof line, "%c %.42s", i == sel ? '>' : ' ', rows[i]);
+                SDL_RenderDebugText(r, cx0 + 2.0f, ry + 2.0f, line);
+            }
+            SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
+            SDL_RenderDebugText(r, cx0, cy0 + 72.0f, "SAFELY DROPS YOU ON THE NEAREST CURB.");
+        }
+    }
+
+    /* Bottom molded rubber button bar */
+    const char *foot = joyride_pad_is_playstation()
+        ? "L1/R1:Tab  Up/Dn:Move  Cross:OK  Circle:Close"
+        : "Tab/L/R:Tab  Up/Dn:Move  Enter:OK  F9/Esc:Close";
+    float fw = (float)((int)strlen(foot) * 8);
+    SDL_SetRenderDrawColor(r, 175, 185, 200, 255);
+    SDL_RenderDebugText(r, px + (pw - fw) * 0.5f, py + ph - 16.0f, foot);
+}
+
 int joyride_hud_overlay_active(int in_play) {
     if (joyride_toast_active()) return 1;
     if (joyride_overlay_open()) return 0;
     if (in_play) {
         if (joyride_map_open()) return 1;
+        if (g_pager_open) return 1;
+        if (joyride_retry_prompt_active()) return 1;
         if (g_nbriefs > 0 && SDL_GetTicks() < g_recall_until_ms) return 1;
         if (joyride_cfg.guidance) {
             float pl[2], obj[2][2];
@@ -1755,6 +2330,8 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
                 draw_takedown_hud(r, w, h);
                 draw_weapon_wheel(r, w, h);
                 draw_recall_banner(r, w, h);
+                draw_retry_banner(r, w, h);
+                draw_pager(r, w, h);
             }
         } else {
             draw_osk(r, w, h);

@@ -74,6 +74,7 @@ joyride_settings joyride_cfg = {
     .takedowns = 1,
     .audio_cues = 1,
     .combat_hud = 1,
+    .forgiving = 1,
 };
 static char g_path[4096];
 
@@ -287,6 +288,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "hud")) joyride_cfg.hud = !strcmp(val, "auto") ? 0 : atoi(val) < 1 ? 1 : atoi(val) > 4 ? 4 : atoi(val);
         else if (!strcmp(key, "driveby")) joyride_cfg.driveby = !strcmp(val, "always");
         else if (!strcmp(key, "retry")) joyride_cfg.retry = atoi(val) != 0;
+        else if (!strcmp(key, "forgiving")) joyride_cfg.forgiving = atoi(val) != 0;
         else if (!strcmp(key, "vsync")) joyride_cfg.vsync = atoi(val) != 0;
         else if (!strcmp(key, "crt")) joyride_cfg.crt = parse_crt(val);
         else if (!strcmp(key, "rumble")) joyride_cfg.rumble = atoi(val) != 0;
@@ -326,6 +328,7 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RENDERER")) && *e) joyride_cfg.hwrender = !strcmp(e, "gpu");
     if ((e = getenv("JOYRIDE_DRIVEBY")) && *e) joyride_cfg.driveby = !strcmp(e, "always");
     if ((e = getenv("JOYRIDE_RETRY")) && *e) joyride_cfg.retry = *e != '0';
+    if ((e = getenv("JOYRIDE_FORGIVING")) && *e) joyride_cfg.forgiving = *e != '0';
     if ((e = getenv("JOYRIDE_VSYNC")) && *e) joyride_cfg.vsync = *e != '0';
     if ((e = getenv("JOYRIDE_CRT")) && *e) joyride_cfg.crt = parse_crt(e);
     if ((e = getenv("JOYRIDE_RUMBLE")) && *e) joyride_cfg.rumble = *e != '0';
@@ -374,6 +377,7 @@ void joyride_config_save(void) {
     else fprintf(f, "hud=auto\n");
     fprintf(f, "driveby=%s\n", joyride_cfg.driveby ? "always" : "game");
     fprintf(f, "retry=%d\n", joyride_cfg.retry);
+    fprintf(f, "forgiving=%d\n", joyride_cfg.forgiving);
     fprintf(f, "vsync=%d\n", joyride_cfg.vsync);
     fprintf(f, "crt=%s\n", joyride_crt_key(joyride_cfg.crt));
     fprintf(f, "rumble=%d\n", joyride_cfg.rumble);
@@ -408,7 +412,7 @@ void joyride_config_save(void) {
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_MODS,
-       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
+       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_FORGIVING,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
        ITEM_RESUME, ITEM_QUIT_LAUNCHER, ITEM_EXIT_OS, ITEM_COUNT };
@@ -440,7 +444,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES);
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_FORGIVING || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -481,6 +485,7 @@ static char g_pmsg[160];
 void joyride_pause_toggle(void) {
     if (g_open && g_pause) { g_open = g_pause = 0; joyride_screen_refresh(); return; }
     if (g_open || !(joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play())) return;
+    joyride_pager_close();
     g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0;
     joyride_screen_refresh();
 }
@@ -535,6 +540,7 @@ static int pause_key(int sc) {
 static void set_open(int on) {
     g_open = on;
     if (on) {
+        joyride_pager_close();
         list_sizes();
         g_size_i = size_index(joyride_cfg.res_w, joyride_cfg.res_h);
         g_sel = 0;
@@ -605,6 +611,10 @@ static void change(int dir) {
         break;
     case ITEM_RETRY:
         joyride_cfg.retry = !joyride_cfg.retry;
+        joyride_config_save();
+        break;
+    case ITEM_FORGIVING:
+        joyride_cfg.forgiving = !joyride_cfg.forgiving;
         joyride_config_save();
         break;
     case ITEM_CONTROLS:
@@ -1002,6 +1012,10 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_RETRY:
             snprintf(label, 32, "Retry missions");
             snprintf(val, 64, "%s", joyride_cfg.retry ? "yes" : "no (a failed one is lost)");
+            break;
+        case ITEM_FORGIVING:
+            snprintf(label, 32, "Forgiving busts");
+            snprintf(val, 64, "%s", joyride_cfg.forgiving ? "on (keep gear/mult)" : "off (classic wipe)");
             break;
         case ITEM_CAR_SWAP:
             snprintf(label, 32, "Cycle vehicle");

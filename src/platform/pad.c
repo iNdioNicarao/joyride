@@ -654,8 +654,8 @@ void joyride_pad_shutdown(void) {
 
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
-    static uint64_t r3_down_ms, share_down_ms, l1_down_ms;
-    static int r3_fired, share_fired, l1_tap_steps;
+    static uint64_t r3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms;
+    static int r3_fired, share_fired, l1_tap_steps, tri_retry_fired;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
@@ -710,6 +710,25 @@ void joyride_pad_input(uint32_t word) {
         return;
     }
 
+    /* Diegetic 1997 Belt Pager Hub mode (R3 tap / F9) */
+    if (joyride_pager_open()) {
+        steer(0);
+        throttle(0, 0);
+        for (int c = 0; c < 10; c++) hold(c, 0);
+        joyride_pager_pad(p.buttons, pressed, p.lx, p.ly);
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
+            joyride_pager_close();
+            joyride_map_toggle();
+        }
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+            joyride_pager_close();
+            joyride_pause_toggle();
+        }
+        r3_down_ms = share_down_ms = tri_retry_ms = 0;
+        prev = p.buttons;
+        return;
+    }
+
     /* L1 hold (>=180ms) = Radial Weapon Wheel; quick tap = previous weapon */
     if (joyride_cfg.combat_hud && joyride_controls_modern) {
         if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) l1_down_ms = now;
@@ -757,7 +776,21 @@ void joyride_pad_input(uint32_t word) {
         if (share_down_ms && !share_fired) joyride_map_toggle();
         share_down_ms = 0; share_fired = 0;
     }
-    /* R3 tap (<400ms, without L3) = recall mission brief & pulse beacons; R3 hold (>=400ms) = reset zoom */
+    /* Post-fail Instant Taxi Retry: hold Triangle >= 380ms while prompt banner is active */
+    if (joyride_retry_prompt_active()) {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_NORTH)) { tri_retry_ms = now; tri_retry_fired = 0; }
+        if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)) && tri_retry_ms && !tri_retry_fired && now - tri_retry_ms >= 380u) {
+            tri_retry_fired = 1;
+            hold(C_ENTER, 0);
+            joyride_retry_prompt_trigger();
+            ds4_rumble(18000, 24000, 90);
+        }
+        if (released & BTN(SDL_GAMEPAD_BUTTON_NORTH)) { tri_retry_ms = 0; tri_retry_fired = 0; }
+    } else {
+        tri_retry_ms = 0; tri_retry_fired = 0;
+    }
+
+    /* R3 tap (<400ms, without L3) = 1997 Belt Pager Hub; R3 hold (>=400ms) = reset zoom */
     if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
         r3_down_ms = 0; r3_fired = 1;       /* L3+R3 belongs to F1 settings */
     } else {
@@ -768,7 +801,7 @@ void joyride_pad_input(uint32_t word) {
             ds4_rumble(10000, 16000, 45);
         }
         if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
-            if (r3_down_ms && !r3_fired) joyride_guidance_recall();
+            if (r3_down_ms && !r3_fired) joyride_pager_toggle();
             r3_down_ms = 0; r3_fired = 0;
         }
     }

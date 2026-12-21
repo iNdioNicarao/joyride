@@ -18,6 +18,7 @@ uint32_t joyride_gta2_zoom_height(uint32_t h, float t);   /* a camera height for
 float joyride_gta2_drawn_t(void);                    /* the frame being drawn: that, or 1 */
 int  joyride_gta2_drawn_cam(float out[3]);           /* cam_x, cam_y, cam_h (blocks) as last drawn */
 void joyride_gta2_radio(int dir);                  /* the next (+1) or the previous (-1) station */
+const char *joyride_gta2_radio_name(void);         /* current GTA2 radio station name (gta2.c) */
 void joyride_gta2_frame_start(void);
 /* GTA2's cheats: the game's own debug flags (bytes it reads from its
  * registry's Debug key at start), set by joyride while on */
@@ -107,6 +108,9 @@ int  joyride_pad_is_playstation(void);          /* 1: DualShock / DualSense prom
 int  joyride_pad_connected(void);               /* 1: gamepad attached */
 void joyride_pad_rumble(uint16_t lo, uint16_t hi, uint32_t ms);
 void joyride_radio_step(int dir);
+int  joyride_radio_current(void);
+const char *joyride_radio_name(int track);
+int  joyride_radio_select(int track);
 void joyride_game_hold(int on);                 /* the game's sound, timers and clock held (the pause) */
 
 /* the city map (src/platform/map.c) */
@@ -139,6 +143,8 @@ void joyride_savegame_report(FILE *f);          /* the L4 report's part (debug.c
 int  joyride_savegame_can_save(void);           /* in play, a level of one's own (not a network game) */
 int  joyride_savegame_save(char *msg, size_t n);/* 1 saved; msg says what happened */
 int  joyride_savegame_mission_secs(void);      /* since the mission under way started, -1 none */
+int  joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz);
+int  joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
 int  joyride_quit_asking(void);                 /* the game's "Ya want out?" is up, from the menu's Quit */
@@ -215,6 +221,14 @@ int  joyride_osk_pad(uint32_t buttons, uint32_t pressed, float lx, float ly);
 void joyride_osk_pump(void);
 void joyride_osk_backspace(void);
 void joyride_quicksave_trigger(void);
+void joyride_retry_ready_notify(int32_t wx, int32_t wy, int32_t wz);
+int  joyride_retry_prompt_active(void);
+int  joyride_retry_prompt_trigger(void);
+int  joyride_pager_open(void);
+void joyride_pager_toggle(void);
+void joyride_pager_close(void);
+int  joyride_pager_pad(uint32_t buttons, uint32_t pressed, float lx, float ly);
+int  joyride_pager_key(int sdl_scancode, int down, int repeat);
 
 /* frames between the game's steps (smooth.c) */
 extern int joyride_smooth;
@@ -271,6 +285,7 @@ typedef struct {
     int takedowns;          /* Burnout-style police cruiser takedowns reduce wanted heads */
     int audio_cues;         /* directional off-screen police siren & gunfire threat indicators */
     int combat_hud;         /* laser sight, rocket blast ring, ammo/armor HUD & L1 weapon wheel */
+    int forgiving;          /* softened Busted/Wasted weapon & multiplier penalties (GTA1/London) */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */

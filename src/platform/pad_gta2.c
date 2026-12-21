@@ -320,6 +320,22 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
     }
     last_map_ms = 0;
 
+    /* Diegetic 1997 Belt Pager Hub mode (R3 tap / F9) */
+    if (joyride_pager_open()) {
+        set_bits(0);
+        joyride_pager_pad(buttons, pressed, ax[0], ax[1]);
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
+            joyride_pager_close();
+            joyride_map_toggle();
+        }
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {
+            joyride_pager_close();
+            joyride_pause_toggle();
+        }
+        r3_down_ms = share_down_ms = 0;
+        return;
+    }
+
     /* L1 hold (>=180ms) = Radial Weapon Wheel; quick tap = previous weapon */
     if (joyride_cfg.combat_hud && joyride_controls_modern) {
         if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) l1_down_ms = now;
@@ -380,7 +396,7 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
             joyride_pad_rumble(10000, 16000, 45);
         }
         if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
-            if (r3_down_ms && !r3_fired) joyride_guidance_recall();
+            if (r3_down_ms && !r3_fired) joyride_pager_toggle();
             r3_down_ms = 0; r3_fired = 0;
         }
     }

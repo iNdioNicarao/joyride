@@ -1729,8 +1729,17 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         return;
     }
     if (sc == SDL_SCANCODE_F9 && down && !repeat && !joyride_overlay_open()) {
-        joyride_guidance_recall();
-        joyride_screen_refresh();
+        joyride_pager_toggle();
+        return;
+    }
+    if (joyride_pager_open() && !joyride_overlay_open()) {
+        if (joyride_pager_key((int)sc, down, repeat)) {
+            return;
+        }
+    }
+    if (sc == SDL_SCANCODE_R && down && !repeat && !joyride_overlay_open() &&
+        !joyride_map_open() && !joyride_pager_open() && joyride_retry_prompt_active()) {
+        joyride_retry_prompt_trigger();
         return;
     }
     if (joyride_map_open() && !joyride_overlay_open()) {

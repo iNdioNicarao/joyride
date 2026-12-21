@@ -504,6 +504,7 @@ void joyride_map_init(const char *install_root, const char *data_dir) {
 void joyride_map_toggle(void) {
     g_open = !g_open;
     if (g_open) {
+        joyride_pager_close();
         g_map_zoom = 1.0f;
         g_map_follow = 1;
         float pl[2] = { 0.5f, 0.5f }, obj[1][2];

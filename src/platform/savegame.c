@@ -183,9 +183,11 @@ static int32_t *g_oline;         /* each one's script line */
 static city_t g_ccity, g_rcity;  /* at the checkpoint; the one a retry goes back to */
 static int g_retry;              /* a failed mission to put back */
 static uint64_t g_fail_t;        /* when it failed (ms) */
-#define RETRY_MIN_MS 5000        /* not before, after the failure */
+#define RETRY_MIN_MS 2600        /* not before, after the failure */
 static int g_fail_on;            /* the failure message up, the last step */
 static char g_failtxt[2][48];
+static int g_have_last_phone;
+static int32_t g_last_phone_wx, g_last_phone_wy, g_last_phone_wz;
 
 /* the log: what saving and retrying did, printed and kept for the L4 report */
 #define NLOG 40
@@ -605,6 +607,47 @@ static void retry_now(void) {
     checkpoint(1);
     slog("retry: the city before the mission (%d cars and %d people of the mission taken away, %d cars made again, %d of them left to who is in them)\n",
             cars, peds, made, kept);
+    joyride_retry_ready_notify(g_have_last_phone ? g_last_phone_wx : -1, g_last_phone_wy, g_last_phone_wz);
+}
+
+int joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz) {
+    if (!g_have_last_phone) return 0;
+    if (wx) *wx = g_last_phone_wx;
+    if (wy) *wy = g_last_phone_wy;
+    if (wz) *wz = g_last_phone_wz;
+    return 1;
+}
+
+int joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy) {
+    if (joyride_game != 1 || !joyride_savegame_can_save() || MEM8(0x785102u)) return 0;
+    if (target_wx <= 0 || target_wy <= 0) return 0;
+    uint32_t r = rec();
+    if (MEM32(r + 0xA4u) != 2u) {
+        uint32_t cid = MEM32(r + 0xA8u) & 0xFFFFu;
+        if (cid >= 1024u) return 0;
+        uint32_t car_va = car_at((int32_t)cid);
+        hle_call_guest(0x44F510u, 1, &car_va);
+        if (MEM32(r + 0xA4u) != 2u) return 0;
+    }
+    uint32_t pid = MEM32(r + 0xA8u) & 0xFFFFu;
+    if (pid >= 512u) return 0;
+    uint32_t ped_va = PEDS + pid * 0x100u;
+    int wx = target_wx, wy = target_wy, wz = 255;
+    joyride_map_nearest_safe_curb(target_wx >> 6, target_wy >> 6, &wx, &wy, &wz);
+    if (wx < 128) wx = 128; if (wx > 16256) wx = 16256;
+    if (wy < 128) wy = 128; if (wy > 16256) wy = 16256;
+    uint32_t u_args[2] = { ped_va, ped_va + 0x90u };
+    hle_call_guest(0x436E30u, 2, u_args);
+    MEM32(ped_va + 0x90u) = (uint32_t)(wx << 16);
+    MEM32(ped_va + 0x94u) = (uint32_t)(wy << 16);
+    MEM32(ped_va + 0x98u) = (uint32_t)(wz << 16);
+    MEM32(ped_va + 0x9Cu) = (uint32_t)(wz << 16);
+    uint32_t l_args[6] = { 1u, pid, ped_va, ped_va + 0x90u, (uint32_t)(wx << 16), (uint32_t)(wy << 16) };
+    hle_call_guest(0x436C30u, 6, l_args);
+    MEM32(r + 0x1Cu) = (uint32_t)wx;
+    MEM32(r + 0x20u) = (uint32_t)wy;
+    slog("taxi warp: ped %u to (%d,%d,%d)\n", pid, wx, wy, wz);
+    return 1;
 }
 
 /* ---- loading ----------------------------------------------------------------- */
@@ -711,6 +754,7 @@ void joyride_savegame_step(void) {
         }
         if (!g_oline || !city_alloc(&g_ccity) || !city_alloc(&g_rcity)) city_free(&g_ccity), city_free(&g_rcity);
         g_retry = g_fail_on = 0;
+        g_have_last_phone = 0;
         fail_texts();
         load();
         find_counters();
@@ -761,8 +805,21 @@ void joyride_savegame_step(void) {
         if ((t == T_MISSIONS || t == T_SECRETS) && a < g_base[i].a) passed = 1;
     }
     int took = 0;                                         /* a job's phone taken out: a mission starting */
-    for (int i = 0; i < g_np; i++)
-        if (phone_gone(i) != g_bgone[i]) changed = 1, took |= phone_gone(i);
+    for (int i = 0; i < g_np; i++) {
+        int gone = phone_gone(i);
+        if (gone != g_bgone[i]) {
+            changed = 1;
+            if (gone) {
+                took = 1;
+                int32_t px = 0, py = 0, pz = 0, prot = 0;
+                obj_where(g_pline[i], &px, &py, &pz, &prot);
+                if (px > 0 && py > 0) {
+                    g_last_phone_wx = px, g_last_phone_wy = py, g_last_phone_wz = pz;
+                    g_have_last_phone = 1;
+                }
+            }
+        }
+    }
     if (g_settle && !g_started && SDL_GetTicks() >= g_settle && !took) {   /* settled: the checkpoint as it is now */
         if (g_settle_base) baseline();
         else checkpoint(0);
