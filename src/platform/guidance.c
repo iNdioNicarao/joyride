@@ -251,6 +251,59 @@ static void takedown_step_gta1(uint64_t now) {
     }
 }
 
+/* Fix 1997 GTA 1 burglar-alarm bug (sub_00464C10 only decrements the player's
+ * alarm timer while seated inside the car, so exiting early leaves abandoned
+ * stolen cars blaring forever) and shorten burglar alarms when tame_alarms is on. */
+static void car_alarm_step_gta1(uint64_t now) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0 || joyride_smooth_running()) return;
+    static uint64_t prev_ms;
+    static uint32_t g_alarm_ms[TD_NCARS];
+    static float g_alarm_x[TD_NCARS], g_alarm_y[TD_NCARS];
+    uint64_t dt = (prev_ms && now > prev_ms) ? (now - prev_ms) : 33u;
+    if (dt > 120u) dt = 33u;
+    prev_ms = now;
+
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    if (MEM32(rec + 0xA4u) != 0u) MEM32(rec + 0x1A0u) = 0x12Cu;
+
+    uint32_t ncars = MEM32(0x501554u);
+    if (ncars > TD_NCARS) ncars = TD_NCARS;
+    for (uint32_t i = 0; i < ncars; i++) {
+        uint32_t c = 0x4BE248u + i * 688u;
+        int alive = (int16_t)MEM16(c + 8u) != -1 && (int16_t)MEM16(c + 0xFCu) < 100;
+        uint16_t model = MEM16(c + 0x22u);
+        uint32_t info = MEM32(c + 0x2ACu);
+        uint8_t hkind = valid_guest_ptr(info) ? MEM8(info + 0xA9u) : 0u;
+        int is_emerg = (MEM16(c + 0xEEu) != 0u) || (MEM16(c + 4u) == 3u) ||
+                       (model == 0x13u) || (hkind == 0x21u) || (hkind >= 0x3Cu);
+        if (!alive || model == 0x25u || is_emerg || MEM16(c + 0x11Au) != 1u) {
+            g_alarm_ms[i] = 0;
+            continue;
+        }
+        float cx = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
+        float cy = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+        if (g_alarm_ms[i] > 0 && hypotf(cx - g_alarm_x[i], cy - g_alarm_y[i]) > 192.0f)
+            g_alarm_ms[i] = 0;
+        g_alarm_x[i] = cx;
+        g_alarm_y[i] = cy;
+
+        int abandoned = (int16_t)MEM16(c + 2u) < 0;
+        uint32_t limit_ms;
+        if (joyride_cfg.tame_alarms) {
+            limit_ms = 3500u;
+            g_alarm_ms[i] += (uint32_t)dt;
+        } else {
+            if (!abandoned) { g_alarm_ms[i] = 0; continue; }
+            limit_ms = 12000u;
+            g_alarm_ms[i] += (uint32_t)dt;
+        }
+        if (g_alarm_ms[i] >= limit_ms) {
+            hle_call_guest(0x40AC30u, 1, &c);
+            g_alarm_ms[i] = 0;
+        }
+    }
+}
+
 /* ---- per-step guidance polling (briefings + speed auto-zoom) ------------- */
 
 void joyride_guidance_step(void) {
@@ -357,6 +410,7 @@ void joyride_guidance_step(void) {
         prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
     }
     takedown_step_gta1(now);
+    car_alarm_step_gta1(now);
     /* Forgiving Wasted / Busted penalties (GTA 1 / London) */
     if (joyride_net_driveby() < 0) {
         static int fg_have;

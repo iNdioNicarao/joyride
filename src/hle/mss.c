@@ -53,6 +53,7 @@ typedef struct {
     int      rate, volume, pan, loops;
     uint32_t loop_start, loop_end;  /* AIL_set_sample_loop_block: bytes; end 0 = the end */
     uint64_t pos;               /* 32.32 fixed-point byte-frame position */
+    uint32_t loop_seq;          /* completed loop count for cadence gating */
 } voice_t;
 
 typedef struct {
@@ -104,12 +105,29 @@ static atimer_t *timer_of(uint32_t h) {
 /* ---- mixing -------------------------------------------------------------- */
 
 static inline int clamp16(int v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+static inline int clamp127(int v) { return v < 0 ? 0 : v > 127 ? 127 : v; }
 
 static void pan_gains(int vol, int pan, int *l, int *r) {
     /* vol 0..127, pan 0 (left) .. 64 (centre) .. 127 (right); gains in 1/16384 */
     int v = vol * g_master;              /* 0 .. 16129 */
     *l = pan <= 64 ? v : v * (127 - pan) / 63;
     *r = pan >= 64 ? v : v * pan / 64;
+}
+
+/* Identify GTA 1 / London looping positional alarm & payphone sample IDs from
+ * the loaded LEVEL00X.SDT table (0x7709C8) and .RAW base (0x770FEC). */
+static int gta1_loop_sid(const voice_t *v) {
+    if (joyride_game != 1 || v->loops != 0 || !v->len) return -1;
+    uint32_t base = MEM32(0x770FECu);
+    if (base < 0x10000u || base >= 0x7F000000u || v->addr < base) return -1;
+    uint32_t off = v->addr - base;
+    static const uint8_t k_ids[] = { 0x1Cu, 0x40u, 0x42u, 0x43u, 0x46u };
+    for (size_t i = 0; i < sizeof k_ids; i++) {
+        uint32_t s = k_ids[i];
+        if (MEM32(0x7709C8u + s * 12u) == off && MEM32(0x7709CCu + s * 12u) == v->len)
+            return (int)s;
+    }
+    return -1;
 }
 
 static void mix_voice(voice_t *v, int32_t *out, int frames) {
@@ -120,31 +138,53 @@ static void mix_voice(voice_t *v, int32_t *out, int frames) {
     if (!nframes || v->rate <= 0) { v->status = SMP_DONE; return; }
     uint64_t step = ((uint64_t)v->rate << 32) / OUT_RATE;
     const uint8_t *pcm = (const uint8_t *)hle_ptr(v->addr);
+    int sid = joyride_cfg.tame_alarms ? gta1_loop_sid(v) : -1;
+    int eff_vol = v->volume;
+    if (sid == 0x1C) {
+        /* Payphone ring: 0..25 over 4 blocks -> mute beyond 2 blocks (<=12), softer peak */
+        eff_vol = eff_vol <= 12 ? 0 : (eff_vol - 12) * 15 / 13;
+    } else if (sid == 0x40) {
+        /* Car burglar alarm shrill 18.7 kHz beep */
+        eff_vol = eff_vol * 45 / 100;
+    } else if (sid == 0x46) {
+        /* World/building 22 kHz alarm bell: tighten radius to ~2.2 blocks & soften */
+        eff_vol = eff_vol <= 38 ? 0 : (eff_vol - 38) * 38 / 51;
+    } else if (sid == 0x42 || sid == 0x43) {
+        /* Sirens / alarm wails: trim harsh 8-bit square-wave clipping edge */
+        eff_vol = eff_vol * 78 / 100;
+    }
     int gl, gr;
-    pan_gains(v->volume, v->pan, &gl, &gr);
+    pan_gains(eff_vol, v->pan, &gl, &gr);
+    int pause_ring = (sid == 0x1C) ? ((v->loop_seq & 3u) >= 2u)
+                   : (sid == 0x46) ? ((v->loop_seq % 12u) >= 6u) : 0;
     for (int i = 0; i < frames; i++) {
         uint32_t fi = (uint32_t)(v->pos >> 32);
         uint32_t end = v->loop_end && v->loops != 1 && v->loop_end / frame_bytes < nframes ? v->loop_end / frame_bytes : nframes;
         if (fi >= end) {
             if (v->loops == 1) { v->status = SMP_DONE; return; }
             if (v->loops > 1) v->loops--;
+            v->loop_seq++;
+            if (sid == 0x1C) pause_ring = ((v->loop_seq & 3u) >= 2u);
+            else if (sid == 0x46) pause_ring = ((v->loop_seq % 12u) >= 6u);
             uint32_t start = v->loop_start / frame_bytes < end ? v->loop_start / frame_bytes : 0;
             v->pos -= (uint64_t)(end - start) << 32;
             fi = (uint32_t)(v->pos >> 32);
             if (fi >= end) { v->pos = (uint64_t)start << 32; fi = start; }
         }
-        const uint8_t *p = pcm + fi * frame_bytes;
-        int sl, sr;
-        if (bps == 2) {
-            sl = (int16_t)(p[0] | p[1] << 8);
-            sr = ch == 2 ? (int16_t)(p[2] | p[3] << 8) : sl;
-        } else {
-            int signed8 = v->flags & DIG_PCM_SIGN;
-            sl = signed8 ? (int8_t)p[0] * 256 : (p[0] - 128) * 256;
-            sr = ch == 2 ? (signed8 ? (int8_t)p[1] * 256 : (p[1] - 128) * 256) : sl;
+        if (!pause_ring) {
+            const uint8_t *p = pcm + fi * frame_bytes;
+            int sl, sr;
+            if (bps == 2) {
+                sl = (int16_t)(p[0] | p[1] << 8);
+                sr = ch == 2 ? (int16_t)(p[2] | p[3] << 8) : sl;
+            } else {
+                int signed8 = v->flags & DIG_PCM_SIGN;
+                sl = signed8 ? (int8_t)p[0] * 256 : (p[0] - 128) * 256;
+                sr = ch == 2 ? (signed8 ? (int8_t)p[1] * 256 : (p[1] - 128) * 256) : sl;
+            }
+            out[2 * i]     += sl * gl >> 14;
+            out[2 * i + 1] += sr * gr >> 14;
         }
-        out[2 * i]     += sl * gl >> 14;
-        out[2 * i + 1] += sr * gr >> 14;
         v->pos += step;
     }
 }
@@ -376,7 +416,7 @@ static void a_digital_configuration(void) {
     if (A32(3)) strcpy(ASTR(3), "joyride software mixer");
     RET(0, 4);
 }
-static void a_set_digital_master_volume(void) { g_master = (int)A32(1) & 127; RET(0, 2); }
+static void a_set_digital_master_volume(void) { g_master = clamp127((int32_t)A32(1)); RET(0, 2); }
 
 static void a_allocate_sample_handle(void) {
     pthread_mutex_lock(&g_mix);
@@ -417,12 +457,12 @@ static void a_init_sample(void) {
     pthread_mutex_unlock(&g_mix); RET(0, argc); }
 
 VOICE_SET(a_set_sample_type,          3, v->format = (int)A32(1); v->flags = (int)A32(2))
-VOICE_SET(a_set_sample_address,       3, v->addr = A32(1); v->len = A32(2); v->pos = 0)
+VOICE_SET(a_set_sample_address,       3, v->addr = A32(1); v->len = A32(2); v->pos = 0; v->loop_seq = 0)
 VOICE_SET(a_set_sample_playback_rate, 2, v->rate = (int)A32(1))
-VOICE_SET(a_set_sample_volume,        2, v->volume = (int)A32(1) & 127)
-VOICE_SET(a_set_sample_pan,           2, v->pan = (int)A32(1) & 127)
+VOICE_SET(a_set_sample_volume,        2, v->volume = clamp127((int32_t)A32(1)))
+VOICE_SET(a_set_sample_pan,           2, v->pan = clamp127((int32_t)A32(1)))
 VOICE_SET(a_set_sample_loop_count,    2, v->loops = (int)A32(1))
-VOICE_SET(a_start_sample,             1, v->pos = 0; v->status = SMP_PLAYING)
+VOICE_SET(a_start_sample,             1, v->pos = 0; v->loop_seq = 0; v->status = SMP_PLAYING)
 VOICE_SET(a_end_sample,               1, v->status = SMP_DONE)
 VOICE_SET(a_set_sample_loop_block,    3, v->loop_start = A32(1); v->loop_end = (int32_t)A32(2) < 0 ? 0 : A32(2))
 
@@ -663,7 +703,7 @@ static void a_close_stream(void) {
 STREAM_SET(a_start_stream,           1, s->pos = 0; s->status = SMP_PLAYING)
 STREAM_SET(a_pause_stream,           2, if (A32(1)) { if (s->status == SMP_PLAYING) s->status = SMP_STOPPED; }
                                         else if (s->status == SMP_STOPPED) s->status = SMP_PLAYING)
-STREAM_SET(a_set_stream_volume,      2, s->volume = (int)A32(1) & 127)
+STREAM_SET(a_set_stream_volume,      2, s->volume = clamp127((int32_t)A32(1)))
 STREAM_SET(a_set_stream_loop_count,  2, s->loops = (int)A32(1))
 STREAM_SET(a_set_stream_position,    2, uint32_t fb = (uint32_t)(s->channels * s->bits / 8);
                                         s->pos = (uint64_t)(A32(1) / fb) << 32)

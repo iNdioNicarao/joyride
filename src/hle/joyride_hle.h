@@ -288,6 +288,7 @@ typedef struct {
     int audio_cues;         /* directional off-screen police siren & gunfire threat indicators */
     int combat_hud;         /* laser sight, rocket blast ring, ammo/armor HUD & L1 weapon wheel */
     int forgiving;          /* softened Busted/Wasted weapon & multiplier penalties (GTA1/London) */
+    int tame_alarms;        /* shorten & soften shrill GTA1 car alarms & payphone rings */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
