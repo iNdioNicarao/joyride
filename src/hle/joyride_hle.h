@@ -76,6 +76,7 @@ void joyride_gbuf_forget(void);
 void joyride_display_setup(int w, int h);
 void joyride_display_request(int w, int h);
 void joyride_display_apply(void);
+int  joyride_display_pending(void);
 void joyride_display_current(int *w, int *h);
 int  joyride_display_valid(int w, int h);
 extern uint32_t joyride_rows;              /* the renderer's row table (guest address) */
@@ -169,6 +170,8 @@ const char *joyride_map_city_label(void);
 int  joyride_player_heading(float *angle_rad);
 void joyride_camera_zoom(int dir);
 void joyride_camera_zoom_reset(void);
+int  joyride_zoom_get_index(void);
+void joyride_zoom_set_index(int idx, int snap);
 float joyride_zoom_level(void);                /* the zoom chosen: how much bigger the street, 1 as the game has it */
 float joyride_autozoom_factor(void);           /* speed-adaptive vehicle zoom multiplier (<= 1.0) */
 void joyride_autozoom_step_speed(float speed_norm);
@@ -240,6 +243,7 @@ int  joyride_pager_key(int sdl_scancode, int down, int repeat);
 extern int joyride_smooth;
 uint32_t joyride_smooth_steps(void);
 void joyride_smooth_wait(void);
+void joyride_smooth_redraw_paused(void);
 int  joyride_smooth_skip(void);               /* the presenter: leave this flip out */
 int  joyride_smooth_running(void);            /* drawing between steps now */
 extern uint64_t joyride_perf_ns[4];             /* screen_sdl3.c: hook, pacing, swapchain wait (ns) */
@@ -267,9 +271,21 @@ enum {
     JOYRIDE_AUTOZOOM_SUBTLE = 2,
     JOYRIDE_AUTOZOOM_COUNT = 3
 };
+enum {
+    JOYRIDE_RES_AUTO    = 0,   /* Auto Full Screen: matches active display (16:10 laptop or 16:9 HDMI TV) */
+    JOYRIDE_RES_SCALE1X = 1,   /* 1x Base (~480p full-screen widescreen at active display aspect) */
+    JOYRIDE_RES_SCALE2X = 2,   /* 2x Render (~720p/800p full-screen widescreen at active display aspect) */
+    JOYRIDE_RES_SCALE3X = 3,   /* 3x Render (~1050p/1080p full-screen widescreen at active display aspect) */
+    JOYRIDE_RES_LAPTOP  = 4,   /* 2560 x 1600 (MacBook 16:10 Native) */
+    JOYRIDE_RES_TV1080P = 5,   /* 1920 x 1080 (1080p TV 16:9 Native) */
+    JOYRIDE_RES_CLASSIC = 6,   /* 1024 x 768 / 640 x 480 (Classic 4:3) */
+    JOYRIDE_RES_CUSTOM  = 7    /* Explicit custom WxH from JOYRIDE_RES env */
+};
 #define JOYRIDE_EXIT_DESKTOP 42
 typedef struct {
     int res_w, res_h;       /* screen size in play, 0 = the game's own (1024x768) */
+    int res_mode;           /* JOYRIDE_RES_* preset (default JOYRIDE_RES_AUTO) */
+    int fov;                /* camera zoom / viewable city area index (0..7, default 4 = 100%) */
     int filter;             /* texture filtering (0 sharp, 1 bilinear, 2 sharp-hd, 3 xbr) */
     int scaling;            /* presenter scaling mode, index into its list */
     int fullscreen;
@@ -324,11 +340,13 @@ void joyride_config_save(void);
 int  joyride_overlay_open(void);
 int  joyride_overlay_key(int sdl_scancode, int down, int repeat);   /* 1 = consumed */
 void joyride_overlay_draw(uint32_t *bgra, int w, int h);
+void joyride_overlay_display_changed(void);
 void joyride_safe_point(void);                 /* each frame in play (0x47DC80) */
 
 /* the presenter's side (screen_sdl3.c) */
 int  joyride_screen_scaling(int set);          /* set < 0: just read */
 const char *joyride_screen_scaling_name(int i); /* NULL past the last */
+const char *joyride_screen_scaling_label(int i); /* user-facing label in F1 */
 int  joyride_screen_fullscreen(int set);
 void joyride_screen_vsync(int on);             /* wait for the display, or not */
 void joyride_screen_refresh(void);             /* show the current frame again */

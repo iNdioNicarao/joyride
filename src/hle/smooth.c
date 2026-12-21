@@ -483,3 +483,23 @@ void joyride_smooth_wait(void) {
     }
 #undef draw_ns
 }
+
+/* Re-render one fresh 3D world frame while paused inside F1 so live changes to
+ * Resolution, View area (FOV), or Camera pitch preview immediately behind F1. */
+void joyride_smooth_redraw_paused(void) {
+    if (joyride_game != 1 || !MEM8(0x502F34u) || MEM32(0x504CB8u) != 32u || MEM32(0x51323Cu) != 0u)
+        return;
+    extern uint32_t joyride_view_scale(uint32_t view_h, uint32_t zoom, uint32_t scale);
+    uint32_t v = view();
+    uint32_t ns = joyride_view_scale(MEM32(v + 0x0Cu), MEM32(v + 0x28u), MEM32(v + 0x24u));
+    MEM32(v + 0x24u) = ns;
+    g_ccur[3] = (int32_t)ns;
+    g_cprev[3] = (int32_t)ns;
+    begin(g_t, 1);
+    joyride_hw_begin();
+    hud_save();
+    hle_call_guest(0x430D40u, 0, NULL);
+    hud_restore();
+    end();
+    hle_call_guest(0x414B10u, 0, NULL);
+}

@@ -56,6 +56,12 @@ int joyride_flipping;                    /* set by joyride's Flip around its hle
 
 enum { MODE_SHARP, MODE_SMOOTH, MODE_NEAREST, MODE_INTEGER, MODE_COUNT };
 static const char *const k_modes[MODE_COUNT] = { "sharp", "smooth", "nearest", "integer" };
+static const char *const k_mode_labels[MODE_COUNT] = {
+    "integer-sharp (full screen)",
+    "smooth (full screen)",
+    "raw pixels (full screen)",
+    "strict integer (boxed)"
+};
 
 static int g_headless, g_fullscreen, g_mode = MODE_SHARP, g_close_asked;
 static SDL_Window *g_win;
@@ -221,7 +227,14 @@ static int ensure_resources(int w, int h) {
 
 /* Where the picture goes in a sw x sh swapchain, for the scaling mode. */
 static void place(int w, int h, int sw, int sh) {
-    double s = fmin((double)sw / w, (double)sh / h);
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) { g_dst = (SDL_FRect){ 0, 0, (float)sw, (float)sh }; return; }
+    double sx = (double)sw / (double)w, sy = (double)sh / (double)h;
+    if (g_mode != MODE_INTEGER && fabs(sx - sy) <= 0.03 * fmax(sx, sy)) {
+        /* Aspect ratios match within ~3% (e.g. 854x480 on 1920x1080): snap edge-to-edge full screen */
+        g_dst = (SDL_FRect){ 0.0f, 0.0f, (float)sw, (float)sh };
+        return;
+    }
+    double s = fmin(sx, sy);
     if (g_mode == MODE_INTEGER && s >= 1.0) s = floor(s);
     g_dst.w = (float)floor(w * s), g_dst.h = (float)floor(h * s);
     g_dst.x = (float)floor((sw - g_dst.w) / 2), g_dst.y = (float)floor((sh - g_dst.h) / 2);
@@ -1553,13 +1566,14 @@ static void present(int flip) {
         if (!(d3dpic = joyride_d3d_picture(cmd, &dpw, &dph))) SDL_SubmitGPUCommandBuffer(cmd);
     }
     int use_gpu_ovl = joyride_overlay_open() && filter_init() && g_ovlpipe;
-    int reuse_world = use_gpu_ovl && !d3dpic && last_was_gpu && g_world && bpp == 32;
+    int reuse_world = use_gpu_ovl && !d3dpic && last_was_gpu && g_world && bpp == 32 &&
+                      g_ww == w && g_wh == h && joyride_hw_quads(&pending) < 0;
     if (d3dpic) {
         /* the whole frame is on the GPU already */
     } else if (reuse_world) {
         /* paused over the GPU hardware renderer: keep frozen 3D city in g_world without 16MB CPU copy */
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
-    } else if (joyride_hw_active() && bpp == 32 && !joyride_overlay_open()) {
+    } else if (joyride_hw_active() && bpp == 32 && (!joyride_overlay_open() || use_gpu_ovl)) {
         /* the hardware renderer: only the CPU's few pixels go up */
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
         if (!hw_upload(cmd, px, w, h, pitch)) { SDL_SubmitGPUCommandBuffer(cmd); return; }
@@ -1707,6 +1721,7 @@ int joyride_screen_scaling(int set) {
     return g_mode;
 }
 const char *joyride_screen_scaling_name(int i) { return i >= 0 && i < MODE_COUNT ? k_modes[i] : NULL; }
+const char *joyride_screen_scaling_label(int i) { return i >= 0 && i < MODE_COUNT ? k_mode_labels[i] : "integer-sharp (full screen)"; }
 SDL_GPUDevice *joyride_screen_device(void) { return g_gpu; }
 void joyride_screen_pixels(int *w, int *h) {             /* the window's drawable size, 0 headless */
     *w = *h = 0;
@@ -1900,6 +1915,12 @@ void hle_screen_pump(void) {
             break;
         }
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+            g_shown_seq = ~0u;
+            joyride_overlay_display_changed();
+            joyride_overlay_dirty();
+            break;
         case SDL_EVENT_WINDOW_EXPOSED:
             g_shown_seq = ~0u;
             joyride_overlay_dirty();

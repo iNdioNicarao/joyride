@@ -122,17 +122,32 @@ static float g_zoom = 1.0f;
 static float g_autozoom = 1.0f;
 
 float joyride_zoom_level(void) { return k_zoom[g_zoom_i]; }   /* GTA2's zoom reads it (gbh.c) */
+int joyride_zoom_get_index(void) { return g_zoom_i; }
+
+void joyride_zoom_set_index(int idx, int snap) {
+    int n = (int)(sizeof k_zoom / sizeof *k_zoom);
+    if (idx < 0) idx = 0;
+    if (idx >= n) idx = n - 1;
+    g_zoom_i = idx;
+    joyride_cfg.fov = idx;
+    if (snap) {
+        g_zoom = k_zoom[g_zoom_i] * joyride_autozoom_factor();
+        if (g_zoom < 0.45f) g_zoom = 0.45f;
+    }
+}
 
 void joyride_camera_zoom(int dir) {
     int n = (int)(sizeof k_zoom / sizeof *k_zoom);
     g_zoom_i += dir > 0 ? 1 : -1;
     if (g_zoom_i < 0) g_zoom_i = 0;
     if (g_zoom_i >= n) g_zoom_i = n - 1;
+    joyride_cfg.fov = g_zoom_i;
     joyride_toast("Zoom: %.0f%%", k_zoom[g_zoom_i] * 100.0f);
 }
 
 void joyride_camera_zoom_reset(void) {
     g_zoom_i = ZOOM_DEFAULT;
+    joyride_cfg.fov = g_zoom_i;
     joyride_toast("Zoom: 100%% (default)");
 }
 
@@ -347,6 +362,8 @@ void joyride_display_request(int w, int h) {
     if (!g_mgl_ok || (w && !joyride_display_valid(w, h))) return;
     g_rw = w ? w : 1024, g_rh = w ? h : 768;
 }
+
+int joyride_display_pending(void) { return g_rw != 0; }
 
 /* At the frame's safe point (0x47DC80, between frames, the machine held). */
 void joyride_display_apply(void) {

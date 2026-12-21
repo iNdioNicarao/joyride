@@ -21,6 +21,7 @@
  * Drawn on the CPU into the converted frame, with SDL's built-in 8x8 debug
  * font through a software renderer, scaled to the frame's height.
  */
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,8 @@
  * GTA2 at its own 30 frames a second */
 joyride_settings joyride_cfg = {
     .res_w = 0, .res_h = 0,
+    .res_mode = JOYRIDE_RES_AUTO,
+    .fov = 4,
 #ifdef __APPLE__
     .filter = JOYRIDE_FILTER_XBR,
 #else
@@ -82,7 +85,7 @@ static char g_path[4096];
 /* ---- CRT / filter / radar presets & OSD toast notifications -------------- */
 
 static const char *const k_crt_keys[JOYRIDE_CRT_COUNT]   = { "off", "scanlines", "trinitron", "crt", "voodoo" };
-static const char *const k_crt_labels[JOYRIDE_CRT_COUNT] = { "off", "scanlines", "Trinitron", "arcade CRT", "3dfx Voodoo" };
+static const char *const k_crt_labels[JOYRIDE_CRT_COUNT] = { "off", "scanlines", "Trinitron", "arcade CRT (curved)", "3dfx Voodoo" };
 
 const char *joyride_crt_key(int mode) {
     return (mode >= 0 && mode < JOYRIDE_CRT_COUNT) ? k_crt_keys[mode] : "off";
@@ -193,6 +196,142 @@ static int parse_autozoom(const char *val) {
     return JOYRIDE_AUTOZOOM_STEADY;
 }
 
+static const char *const k_res_mode_keys[] = {
+    "auto", "1x", "2x", "3x", "laptop", "tv1080p", "classic", "custom"
+};
+
+static const char *res_mode_key(int mode) {
+    return (mode >= 0 && mode <= JOYRIDE_RES_CUSTOM) ? k_res_mode_keys[mode] : "auto";
+}
+
+static int parse_res_mode(const char *val) {
+    if (!val || !*val) return JOYRIDE_RES_AUTO;
+    if (!strcmp(val, "auto") || !strcmp(val, "desktop") || !strcmp(val, "native")) return JOYRIDE_RES_AUTO;
+    if (!strcmp(val, "1x") || !strcmp(val, "base") || !strcmp(val, "480p")) return JOYRIDE_RES_SCALE1X;
+    if (!strcmp(val, "2x") || !strcmp(val, "hd") || !strcmp(val, "720p")) return JOYRIDE_RES_SCALE2X;
+    if (!strcmp(val, "3x") || !strcmp(val, "sharp")) return JOYRIDE_RES_SCALE3X;
+    if (!strcmp(val, "laptop") || !strcmp(val, "macbook") || !strcmp(val, "16:10")) return JOYRIDE_RES_LAPTOP;
+    if (!strcmp(val, "tv1080p") || !strcmp(val, "tv") || !strcmp(val, "1080p") || !strcmp(val, "16:9")) return JOYRIDE_RES_TV1080P;
+    if (!strcmp(val, "classic") || !strcmp(val, "game") || !strcmp(val, "4:3")) return JOYRIDE_RES_CLASSIC;
+    if (!strcmp(val, "custom")) return JOYRIDE_RES_CUSTOM;
+    return JOYRIDE_RES_AUTO;
+}
+
+static const int k_fov_steps[] = { 5, 4, 3, 2, 1, 0 };
+static const char *const k_fov_labels[] = {
+    "close (80% area)",
+    "standard (100%)",
+    "wide (+15% city)",
+    "wider (+33% city)",
+    "panoramic (+60% city)",
+    "bird's-eye (2x city)"
+};
+
+static const char *fov_label(int idx) {
+    for (int i = 0; i < (int)(sizeof k_fov_steps / sizeof *k_fov_steps); i++)
+        if (k_fov_steps[i] == idx) return k_fov_labels[i];
+    if (idx >= 6) return "extra close";
+    return "standard (100%)";
+}
+
+static int g_custom_w, g_custom_h;
+
+static void target_screen_size(int *tw, int *th) {
+    *tw = *th = 0;
+    if (joyride_cfg.fullscreen) {
+        joyride_screen_pixels(tw, th);
+        if (!*tw) hle_screen_desktop(tw, th);
+    } else {
+        joyride_screen_pixels(tw, th);
+        if (!*tw) hle_screen_desktop(tw, th);
+    }
+    if (!*tw) {
+        const char *e = getenv("JOYRIDE_GPU_DUMP_SIZE");
+        int w = 0, h = 0;
+        if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) *tw = w, *th = h;
+    }
+}
+
+static void fit_valid_even(int w, int h, int *ow, int *oh) {
+    if (w < 1) w = 1920;
+    if (h < 1) h = 1080;
+    if (w > 3840 || h > 2160) {
+        int picked = 0;
+        for (int div = 2; div <= 4; div++) {
+            if (w % div == 0 && h % div == 0) {
+                int cw = w / div, ch = h / div;
+                if ((cw & 1) == 0 && (ch & 1) == 0 && joyride_display_valid(cw, ch)) {
+                    w = cw, h = ch, picked = 1;
+                    break;
+                }
+            }
+        }
+        if (!picked) {
+            double s = fmin(3840.0 / (double)w, 2160.0 / (double)h);
+            w = (int)lrint((double)w * s);
+            h = (int)lrint((double)h * s);
+        }
+    }
+    if (w < 640 || h < 480) {
+        double s = fmax(640.0 / (double)w, 480.0 / (double)h);
+        w = (int)lrint((double)w * s);
+        h = (int)lrint((double)h * s);
+    }
+    w = (w + 1) & ~1;
+    h = (h + 1) & ~1;
+    if (w < 640) w = 640;
+    if (w > 3840) w = 3840;
+    if (h < 480) h = 480;
+    if (h > 2160) h = 2160;
+    *ow = w, *oh = h;
+}
+
+static void resolve_res_mode(int mode, int custom_w, int custom_h, int *out_w, int *out_h) {
+    int tw = 0, th = 0;
+    target_screen_size(&tw, &th);
+    if (tw < 640 || th < 480) { tw = 1920; th = 1080; }
+    double aspect = (double)tw / (double)th;
+    if (aspect < 1.25) aspect = 1.25;
+    if (aspect > 3.6) aspect = 3.6;
+    int is_16_10 = abs(tw * 10 - th * 16) <= th;
+    int is_16_9  = abs(tw * 9  - th * 16) <= th;
+
+    switch (mode) {
+    case JOYRIDE_RES_AUTO:
+        fit_valid_even(tw, th, out_w, out_h);
+        break;
+    case JOYRIDE_RES_SCALE1X:
+        fit_valid_even((int)lrint(480.0 * aspect), 480, out_w, out_h);
+        break;
+    case JOYRIDE_RES_SCALE2X: {
+        int h2 = is_16_10 ? 800 : 720;
+        fit_valid_even((int)lrint((double)h2 * aspect), h2, out_w, out_h);
+        break;
+    }
+    case JOYRIDE_RES_SCALE3X:
+        if (is_16_10) { *out_w = 1680; *out_h = 1050; }
+        else if (is_16_9) { *out_w = 1920; *out_h = 1080; }
+        else fit_valid_even((int)lrint(1080.0 * aspect), 1080, out_w, out_h);
+        break;
+    case JOYRIDE_RES_LAPTOP:
+        *out_w = 2560; *out_h = 1600;
+        break;
+    case JOYRIDE_RES_TV1080P:
+        *out_w = 1920; *out_h = 1080;
+        break;
+    case JOYRIDE_RES_CLASSIC:
+        *out_w = 0; *out_h = 0;
+        break;
+    case JOYRIDE_RES_CUSTOM:
+        if (joyride_display_valid(custom_w, custom_h)) { *out_w = custom_w; *out_h = custom_h; }
+        else fit_valid_even(tw, th, out_w, out_h);
+        break;
+    default:
+        fit_valid_even(tw, th, out_w, out_h);
+        break;
+    }
+}
+
 static char g_toast_msg[128];
 static uint64_t g_toast_until_ms;
 
@@ -288,16 +427,21 @@ void joyride_config_load(const char *path) {
     snprintf(g_path, sizeof g_path, "%s", path);
     FILE *f = fopen(path, "r");
     char line[256];
-    int dw = 0, dh = 0;                            /* the desktop's size: the screen size unless one is set */
-    hle_screen_desktop(&dw, &dh);
-    if (joyride_display_valid(dw, dh)) joyride_cfg.res_w = dw, joyride_cfg.res_h = dh;
+    int saw_res_mode = 0, legacy_game = 0;
+    joyride_cfg.res_mode = JOYRIDE_RES_AUTO;
     while (f && fgets(line, sizeof line, f)) {
         char key[64], val[128];
         if (sscanf(line, " %63[^= ] = %127s", key, val) != 2) continue;
-        if (!strcmp(key, "resolution")) {
+        if (!strcmp(key, "res_mode")) {
+            joyride_cfg.res_mode = parse_res_mode(val);
+            saw_res_mode = 1;
+        } else if (!strcmp(key, "resolution")) {
             int w, h;
-            if (!strcmp(val, "game")) joyride_cfg.res_w = joyride_cfg.res_h = 0;
-            else if (sscanf(val, "%dx%d", &w, &h) == 2 && joyride_display_valid(w, h)) joyride_cfg.res_w = w, joyride_cfg.res_h = h;
+            if (!strcmp(val, "game") || !strcmp(val, "classic")) legacy_game = 1;
+            else if (!strcmp(val, "auto") || !strcmp(val, "desktop")) legacy_game = 0;
+            else if (sscanf(val, "%dx%d", &w, &h) == 2 && joyride_display_valid(w, h)) g_custom_w = w, g_custom_h = h;
+        } else if (!strcmp(key, "fov")) {
+            joyride_zoom_set_index(atoi(val), 1);
         } else if (!strcmp(key, "filter")) joyride_cfg.filter = parse_filter(val);
         else if (!strcmp(key, "scaling")) {
             for (int i = 0; joyride_screen_scaling_name(i); i++)
@@ -332,19 +476,27 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "gta2_cheats")) joyride_cfg.cheats = cheat_bits(val);   /* their names, by commas */
     }
     if (f) fclose(f);
+    if (!saw_res_mode && legacy_game) joyride_cfg.res_mode = JOYRIDE_RES_CLASSIC;
 
     /* one-run overrides */
     const char *e;
     if ((e = getenv("JOYRIDE_RES")) && *e) {
         int w = 0, h = 0;
-        if (!strcmp(e, "desktop")) hle_screen_desktop(&w, &h);
-        else if (!strcmp(e, "game")) w = h = 0;
-        else if (sscanf(e, "%dx%d", &w, &h) != 2 || !joyride_display_valid(w, h)) {
-            fprintf(stderr, "[joyride] JOYRIDE_RES=%s: expected <width>x<height>, desktop or game\n", e);
-            w = joyride_cfg.res_w, h = joyride_cfg.res_h;
+        if (!strcmp(e, "auto") || !strcmp(e, "desktop")) joyride_cfg.res_mode = JOYRIDE_RES_AUTO;
+        else if (!strcmp(e, "1x")) joyride_cfg.res_mode = JOYRIDE_RES_SCALE1X;
+        else if (!strcmp(e, "2x")) joyride_cfg.res_mode = JOYRIDE_RES_SCALE2X;
+        else if (!strcmp(e, "3x")) joyride_cfg.res_mode = JOYRIDE_RES_SCALE3X;
+        else if (!strcmp(e, "laptop")) joyride_cfg.res_mode = JOYRIDE_RES_LAPTOP;
+        else if (!strcmp(e, "tv") || !strcmp(e, "1080p") || !strcmp(e, "tv1080p")) joyride_cfg.res_mode = JOYRIDE_RES_TV1080P;
+        else if (!strcmp(e, "game") || !strcmp(e, "classic")) joyride_cfg.res_mode = JOYRIDE_RES_CLASSIC;
+        else if (sscanf(e, "%dx%d", &w, &h) == 2 && joyride_display_valid(w, h)) {
+            joyride_cfg.res_mode = JOYRIDE_RES_CUSTOM;
+            g_custom_w = w, g_custom_h = h;
+        } else {
+            fprintf(stderr, "[joyride] JOYRIDE_RES=%s: expected auto, 1x, 2x, 3x, laptop, tv1080p, classic or <W>x<H>\n", e);
         }
-        joyride_cfg.res_w = w, joyride_cfg.res_h = h;
     }
+    resolve_res_mode(joyride_cfg.res_mode, g_custom_w, g_custom_h, &joyride_cfg.res_w, &joyride_cfg.res_h);
     if ((e = getenv("JOYRIDE_FILTER")) && *e) joyride_cfg.filter = parse_filter(e);    /* "cpu": bilinear on the CPU */
     if ((e = getenv("JOYRIDE_SMOOTH")) && *e) joyride_cfg.smooth = *e != '0';
     if ((e = getenv("JOYRIDE_RENDERER")) && *e) joyride_cfg.hwrender = !strcmp(e, "gpu");
@@ -385,11 +537,12 @@ void joyride_config_save(void) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "# joyride settings (the F1 overlay writes this)\n");
-    int dw = 0, dh = 0;
-    hle_screen_desktop(&dw, &dh);
-    if (joyride_cfg.res_w && joyride_cfg.res_w == dw && joyride_cfg.res_h == dh) fprintf(f, "resolution=desktop\n");
-    else if (joyride_cfg.res_w) fprintf(f, "resolution=%dx%d\n", joyride_cfg.res_w, joyride_cfg.res_h);
-    else fprintf(f, "resolution=game\n");
+    fprintf(f, "res_mode=%s\n", res_mode_key(joyride_cfg.res_mode));
+    if (joyride_cfg.res_mode == JOYRIDE_RES_AUTO) fprintf(f, "resolution=auto\n");
+    else if (joyride_cfg.res_mode == JOYRIDE_RES_CLASSIC) fprintf(f, "resolution=game\n");
+    else if (joyride_cfg.res_w && joyride_cfg.res_h) fprintf(f, "resolution=%dx%d\n", joyride_cfg.res_w, joyride_cfg.res_h);
+    else fprintf(f, "resolution=auto\n");
+    fprintf(f, "fov=%d\n", joyride_cfg.fov);
     fprintf(f, "filter=%s\n", joyride_filter_key(joyride_cfg.filter));
     fprintf(f, "scaling=%s\n", joyride_screen_scaling_name(joyride_cfg.scaling));
     fprintf(f, "fullscreen=%d\n", joyride_cfg.fullscreen);
@@ -434,7 +587,7 @@ void joyride_config_save(void) {
 /* ---- the menu ------------------------------------------------------------ */
 
 /* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
+enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_FORGIVING,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
@@ -455,7 +608,7 @@ static const char *language_name(char c) {
 }
 
 static int g_open, g_sel;
-static int g_dirty = 1, g_in_hold = 0;
+static int g_dirty = 1, g_in_hold = 0, g_need_world_redraw = 0;
 
 void joyride_overlay_dirty(void) { g_dirty = 1; }
 static void request_redraw(void) {
@@ -480,65 +633,36 @@ static int item_on(int i) {
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
 static char g_start_lang;
-#define MAX_MENU_SIZES 48
-static int g_sizes[MAX_MENU_SIZES][2], g_nsizes;   /* [0] = the game's own */
-static int g_size_i;                               /* shown in the menu */
-
-static void target_screen_size(int *tw, int *th) {
-    *tw = *th = 0;
-    if (joyride_cfg.fullscreen) {
-        hle_screen_desktop(tw, th);
-        if (!*tw) joyride_screen_pixels(tw, th);
-    } else {
-        joyride_screen_pixels(tw, th);
-        if (!*tw) hle_screen_desktop(tw, th);
-    }
-    if (!*tw) {
-        const char *e = getenv("JOYRIDE_GPU_DUMP_SIZE");
-        int w = 0, h = 0;
-        if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) *tw = w, *th = h;
-    }
-}
-
-static void add_size_sorted(int w, int h) {
-    if (!joyride_display_valid(w, h)) return;
-    if (joyride_game != 2 && w == 1024 && h == 768) return;
-    if (joyride_game == 2 && w == 640 && h == 480) return;
-    for (int i = 1; i < g_nsizes; i++)
-        if (g_sizes[i][0] == w && g_sizes[i][1] == h) return;
-    if (g_nsizes >= MAX_MENU_SIZES) return;
-    int pos = g_nsizes;
-    while (pos > 1 && (g_sizes[pos - 1][0] > w || (g_sizes[pos - 1][0] == w && g_sizes[pos - 1][1] > h))) {
-        g_sizes[pos][0] = g_sizes[pos - 1][0];
-        g_sizes[pos][1] = g_sizes[pos - 1][1];
-        pos--;
-    }
-    g_sizes[pos][0] = w, g_sizes[pos][1] = h;
-    g_nsizes++;
-}
+static int g_modes_list[8], g_nmodes;
+static int g_size_i;                               /* index into g_modes_list */
 
 static void list_sizes(void) {
-    int modes[HLE_DD_MAX_MODES][2], dw = 0, dh = 0, tw = 0, th = 0;
-    hle_screen_desktop(&dw, &dh);
-    target_screen_size(&tw, &th);
-    if (!dw && tw) dw = tw, dh = th;
-    int n = hle_dd_modes(dw, dh, modes);
-    g_nsizes = 0;
-    g_sizes[g_nsizes][0] = 0, g_sizes[g_nsizes++][1] = 0;
-    for (int i = 0; i < n; i++)
-        add_size_sorted(modes[i][0], modes[i][1]);
-    add_size_sorted(1120, 700);
-    for (int div = 2; div <= 5; div++) {
-        if (tw > 0 && th > 0) add_size_sorted((tw / div) & ~1, (th / div) & ~1);
-        if (dw > 0 && dh > 0 && (dw != tw || dh != th)) add_size_sorted((dw / div) & ~1, (dh / div) & ~1);
-    }
-    if (joyride_cfg.res_w > 0 && joyride_cfg.res_h > 0)
-        add_size_sorted(joyride_cfg.res_w, joyride_cfg.res_h);
+    static const int k_base[] = {
+        JOYRIDE_RES_AUTO, JOYRIDE_RES_SCALE1X, JOYRIDE_RES_SCALE2X, JOYRIDE_RES_SCALE3X,
+        JOYRIDE_RES_LAPTOP, JOYRIDE_RES_TV1080P, JOYRIDE_RES_CLASSIC
+    };
+    g_nmodes = 0;
+    for (int i = 0; i < (int)(sizeof k_base / sizeof *k_base); i++)
+        g_modes_list[g_nmodes++] = k_base[i];
+    if (joyride_cfg.res_mode == JOYRIDE_RES_CUSTOM && g_custom_w > 0 && g_custom_h > 0)
+        g_modes_list[g_nmodes++] = JOYRIDE_RES_CUSTOM;
 }
 
-static int size_index(int w, int h) {
-    for (int i = 0; i < g_nsizes; i++) if (g_sizes[i][0] == w && g_sizes[i][1] == h) return i;
+static int size_index(int mode) {
+    for (int i = 0; i < g_nmodes; i++) if (g_modes_list[i] == mode) return i;
     return 0;
+}
+
+static void apply_size(void);
+
+void joyride_overlay_display_changed(void) {
+    if (joyride_cfg.res_mode > JOYRIDE_RES_SCALE3X) return;
+    int nw = 0, nh = 0;
+    resolve_res_mode(joyride_cfg.res_mode, g_custom_w, g_custom_h, &nw, &nh);
+    if (nw == joyride_cfg.res_w && nh == joyride_cfg.res_h) return;
+    joyride_cfg.res_w = nw, joyride_cfg.res_h = nh;
+    if (joyride_game != 2) joyride_display_request(nw, nh);
+    if (g_open) { g_need_world_redraw = 1; g_dirty = 1; }
 }
 
 int joyride_overlay_open(void) { return g_open; }
@@ -616,7 +740,7 @@ static void set_open(int on) {
     if (on) {
         joyride_pager_close();
         list_sizes();
-        g_size_i = size_index(joyride_cfg.res_w, joyride_cfg.res_h);
+        g_size_i = size_index(joyride_cfg.res_mode);
         g_sel = 0;
         if (g_start_res_w < 0) g_start_res_w = joyride_cfg.res_w, g_start_res_h = joyride_cfg.res_h, g_start_hw = joyride_cfg.hwrender,
                                g_start_lang = joyride_cfg.language;
@@ -662,8 +786,18 @@ static void change(int dir) {
         break;
     }
     case ITEM_RES:
-        g_size_i = (g_size_i + dir + g_nsizes) % g_nsizes;
+        g_size_i = (g_size_i + dir + g_nmodes) % g_nmodes;
+        apply_size();
         break;
+    case ITEM_FOV: {
+        int n = (int)(sizeof k_fov_steps / sizeof *k_fov_steps), cur = 1;
+        for (int i = 0; i < n; i++) if (k_fov_steps[i] == joyride_zoom_get_index()) { cur = i; break; }
+        int next = (cur + dir + n) % n;
+        joyride_zoom_set_index(k_fov_steps[next], 1);
+        joyride_config_save();
+        g_need_world_redraw = 1;
+        break;
+    }
     case ITEM_FILTER:
         joyride_cfg.filter = (joyride_cfg.filter + dir + JOYRIDE_FILTER_COUNT) % JOYRIDE_FILTER_COUNT;
         if (joyride_game != 2) joyride_texfilter_set(joyride_cfg.filter != JOYRIDE_FILTER_SHARP);   /* GTA2: the GPU's samples (d3d_sdlgpu.c) */
@@ -736,6 +870,7 @@ static void change(int dir) {
     case ITEM_PITCH:
         joyride_cfg.pitch = (joyride_cfg.pitch + dir + 3) % 3;
         joyride_config_save();
+        g_need_world_redraw = 1;
         break;
     case ITEM_LOOKAHEAD:
         joyride_cfg.lookahead = !joyride_cfg.lookahead;
@@ -778,11 +913,17 @@ static void change(int dir) {
 }
 
 static void apply_size(void) {
-    int w = g_sizes[g_size_i][0], h = g_sizes[g_size_i][1];
-    if (w == joyride_cfg.res_w && h == joyride_cfg.res_h) return;
+    int mode = g_modes_list[g_size_i];
+    int w = 0, h = 0;
+    resolve_res_mode(mode, g_custom_w, g_custom_h, &w, &h);
+    int changed = (mode != joyride_cfg.res_mode || w != joyride_cfg.res_w || h != joyride_cfg.res_h);
+    joyride_cfg.res_mode = mode;
     joyride_cfg.res_w = w, joyride_cfg.res_h = h;
     joyride_config_save();
-    if (joyride_game != 2) joyride_display_request(w, h);          /* GTA2: when it next starts (main.c) */
+    if (changed && joyride_game != 2) {
+        joyride_display_request(w, h);          /* GTA2: when it next starts (main.c) */
+        g_need_world_redraw = 1;
+    }
 }
 
 static int in_play(void) { return joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play(); }
@@ -814,8 +955,7 @@ int joyride_overlay_key(int sc, int down, int repeat) {
     case SDL_SCANCODE_LEFT: change(-1); break;
     case SDL_SCANCODE_RIGHT: change(1); break;
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
-        if (g_sel == ITEM_RES) apply_size();
-        else if (g_sel == ITEM_RESUME) set_open(0);
+        if (g_sel == ITEM_RESUME) set_open(0);
         else if (g_sel == ITEM_QUIT_LAUNCHER) joyride_quit_to_os(0);
         else if (g_sel == ITEM_EXIT_OS) joyride_quit_to_os(1);
         else change(1);
@@ -829,59 +969,35 @@ int joyride_overlay_key(int sc, int down, int repeat) {
 /* ---- drawing ------------------------------------------------------------- */
 
 static void size_name(int i, char *out, size_t n) {
-    int dw = 0, dh = 0, tw = 0, th = 0;
-    hle_screen_desktop(&dw, &dh);
-    target_screen_size(&tw, &th);
-    if (!dw && tw) dw = tw, dh = th;
-    int is_game = (g_sizes[i][0] == 0);
-    int mw = is_game ? (joyride_game == 2 ? 640 : 1024) : g_sizes[i][0];
-    int mh = is_game ? (joyride_game == 2 ? 480 : 768) : g_sizes[i][1];
-    const char *sn = joyride_screen_scaling_name(joyride_cfg.scaling);
-    int is_int = sn && !strcmp(sn, "integer");
-    if (tw > 0 && th > 0) {
-        double sx = (double)tw / (double)mw, sy = (double)th / (double)mh;
-        double s = sx < sy ? sx : sy;
-        if (is_int) {
-            if (s < 1.0) {
-                snprintf(out, n, "%d x %d%s", mw, mh, is_game ? " (game, downscale)" : " (downscale)");
-            } else {
-                int k = (int)s;
-                int ow = mw * k, oh = mh * k;
-                int full = (tw - ow <= 12 && th - oh <= 12);
-                int pct = (int)((100.0 * (double)ow * (double)oh) / ((double)tw * (double)th) + 0.5);
-                if (is_game) {
-                    if (full) snprintf(out, n, "%d x %d (game, %dx full!)", mw, mh, k);
-                    else snprintf(out, n, "%d x %d (game, %dx, %d%%)", mw, mh, k, pct);
-                } else if (mw == tw && mh == th) {
-                    snprintf(out, n, "%d x %d (1x desktop full)", mw, mh);
-                } else if (full) {
-                    snprintf(out, n, "%d x %d (%dx full!)", mw, mh, k);
-                } else {
-                    snprintf(out, n, "%d x %d (%dx, %d%% screen)", mw, mh, k, pct);
-                }
-            }
-            return;
-        }
-        if (is_game) {
-            snprintf(out, n, "%d x %d (the game's)", mw, mh);
-            return;
-        }
-        if (mw == dw && mh == dh) {
-            snprintf(out, n, "%d x %d (desktop)", mw, mh);
-            return;
-        }
-        if (s >= 1.95) {
-            int k = (int)(s + 0.5);
-            if (k >= 2 && abs(tw - mw * k) <= 12 && abs(th - mh * k) <= 12) {
-                snprintf(out, n, "%d x %d (%dx exact)", mw, mh, k);
-                return;
-            }
-        }
-        snprintf(out, n, "%d x %d", mw, mh);
-        return;
+    int mode = (i >= 0 && i < g_nmodes) ? g_modes_list[i] : JOYRIDE_RES_AUTO;
+    int mw = 0, mh = 0;
+    resolve_res_mode(mode, g_custom_w, g_custom_h, &mw, &mh);
+    switch (mode) {
+    case JOYRIDE_RES_AUTO:
+        snprintf(out, n, "Auto Full Screen (%dx%d)", mw, mh);
+        break;
+    case JOYRIDE_RES_SCALE1X:
+        snprintf(out, n, "1x Base Full (%dx%d)", mw, mh);
+        break;
+    case JOYRIDE_RES_SCALE2X:
+        snprintf(out, n, "2x Crisp Full (%dx%d)", mw, mh);
+        break;
+    case JOYRIDE_RES_SCALE3X:
+        snprintf(out, n, "3x Sharp Full (%dx%d)", mw, mh);
+        break;
+    case JOYRIDE_RES_LAPTOP:
+        snprintf(out, n, "2560x1600 (Laptop 16:10)");
+        break;
+    case JOYRIDE_RES_TV1080P:
+        snprintf(out, n, "1920x1080 (1080p TV 16:9)");
+        break;
+    case JOYRIDE_RES_CLASSIC:
+        snprintf(out, n, joyride_game == 2 ? "640x480 (Classic 4:3)" : "1024x768 (Classic 4:3)");
+        break;
+    default:
+        snprintf(out, n, "%dx%d (Custom)", mw, mh);
+        break;
     }
-    if (is_game) snprintf(out, n, joyride_game == 2 ? "640 x 480 (the game's)" : "1024 x 768 (the game's)");
-    else snprintf(out, n, "%d x %d%s", mw, mh, (mw == dw && mh == dh) ? " (desktop)" : "");
 }
 
 static int wrap_brief_lines(const char *src, int max_cols, char out[][48], int max_lines) {
@@ -1010,8 +1126,12 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         label[0] = val[0] = 0;
         switch (i) {
         case ITEM_RES:
-            snprintf(label, 32, "Screen size");
+            snprintf(label, 32, "Resolution");
             size_name(g_size_i, val, 64);
+            break;
+        case ITEM_FOV:
+            snprintf(label, 32, "View area (FOV)");
+            snprintf(val, 64, "%s", fov_label(joyride_zoom_get_index()));
             break;
         case ITEM_FULLSCREEN:
             snprintf(label, 32, "Fullscreen");
@@ -1019,7 +1139,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             break;
         case ITEM_SCALING:
             snprintf(label, 32, "Scaling");
-            snprintf(val, 64, "%s", joyride_screen_scaling_name(joyride_cfg.scaling));
+            snprintf(val, 64, "%s", joyride_screen_scaling_label(joyride_cfg.scaling));
             break;
         case ITEM_CRT:
             snprintf(label, 32, "Display / CRT");
@@ -1183,10 +1303,10 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     int cols = 24;
     for (int i = 0; i < ITEM_COUNT; i++) {                /* GTA2: what waits for its next start, said */
         if (!restart_only(i) || !vals[i][0]) continue;
-        int changed = i == ITEM_RES ? (g_sizes[g_size_i][0] != g_start_res_w || g_sizes[g_size_i][1] != g_start_res_h)
+        int changed = i == ITEM_RES ? (joyride_cfg.res_w != g_start_res_w || joyride_cfg.res_h != g_start_res_h)
                     : i == ITEM_LANGUAGE ? joyride_cfg.language != g_start_lang
                     : joyride_cfg.hwrender != g_start_hw;
-        if (changed && (i != ITEM_RES || (joyride_cfg.res_w == g_sizes[g_size_i][0] && joyride_cfg.res_h == g_sizes[g_size_i][1])))
+        if (changed)
             strncat(vals[i], " (next start)", 63 - strlen(vals[i]));
     }
     int vis_idx[ITEM_COUNT], vis_n = 0, sel_pos = 0;
@@ -1274,14 +1394,11 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     }
     y = panel.y + ph - 14.0f;
     SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
-    int pending = g_sizes[g_size_i][0] != joyride_cfg.res_w || g_sizes[g_size_i][1] != joyride_cfg.res_h;
     int ps = joyride_pad_is_playstation();
     SDL_RenderDebugText(r, x, y,
-        g_sel == ITEM_RES && pending
-            ? (ps ? "Cross/Enter: use this size" : "Enter/A: use this size")
-            : (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS)
-                ? (ps ? "Cross/Enter: quit now  Circle/Esc: close" : "Enter/A: quit now  Esc/B: close")
-                : (ps ? "D-Pad/Arrows: change  Circle/Esc: close" : "Arrows: change  Esc/B: close"));
+        (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS)
+            ? (ps ? "Cross/Enter: quit now  Circle/Esc: close" : "Enter/A: quit now  Esc/B: close")
+            : (ps ? "D-Pad/Arrows: change live  Circle/Esc: close" : "Arrows: change live  Esc/B: close"));
 
     SDL_RenderPresent(r);
     SDL_DestroyRenderer(r);
@@ -1328,6 +1445,12 @@ void joyride_safe_point(void) {
         g_dirty = 1;
         while (g_open) {
             hle_screen_pump();
+            if (joyride_display_pending() || g_need_world_redraw) {
+                g_need_world_redraw = 0;
+                joyride_display_apply();
+                joyride_smooth_redraw_paused();
+                g_dirty = 1;
+            }
             if (g_dirty) {
                 g_dirty = 0;
                 joyride_screen_refresh();
