@@ -456,18 +456,60 @@ static int item_on(int i) {
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
 static char g_start_lang;
-static int g_sizes[HLE_DD_MAX_MODES + 1][2], g_nsizes;   /* [0] = the game's own */
-static int g_size_i;                                    /* shown in the menu */
+#define MAX_MENU_SIZES 48
+static int g_sizes[MAX_MENU_SIZES][2], g_nsizes;   /* [0] = the game's own */
+static int g_size_i;                               /* shown in the menu */
+
+static void target_screen_size(int *tw, int *th) {
+    *tw = *th = 0;
+    if (joyride_cfg.fullscreen) {
+        hle_screen_desktop(tw, th);
+        if (!*tw) joyride_screen_pixels(tw, th);
+    } else {
+        joyride_screen_pixels(tw, th);
+        if (!*tw) hle_screen_desktop(tw, th);
+    }
+    if (!*tw) {
+        const char *e = getenv("JOYRIDE_GPU_DUMP_SIZE");
+        int w = 0, h = 0;
+        if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) *tw = w, *th = h;
+    }
+}
+
+static void add_size_sorted(int w, int h) {
+    if (!joyride_display_valid(w, h)) return;
+    if (joyride_game != 2 && w == 1024 && h == 768) return;
+    if (joyride_game == 2 && w == 640 && h == 480) return;
+    for (int i = 1; i < g_nsizes; i++)
+        if (g_sizes[i][0] == w && g_sizes[i][1] == h) return;
+    if (g_nsizes >= MAX_MENU_SIZES) return;
+    int pos = g_nsizes;
+    while (pos > 1 && (g_sizes[pos - 1][0] > w || (g_sizes[pos - 1][0] == w && g_sizes[pos - 1][1] > h))) {
+        g_sizes[pos][0] = g_sizes[pos - 1][0];
+        g_sizes[pos][1] = g_sizes[pos - 1][1];
+        pos--;
+    }
+    g_sizes[pos][0] = w, g_sizes[pos][1] = h;
+    g_nsizes++;
+}
 
 static void list_sizes(void) {
-    int modes[HLE_DD_MAX_MODES][2], dw = 0, dh = 0;
+    int modes[HLE_DD_MAX_MODES][2], dw = 0, dh = 0, tw = 0, th = 0;
     hle_screen_desktop(&dw, &dh);
+    target_screen_size(&tw, &th);
+    if (!dw && tw) dw = tw, dh = th;
     int n = hle_dd_modes(dw, dh, modes);
     g_nsizes = 0;
     g_sizes[g_nsizes][0] = 0, g_sizes[g_nsizes++][1] = 0;
     for (int i = 0; i < n; i++)
-        if (joyride_display_valid(modes[i][0], modes[i][1]) && !(modes[i][0] == 1024 && modes[i][1] == 768))
-            g_sizes[g_nsizes][0] = modes[i][0], g_sizes[g_nsizes++][1] = modes[i][1];
+        add_size_sorted(modes[i][0], modes[i][1]);
+    add_size_sorted(1120, 700);
+    for (int div = 2; div <= 5; div++) {
+        if (tw > 0 && th > 0) add_size_sorted((tw / div) & ~1, (th / div) & ~1);
+        if (dw > 0 && dh > 0 && (dw != tw || dh != th)) add_size_sorted((dw / div) & ~1, (dh / div) & ~1);
+    }
+    if (joyride_cfg.res_w > 0 && joyride_cfg.res_h > 0)
+        add_size_sorted(joyride_cfg.res_w, joyride_cfg.res_h);
 }
 
 static int size_index(int w, int h) {
@@ -759,10 +801,59 @@ int joyride_overlay_key(int sc, int down, int repeat) {
 /* ---- drawing ------------------------------------------------------------- */
 
 static void size_name(int i, char *out, size_t n) {
-    int dw = 0, dh = 0;
+    int dw = 0, dh = 0, tw = 0, th = 0;
     hle_screen_desktop(&dw, &dh);
-    if (!g_sizes[i][0]) snprintf(out, n, joyride_game == 2 ? "640 x 480 (the game's)" : "1024 x 768 (the game's)");
-    else snprintf(out, n, "%d x %d%s", g_sizes[i][0], g_sizes[i][1], g_sizes[i][0] == dw && g_sizes[i][1] == dh ? " (desktop)" : "");
+    target_screen_size(&tw, &th);
+    if (!dw && tw) dw = tw, dh = th;
+    int is_game = (g_sizes[i][0] == 0);
+    int mw = is_game ? (joyride_game == 2 ? 640 : 1024) : g_sizes[i][0];
+    int mh = is_game ? (joyride_game == 2 ? 480 : 768) : g_sizes[i][1];
+    const char *sn = joyride_screen_scaling_name(joyride_cfg.scaling);
+    int is_int = sn && !strcmp(sn, "integer");
+    if (tw > 0 && th > 0) {
+        double sx = (double)tw / (double)mw, sy = (double)th / (double)mh;
+        double s = sx < sy ? sx : sy;
+        if (is_int) {
+            if (s < 1.0) {
+                snprintf(out, n, "%d x %d%s", mw, mh, is_game ? " (game, downscale)" : " (downscale)");
+            } else {
+                int k = (int)s;
+                int ow = mw * k, oh = mh * k;
+                int full = (tw - ow <= 12 && th - oh <= 12);
+                int pct = (int)((100.0 * (double)ow * (double)oh) / ((double)tw * (double)th) + 0.5);
+                if (is_game) {
+                    if (full) snprintf(out, n, "%d x %d (game, %dx full!)", mw, mh, k);
+                    else snprintf(out, n, "%d x %d (game, %dx, %d%%)", mw, mh, k, pct);
+                } else if (mw == tw && mh == th) {
+                    snprintf(out, n, "%d x %d (1x desktop full)", mw, mh);
+                } else if (full) {
+                    snprintf(out, n, "%d x %d (%dx full!)", mw, mh, k);
+                } else {
+                    snprintf(out, n, "%d x %d (%dx, %d%% screen)", mw, mh, k, pct);
+                }
+            }
+            return;
+        }
+        if (is_game) {
+            snprintf(out, n, "%d x %d (the game's)", mw, mh);
+            return;
+        }
+        if (mw == dw && mh == dh) {
+            snprintf(out, n, "%d x %d (desktop)", mw, mh);
+            return;
+        }
+        if (s >= 1.95) {
+            int k = (int)(s + 0.5);
+            if (k >= 2 && abs(tw - mw * k) <= 12 && abs(th - mh * k) <= 12) {
+                snprintf(out, n, "%d x %d (%dx exact)", mw, mh, k);
+                return;
+            }
+        }
+        snprintf(out, n, "%d x %d", mw, mh);
+        return;
+    }
+    if (is_game) snprintf(out, n, joyride_game == 2 ? "640 x 480 (the game's)" : "1024 x 768 (the game's)");
+    else snprintf(out, n, "%d x %d%s", mw, mh, (mw == dw && mh == dh) ? " (desktop)" : "");
 }
 
 static int wrap_brief_lines(const char *src, int max_cols, char out[][48], int max_lines) {
@@ -882,7 +973,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     }
 
     /* the lines first, to size the panel by the longest */
-    enum { LABEL_COL = 17 };                          /* characters before the values */
+    enum { LABEL_COL = 19 };                          /* characters before the values */
     char labels[ITEM_COUNT][32], vals[ITEM_COUNT][64];
     int cw, ch;
     joyride_display_current(&cw, &ch);

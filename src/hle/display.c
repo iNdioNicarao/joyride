@@ -93,14 +93,17 @@ void joyride_display_setup(int w, int h) {
         if (MEM32(k_mgl_1600[i]) != 1599 || MEM32(k_mgl_1600[i] + 4) != 1199) g_mgl_ok = 0;
     if (!g_mgl_ok) { fprintf(stderr, "[joyride] MGL's mode table is not where expected; screen size fixed\n"); return; }
     if (!w || !joyride_display_valid(w, h)) return;
-    g_sw = w, g_sh = h;
-    if (!native(w, h)) {
-        g_cw = w, g_ch = h;
-        set_mgl(w, h);
+    if (native(w, h)) {
+        g_sw = w, g_sh = h;
+    } else {
+        g_rw = w, g_rh = h;   /* keep MGL's 1600x1200 slot for boot enumeration; retarget in joyride_pick_mode */
     }
 }
 
-void joyride_display_current(int *w, int *h) { *w = g_sw, *h = g_sh; }
+void joyride_display_current(int *w, int *h) {
+    *w = g_rw ? g_rw : g_sw;
+    *h = g_rw ? g_rh : g_sh;
+}
 
 /* 0x48BFE2: MGL's size of a mode number, as it returns it */
 void joyride_mode_size(uint32_t wp, uint32_t hp) {
