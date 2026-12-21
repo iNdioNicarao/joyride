@@ -501,6 +501,7 @@ void joyride_guidance_step(void) {
         static uint32_t fg_mult, fg_wpn;
         static uint16_t fg_armor;
         static uint8_t fg_ammo[4];
+        static uint8_t fg_fb_ammo;
         static int32_t fg_section = -9999;
         int32_t sec = (int32_t)MEM32(0x6B3E28u);
         if (sec != fg_section) {
@@ -527,7 +528,9 @@ void joyride_guidance_step(void) {
                         if (MEM8(rec + 0x140u + (uint32_t)w) < fg_ammo[w])
                             MEM8(rec + 0x140u + (uint32_t)w) = fg_ammo[w];
                     }
-                    if (fg_wpn <= 4u) MEM32(rec + 0x148u) = fg_wpn;
+                    if (joyride_gta1_firebomb_ammo(-1) < fg_fb_ammo)
+                        joyride_gta1_set_firebomb(-1, fg_fb_ammo, fg_wpn == JOYRIDE_WPN_FIREBOMB);
+                    if (fg_wpn <= 5u) joyride_gta1_select_weapon((int)fg_wpn);
                     if (joyride_gta1_real_armor(-1) < 1u) joyride_gta1_set_real_armor(-1, 1u);
                     joyride_toast("Hospital release: gear kept, mult x%u", (unsigned)MEM32(rec + 0xE0u));
                 } else {
@@ -536,20 +539,25 @@ void joyride_guidance_step(void) {
                         if (MEM8(rec + 0x140u + (uint32_t)w) < keep_a)
                             MEM8(rec + 0x140u + (uint32_t)w) = keep_a;
                     }
-                    if (fg_wpn <= 4u) MEM32(rec + 0x148u) = fg_wpn;
+                    uint8_t keep_fb = fg_fb_ammo ? (uint8_t)((fg_fb_ammo + 1u) / 2u) : 0u;
+                    if (joyride_gta1_firebomb_ammo(-1) < keep_fb)
+                        joyride_gta1_set_firebomb(-1, keep_fb, fg_wpn == JOYRIDE_WPN_FIREBOMB);
+                    if (fg_wpn <= 5u) joyride_gta1_select_weapon((int)fg_wpn);
                     joyride_toast("Bail posted: 50%% ammo kept, mult x%u", (unsigned)MEM32(rec + 0xE0u));
                 }
             }
             fg_kind = 0;
             fg_mult = MEM32(rec + 0xE0u);
             for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
-            fg_wpn = MEM32(rec + 0x148u);
+            fg_fb_ammo = joyride_gta1_firebomb_ammo(-1);
+            fg_wpn = joyride_gta1_active_weapon(-1, NULL);
             fg_armor = joyride_gta1_real_armor(-1);
             fg_have = 1;
         } else {
             fg_mult = MEM32(rec + 0xE0u);
             for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
-            fg_wpn = MEM32(rec + 0x148u);
+            fg_fb_ammo = joyride_gta1_firebomb_ammo(-1);
+            fg_wpn = joyride_gta1_active_weapon(-1, NULL);
             fg_armor = joyride_gta1_real_armor(-1);
             fg_have = 1;
         }
@@ -583,6 +591,13 @@ void joyride_quicksave_trigger(void) {
 static float g_lock_wx, g_lock_wy;
 static int g_lock_tier;
 static uint64_t g_lock_until_ms;
+
+int joyride_lockon_target_pos(float *wx_out, float *wy_out) {
+    if (SDL_GetTicks() >= g_lock_until_ms) return 0;
+    if (wx_out) *wx_out = g_lock_wx;
+    if (wy_out) *wy_out = g_lock_wy;
+    return 1;
+}
 
 static int classify_ped_threat_gta1(uint32_t id, uint32_t ped, uint32_t rec,
                                     float tx, float ty, float obj_uv[][2], int nobj) {
@@ -747,12 +762,11 @@ void joyride_wheel_update(int open, float stick_x, float stick_y) {
             g_wheel_sel = 0;
             for (int i = 0; i < g_wheel_gta2_n; i++) if (g_wheel_gta2_slots[i] == cur) g_wheel_sel = i;
         } else {
-            uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
-            uint32_t cur = MEM32(rec + 0x148u);
-            g_wheel_sel = cur <= 4u ? (int)cur : 0;
+            uint32_t cur = joyride_gta1_active_weapon(-1, NULL);
+            g_wheel_sel = cur <= 5u ? (int)cur : 0;
         }
     }
-    int n = (joyride_game == 2) ? g_wheel_gta2_n : 5;
+    int n = (joyride_game == 2) ? g_wheel_gta2_n : (joyride_net_driveby() < 0 ? 6 : 5);
     if (n <= 0) return;
     if (hypotf(stick_x, stick_y) > 0.28f) {
         /* 0 at top (-pi/2), rising clockwise */
@@ -779,15 +793,8 @@ int joyride_wheel_commit(void) {
         }
         return 0;
     }
-    if (g_wheel_sel < 0 || g_wheel_sel > 4) return 0;
-    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
-    if (g_wheel_sel > 0 && MEM8(rec + 0x13Fu + (uint32_t)g_wheel_sel) == 0u) return 0;
-    MEM32(rec + 0x148u) = (uint32_t)g_wheel_sel;
-    if (MEM32(rec + 0xA4u) == 2u) {
-        uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
-        uint32_t args[2] = { pid, (uint32_t)g_wheel_sel };
-        hle_call_guest(0x4532D0u, 2, args);
-    }
+    if (g_wheel_sel < 0 || g_wheel_sel > 5) return 0;
+    if (!joyride_gta1_select_weapon(g_wheel_sel)) return 0;
     joyride_pad_rumble(9000, 14000, 35);
     return 1;
 }
@@ -1630,6 +1637,7 @@ static const char *gta1_weapon_name(uint32_t w) {
     case 2: return "UZI SMG";
     case 3: return "ROCKET";
     case 4: return "FLAMER";
+    case 5: return "FIREBOMB";
     default: return "FISTS";
     }
 }
@@ -1761,13 +1769,12 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
         return;
     }
 
-    /* GTA 1 / London: Laser Sight + Rocket Blast Danger Ring + Ammo/Armor HUD Pill */
+    /* GTA 1 / London: Laser Sight + Rocket / Firebomb Arc + Ammo/Hearts/Armor HUD Pill */
     uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
     int on_foot = MEM32(rec + 0xA4u) == 2u;
     uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
-    uint32_t wpn = MEM32(rec + 0x148u);
-    if (wpn > 4u) wpn = 0u;
-    uint8_t ammo = wpn >= 1u ? MEM8(rec + 0x13Fu + wpn) : 0u;
+    uint8_t ammo = 0u;
+    uint32_t wpn = joyride_gta1_active_weapon(-1, &ammo);
     uint16_t armor = joyride_gta1_real_armor(-1);
     if (armor > 3u) armor = 3u;
 
@@ -1794,6 +1801,40 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
 
     if ((on_foot && wpn >= 1u && ammo > 0u) || is_tank) {
         float dx = sinf(aim_ang), dy = cosf(aim_ang);
+        if (on_foot && wpn == JOYRIDE_WPN_FIREBOMB && !is_tank) {
+            int too_close = 0;
+            float hit = joyride_gta1_firebomb_target(ox, oy, oz, aim_ang, &too_close);
+            int flash = (int)((now / 120u) & 1u);
+            /* Parabolic amber-orange dotted lob arc */
+            const int segs = 12;
+            for (int k = 0; k < segs; k++) {
+                float u0 = (float)k / (float)segs;
+                float u1 = (float)(k + 0.55f) / (float)segs;
+                if (u1 > 1.0f) u1 = 1.0f;
+                float sx0, sy0, sx1, sy1;
+                if (project_world(ox + dx * (12.0f + (hit - 12.0f) * u0), oy + dy * (12.0f + (hit - 12.0f) * u0), 0.0f, w, h, &sx0, &sy0) &&
+                    project_world(ox + dx * (12.0f + (hit - 12.0f) * u1), oy + dy * (12.0f + (hit - 12.0f) * u1), 0.0f, w, h, &sx1, &sy1)) {
+                    sy0 -= sinf(3.14159265f * u0) * 16.0f;
+                    sy1 -= sinf(3.14159265f * u1) * 16.0f;
+                    SDL_SetRenderDrawColor(r, 255, 165, 35, 210);
+                    draw_thick_line(r, sx0, sy0, sx1, sy1);
+                }
+            }
+            float hx, hy;
+            float ex = ox + dx * hit, ey = oy + dy * hit;
+            if (project_world(ex, ey, 0.0f, w, h, &hx, &hy)) {
+                float br = 64.0f;
+                SDL_SetRenderDrawColor(r, 255, too_close ? (flash ? 30 : 95) : 130, too_close ? 30 : 25, too_close ? 245 : 210);
+                for (int k = 0; k < 16; k++) {
+                    float a0 = (float)k * (6.2831853f / 16.0f), a1 = (float)(k + 1) * (6.2831853f / 16.0f);
+                    float rx0, ry0, rx1, ry1;
+                    if (project_world(ex + cosf(a0) * br, ey + sinf(a0) * br, 0.0f, w, h, &rx0, &ry0) &&
+                        project_world(ex + cosf(a1) * br, ey + sinf(a1) * br, 0.0f, w, h, &rx1, &ry1))
+                        draw_thick_line(r, rx0, ry0, rx1, ry1);
+                }
+                if (too_close) draw_pill(r, hx, hy - 14.0f, "TOO CLOSE!", 255, 60, 35, 245);
+            }
+        } else {
         float max_r = is_tank ? 410.0f : (wpn == 3u ? 370.0f : wpn == 4u ? 145.0f : wpn == 2u ? 320.0f : 260.0f);
         float hit = max_r;
         /* Raycast against .CMP solid walls + locked target distance */
@@ -1854,6 +1895,7 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
                 SDL_RenderLine(r, hx - 4.0f, hy, hx + 4.0f, hy);
                 SDL_RenderLine(r, hx, hy - 4.0f, hx, hy + 4.0f);
             }
+        }
         }
     }
 
@@ -1969,14 +2011,39 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
     }
 }
 
+static void draw_flying_firebombs(SDL_Renderer *r, int w, int h) {
+    if (joyride_game != 1) return;
+    joyride_firebomb_vis_t fb[8];
+    int n = joyride_gta1_flying_firebombs(fb, 8);
+    if (n <= 0) return;
+    uint64_t now = SDL_GetTicks();
+    for (int i = 0; i < n; i++) {
+        float sx, sy;
+        if (!project_world(fb[i].wx, fb[i].wy, 0.0f, w, h, &sx, &sy)) continue;
+        /* Ground shadow dot */
+        SDL_FRect sh = { sx - 3.0f, sy - 1.5f, 6.0f, 3.0f };
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 125);
+        SDL_RenderFillRect(r, &sh);
+        /* Arcing glowing bottle + flickering flame tail */
+        float by = sy - fb[i].lift_px;
+        float flick = 1.0f + 0.35f * sinf((float)now * 0.045f + (float)i * 2.1f);
+        SDL_FRect halo = { sx - 5.0f * flick, by - 5.0f * flick, 10.0f * flick, 10.0f * flick };
+        SDL_SetRenderDrawColor(r, 255, 115, 20, 190);
+        SDL_RenderFillRect(r, &halo);
+        SDL_FRect core = { sx - 2.5f, by - 2.5f, 5.0f, 5.0f };
+        SDL_SetRenderDrawColor(r, 255, 245, 165, 255);
+        SDL_RenderFillRect(r, &core);
+    }
+}
+
 static void draw_weapon_wheel(SDL_Renderer *r, int w, int h) {
     if (!g_wheel_open || !joyride_cfg.combat_hud) return;
     float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
-    int n = (joyride_game == 2) ? g_wheel_gta2_n : 5;
+    int n = (joyride_game == 2) ? g_wheel_gta2_n : (joyride_net_driveby() < 0 ? 6 : 5);
     if (n <= 0) return;
 
     /* Soft dim center ring */
-    float rad = 58.0f;
+    float rad = (n >= 6) ? 64.0f : 58.0f;
     SDL_SetRenderDrawColor(r, 10, 12, 20, 195);
     SDL_FRect hub = { cx - 34.0f, cy - 11.0f, 68.0f, 22.0f };
     SDL_RenderFillRect(r, &hub);
@@ -2004,7 +2071,7 @@ static void draw_weapon_wheel(SDL_Renderer *r, int w, int h) {
             snprintf(abuf, sizeof abuf, "%u", am);
         } else {
             snprintf(lbl, sizeof lbl, "%s", gta1_weapon_name((uint32_t)i));
-            uint8_t am = i == 0 ? 1u : MEM8(rec + 0x13Fu + (uint32_t)i);
+            uint8_t am = i == 0 ? 1u : (i == (int)JOYRIDE_WPN_FIREBOMB ? joyride_gta1_firebomb_ammo(-1) : MEM8(rec + 0x13Fu + (uint32_t)i));
             owned = (i == 0 || am > 0u);
             if (i == 0) snprintf(abuf, sizeof abuf, "--");
             else snprintf(abuf, sizeof abuf, "%02u", am);
@@ -3142,6 +3209,7 @@ int joyride_hud_overlay_active(int in_play) {
         if (g_wheel_open) return 1;
         if (player_is_under_roof(NULL, NULL, NULL, NULL, NULL)) return 1;
         if (joyride_game == 1 && joyride_net_driveby() < 0) {
+            if (joyride_gta1_flying_firebombs(NULL, 1) > 0) return 1;
             if (joyride_cfg.guidance || joyride_cfg.combat_hud) return 1;
             if (g_td_banner[0] && SDL_GetTicks() < g_td_banner_until_ms) return 1;
             uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
@@ -3171,6 +3239,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
             } else {
                 draw_street_turn_arrows(r, w, h);
                 draw_underpass_xray(r, w, h);
+                draw_flying_firebombs(r, w, h);
                 draw_combat_hud(r, w, h);
                 draw_threat_cues(r, w, h);
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);

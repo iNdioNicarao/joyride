@@ -267,8 +267,9 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
     hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
-    if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
-    hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+    if (!joyride_cfg.combat_hud && joyride_net_driveby() >= 0) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
+    if (joyride_net_driveby() >= 0) hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+    else hold(C_NEXT, 0);
 }
 
 /* The tank's turret (car model 0x25; the only car with one in this
@@ -375,7 +376,7 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
 }
 
-static void classic(const pad_t *p) {
+static void classic(const pad_t *p, int on_foot) {
     steer((int)lrintf(dead(p->lx, 0.10f) * 7.0f));
     float up = -p->ly > p->rt ? -p->ly : p->rt, down = p->ly > p->lt ? p->ly : p->lt;
     throttle(level(up), level(down));
@@ -383,8 +384,13 @@ static void classic(const pad_t *p) {
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
     hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
-    if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
-    hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+    if (!on_foot || joyride_net_driveby() >= 0) {
+        if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
+        hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+    } else {
+        hold(C_PREV, 0);
+        hold(C_NEXT, 0);
+    }
 }
 
 /* Spliced at 0x433141: the action word at `word` (guest) is complete for
@@ -749,7 +755,10 @@ void joyride_pad_input(uint32_t word) {
         }
         if (released & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
             if (joyride_wheel_open()) joyride_wheel_commit();
-            else if (l1_down_ms) l1_tap_steps = 2;
+            else if (l1_down_ms) {
+                if (on_foot && joyride_net_driveby() < 0) joyride_gta1_cycle_weapon(-1);
+                else l1_tap_steps = 2;
+            }
             l1_down_ms = 0;
         }
         if (l1_tap_steps > 0) { hold(C_PREV, 1); l1_tap_steps--; }
@@ -757,10 +766,14 @@ void joyride_pad_input(uint32_t word) {
     } else {
         joyride_wheel_update(0, 0.0f, 0.0f);
         l1_down_ms = 0; l1_tap_steps = 0;
+        if (on_foot && joyride_net_driveby() < 0 && (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)))
+            joyride_gta1_cycle_weapon(-1);
     }
+    if (on_foot && joyride_net_driveby() < 0 && (pressed & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)))
+        joyride_gta1_cycle_weapon(+1);
 
     ds4_step_feedback(rec, on_foot);
-    if (!joyride_controls_modern) classic(&p);
+    if (!joyride_controls_modern) classic(&p, on_foot);
     else if (on_foot) on_foot_modern(&p, rec);
     else driving_modern(&p, rec);
 

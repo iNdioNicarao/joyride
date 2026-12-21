@@ -1900,6 +1900,15 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         if (down && !repeat) sc == SDL_SCANCODE_F7 ? joyride_debug_report() : joyride_debug_give();
         return;
     }
+    if ((sc == SDL_SCANCODE_X || sc == SDL_SCANCODE_Z) && joyride_pad_in_play() &&
+        !joyride_overlay_open() && !joyride_map_open() && !joyride_pager_open() &&
+        !joyride_osk_open() && joyride_net_driveby() < 0) {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        if (MEM32(rec + 0xA4u) == 2u) {
+            if (down && !repeat) joyride_gta1_cycle_weapon(sc == SDL_SCANCODE_X ? +1 : -1);
+            return;
+        }
+    }
     if (sc == SDL_SCANCODE_M) {                          /* the city map (map.c) */
         if (down && !repeat) joyride_map_toggle();
         return;

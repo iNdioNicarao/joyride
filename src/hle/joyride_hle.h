@@ -243,6 +243,10 @@ void joyride_guidance_step(void);
 void joyride_guidance_recall(void);
 
 /* GTA1Plus gameplay modernizations & restorations (src/platform/gta1_plus.c) */
+#define JOYRIDE_WPN_FIREBOMB 5u
+typedef struct {
+    float wx, wy, wz, lift_px, progress;
+} joyride_firebomb_vis_t;
 int      joyride_trams_enabled(void);
 void     joyride_gta1_plus_menus(void);
 void     joyride_gta1_plus_pre_step(uint32_t word);
@@ -250,6 +254,15 @@ void     joyride_gta1_plus_post_input(uint32_t word);
 uint16_t joyride_gta1_real_armor(int p);           /* p < 0: active player */
 void     joyride_gta1_set_real_armor(int p, uint16_t armor);
 int      joyride_gta1_hearts_tenth(int p, int *flash_out, int *burning_out); /* 0..10 half-hearts (10 = 5 full hearts) */
+uint8_t  joyride_gta1_firebomb_ammo(int p);
+void     joyride_gta1_give_firebombs(int p, int add_ammo);
+void     joyride_gta1_set_firebomb(int p, uint8_t ammo, int equipped);
+uint32_t joyride_gta1_active_weapon(int p, uint8_t *ammo_out);  /* 0..5 */
+int      joyride_gta1_select_weapon(int slot);                  /* 0..5 */
+int      joyride_gta1_cycle_weapon(int dir);                    /* +1 next, -1 prev */
+float    joyride_gta1_firebomb_target(float ox, float oy, int oz, float aim_ang, int *too_close_out);
+int      joyride_gta1_flying_firebombs(joyride_firebomb_vis_t *out, int max_out);
+int      joyride_lockon_target_pos(float *wx_out, float *wy_out);
 int  joyride_brief_card_active(void);
 int  joyride_brief_dismiss(void);
 float joyride_guidance_pulse_boost(void);

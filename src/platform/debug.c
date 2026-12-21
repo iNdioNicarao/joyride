@@ -362,6 +362,7 @@ void joyride_debug_give(void) {
 #endif
     uint32_t r = rec();
     for (int w = 1; w <= 4; w++) MEM8(r + 0x13F + w) = 99;
+    joyride_gta1_give_firebombs(-1, 99);
     fprintf(stderr, "[debug] all weapons\n");
     if (MEM32(r + 0xA4) == 2) return;                    /* on foot: weapons only */
     uint32_t id = MEM32(r + 0xA8) & 0xFFFF, c = 0x4BE248u + id * 688u;
@@ -410,6 +411,7 @@ void joyride_gta1_cheats_apply(int in_play) {
         MEM8(0x5031E5u) = 1;
         if (in_play) {
             for (int w = 1; w <= 4; w++) MEM8(r + 0x13Fu + (uint32_t)w) = 99;
+            joyride_gta1_give_firebombs(-1, 99);
             if (!(was & 1u) && MEM32(r + 0x148u) == 0) MEM32(r + 0x148u) = 1;
         }
     } else if (was & 1u) {

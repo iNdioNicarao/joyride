@@ -4,6 +4,7 @@
  *   2. 5-heart on-foot player health buffer + "Stop, Drop & Roll" fire extinguish.
  *   3. Drive-through thin street furniture (poles, signs, hydrants; GTA 2 style).
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +54,39 @@ static int      g_prev_jump[4]      = { 0, 0, 0, 0 };
 static int      g_hearts_inited[4]  = { 0, 0, 0, 0 };
 static int32_t  g_last_section      = -1;
 
+/* ---- 4. Restored 5th Weapon: The Firebomb / Molotov ---------------------- */
+
+#define MAX_FLYING_BOMBS 8
+typedef struct {
+    int active;
+    int owner;
+    int step, total_steps;
+    float sx, sy, tx, ty;
+    uint32_t z_16_16;
+} flying_bomb_t;
+
+static uint8_t       g_fb_ammo[4]          = { 0, 0, 0, 0 };
+static uint8_t       g_fb_equipped[4]      = { 0, 0, 0, 0 };
+static uint64_t      g_fb_next_throw_ms[4] = { 0, 0, 0, 0 };
+static uint8_t       g_fb_prev_ammo[4][4];
+static int           g_fb_ammo_tracked[4]  = { 0, 0, 0, 0 };
+static uint8_t       g_prev_crate_ctr      = 0;
+static int           g_crate_ctr_inited    = 0;
+static flying_bomb_t g_flying[MAX_FLYING_BOMBS];
+
+static void reset_firebombs(void) {
+    for (int i = 0; i < 4; i++) {
+        g_fb_ammo[i] = 0;
+        g_fb_equipped[i] = 0;
+        g_fb_next_throw_ms[i] = 0;
+        g_fb_ammo_tracked[i] = 0;
+        memset(g_fb_prev_ammo[i], 0, sizeof g_fb_prev_ammo[i]);
+    }
+    g_prev_crate_ctr = 0;
+    g_crate_ctr_inited = 0;
+    memset(g_flying, 0, sizeof g_flying);
+}
+
 /* ---- 3. Drive-Through Thin Street Furniture ------------------------------ */
 
 static uint32_t g_prop_tbl_snap     = 0;
@@ -78,6 +112,7 @@ static void reset_health_state(void) {
 
 void joyride_gta1_plus_menus(void) {
     reset_health_state();
+    reset_firebombs();
     g_last_section = -1;
     g_prop_tbl_snap = 0;
     g_prop_sec_snap = -1;
@@ -316,6 +351,242 @@ static void step_smash_props(int32_t section) {
     }
 }
 
+/* ---- 4. Restored 5th Weapon: The Firebomb / Molotov ---------------------- */
+
+uint8_t joyride_gta1_firebomb_ammo(int p) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0) return 0u;
+    return g_fb_ammo[active_player(p)];
+}
+
+void joyride_gta1_give_firebombs(int p, int add_ammo) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0) return;
+    int pi = active_player(p);
+    int v = (int)g_fb_ammo[pi] + add_ammo;
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
+    g_fb_ammo[pi] = (uint8_t)v;
+    if (g_fb_ammo[pi] == 0u) g_fb_equipped[pi] = 0u;
+}
+
+void joyride_gta1_set_firebomb(int p, uint8_t ammo, int equipped) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0) return;
+    int pi = active_player(p);
+    if (ammo > 99u) ammo = 99u;
+    g_fb_ammo[pi] = ammo;
+    g_fb_equipped[pi] = (equipped && ammo > 0u) ? 1u : 0u;
+    g_fb_ammo_tracked[pi] = 0;
+    if (g_fb_equipped[pi]) {
+        uint32_t rec = player_rec(pi);
+        MEM32(rec + 0x148u) = 0u;
+        if (MEM32(rec + 0xA4u) == 2u) {
+            uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+            if (pid < 512u) MEM32(PED_POOL_BASE + pid * PED_STRIDE + 0x60u) = 0u;
+        }
+    }
+}
+
+uint32_t joyride_gta1_active_weapon(int p, uint8_t *ammo_out) {
+    if (ammo_out) *ammo_out = 0u;
+    if (joyride_game != 1) return 0u;
+    int pi = active_player(p);
+    uint32_t rec = player_rec(pi);
+    if (joyride_net_driveby() < 0 && g_fb_equipped[pi] && g_fb_ammo[pi] > 0u) {
+        if (ammo_out) *ammo_out = g_fb_ammo[pi];
+        return JOYRIDE_WPN_FIREBOMB;
+    }
+    uint32_t wpn = MEM32(rec + 0x148u);
+    if (wpn > 4u) wpn = 0u;
+    if (ammo_out) *ammo_out = (wpn >= 1u) ? MEM8(rec + 0x13Fu + wpn) : 0u;
+    return wpn;
+}
+
+int joyride_gta1_select_weapon(int slot) {
+    if (joyride_game != 1 || slot < 0 || slot > 5) return 0;
+    int pi = active_player(-1);
+    uint32_t rec = player_rec(pi);
+    int on_foot = (MEM32(rec + 0xA4u) == 2u);
+    uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+
+    if (slot == (int)JOYRIDE_WPN_FIREBOMB) {
+        if (joyride_net_driveby() >= 0 || g_fb_ammo[pi] == 0u) return 0;
+        g_fb_equipped[pi] = 1u;
+        /* CRITICAL: never write 5 to guest rec+0x148 or ped+0x60 (0x453375 aborts if > 4) */
+        MEM32(rec + 0x148u) = 0u;
+        if (on_foot && pid < 512u) {
+            uint32_t args[2] = { pid, 0u };
+            hle_call_guest(0x4532D0u, 2, args);
+            MEM32(PED_POOL_BASE + pid * PED_STRIDE + 0x60u) = 0u;
+        }
+        return 1;
+    }
+
+    if (slot > 0 && MEM8(rec + 0x13Fu + (uint32_t)slot) == 0u) return 0;
+    g_fb_equipped[pi] = 0u;
+    MEM32(rec + 0x148u) = (uint32_t)slot;
+    if (on_foot && pid < 512u) {
+        uint32_t args[2] = { pid, (uint32_t)slot };
+        hle_call_guest(0x4532D0u, 2, args);
+    }
+    return 1;
+}
+
+int joyride_gta1_cycle_weapon(int dir) {
+    if (joyride_game != 1) return 0;
+    int pi = active_player(-1);
+    uint32_t rec = player_rec(pi);
+    int cur = (int)joyride_gta1_active_weapon(pi, NULL);
+    int step = dir < 0 ? -1 : 1;
+    int max_slots = (joyride_net_driveby() < 0) ? 6 : 5;
+    for (int k = 1; k <= max_slots; k++) {
+        int cand = (cur + step * k + max_slots * 4) % max_slots;
+        if (cand == cur) continue;
+        if (cand == 0 ||
+            (cand >= 1 && cand <= 4 && MEM8(rec + 0x13Fu + (uint32_t)cand) > 0u) ||
+            (cand == (int)JOYRIDE_WPN_FIREBOMB && g_fb_ammo[pi] > 0u)) {
+            return joyride_gta1_select_weapon(cand);
+        }
+    }
+    return 0;
+}
+
+float joyride_gta1_firebomb_target(float ox, float oy, int oz, float aim_ang, int *too_close_out) {
+    float dx = sinf(aim_ang), dy = cosf(aim_ang);
+    float max_r = 220.0f;
+    float hit = max_r;
+    for (float t = 24.0f; t <= max_r; t += 12.0f) {
+        if (joyride_map_is_solid_wall((int)((ox + dx * t) / 64.0f), (int)((oy + dy * t) / 64.0f), oz)) {
+            hit = t - 10.0f;
+            if (hit < 24.0f) hit = 24.0f;
+            break;
+        }
+    }
+    float lwx = 0.0f, lwy = 0.0f;
+    if (joyride_lockon_target_pos(&lwx, &lwy)) {
+        float ld = hypotf(lwx - ox, lwy - oy);
+        if (ld >= 44.0f && ld < hit) hit = ld;
+    }
+    if (too_close_out) *too_close_out = (hit < 68.0f) ? 1 : 0;
+    return hit;
+}
+
+int joyride_gta1_flying_firebombs(joyride_firebomb_vis_t *out, int max_out) {
+    int n = 0;
+    if (joyride_game != 1) return 0;
+    for (int i = 0; i < MAX_FLYING_BOMBS && n < max_out; i++) {
+        if (!g_flying[i].active) continue;
+        float t = (float)g_flying[i].step / (float)(g_flying[i].total_steps > 0 ? g_flying[i].total_steps : 1);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        if (out) {
+            out[n].wx = g_flying[i].sx + (g_flying[i].tx - g_flying[i].sx) * t;
+            out[n].wy = g_flying[i].sy + (g_flying[i].ty - g_flying[i].sy) * t;
+            out[n].wz = (float)(int32_t)g_flying[i].z_16_16 / 65536.0f;
+            out[n].lift_px = sinf(3.14159265f * t) * 20.0f;
+            out[n].progress = t;
+        }
+        n++;
+    }
+    return n;
+}
+
+static void detonate_firebomb(const flying_bomb_t *b) {
+    int32_t tx_px = (int32_t)lrintf(b->tx);
+    int32_t ty_px = (int32_t)lrintf(b->ty);
+    if (tx_px < 96) tx_px = 96;
+    if (tx_px > 16288) tx_px = 16288;
+    if (ty_px < 96) ty_px = 96;
+    if (ty_px > 16288) ty_px = 16288;
+    int z_px = (int)((int32_t)b->z_16_16 >> 16);
+
+    /* 1. Native explosion + radial damage + score/multiplier/wanted + explosion SFX */
+    uint32_t eargs[4] = {
+        (uint32_t)(tx_px << 16),
+        (uint32_t)(ty_px << 16),
+        b->z_16_16,
+        (uint32_t)(b->owner & 3)
+    };
+    hle_call_guest(0x425170u, 4, eargs);
+
+    /* 2. Spawn 4 persistent ground fire patches (type 0x33) in a tight cross around impact */
+    static const int k_off[4][2] = { { 18, 0 }, { -18, 0 }, { 0, 18 }, { 0, -18 } };
+    for (int k = 0; k < 4; k++) {
+        int32_t fx = tx_px + k_off[k][0];
+        int32_t fy = ty_px + k_off[k][1];
+        if (fx < 96 || fx > 16288 || fy < 96 || fy > 16288) continue;
+        if (joyride_map_is_solid_wall(fx / 64, fy / 64, z_px)) continue;
+        uint32_t fargs[5] = {
+            (uint32_t)(fx << 16),
+            (uint32_t)(fy << 16),
+            b->z_16_16,
+            0x33u,
+            (uint32_t)((k * 256) & 0x3FF)
+        };
+        hle_call_guest(0x44CEF0u, 5, fargs);
+    }
+    joyride_pad_rumble(48000, 42000, 180);
+}
+
+static void step_firebombs_pre(int p, uint32_t rec) {
+    if (joyride_net_driveby() >= 0) {
+        g_fb_equipped[p] = 0u;
+        return;
+    }
+
+    /* Advance airborne Molotovs and detonate on landing */
+    for (int i = 0; i < MAX_FLYING_BOMBS; i++) {
+        if (!g_flying[i].active) continue;
+        g_flying[i].step++;
+        if (g_flying[i].step >= g_flying[i].total_steps) {
+            flying_bomb_t b = g_flying[i];
+            g_flying[i].active = 0;
+            detonate_firebomb(&b);
+        }
+    }
+
+    uint8_t cur_ammo[4];
+    int any_ammo_up = 0;
+    int raised_slot = 0;
+    for (int w = 0; w < 4; w++) {
+        cur_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
+        if (g_fb_ammo_tracked[p] && cur_ammo[w] > g_fb_prev_ammo[p][w]) {
+            any_ammo_up = 1;
+            raised_slot = w + 1;
+        }
+    }
+
+    /* 5th weapon crate cycle (0x78471C: 5->4->3->2->1->5) awards +5 Firebombs */
+    uint8_t ctr = MEM8(0x78471Cu);
+    if (g_crate_ctr_inited && g_fb_ammo_tracked[p] && any_ammo_up &&
+        g_prev_crate_ctr == 1u && ctr == 5u) {
+        joyride_gta1_give_firebombs(p, 5);
+        if (MEM32(rec + 0x148u) == 0u) joyride_gta1_select_weapon((int)JOYRIDE_WPN_FIREBOMB);
+        joyride_toast("Crate: Firebombs (+5)");
+    }
+    g_prev_crate_ctr = ctr;
+    g_crate_ctr_inited = 1;
+
+    /* Enforce guest safety invariant: while Firebomb equipped, guest weapon stays 0 (Fists),
+     * unless a world pickup just increased a guest gun's ammo and auto-selected it. */
+    if (g_fb_ammo[p] == 0u) {
+        g_fb_equipped[p] = 0u;
+    } else if (g_fb_equipped[p]) {
+        uint32_t raw_wpn = MEM32(rec + 0x148u);
+        if (raw_wpn >= 1u && raw_wpn <= 4u && raised_slot == (int)raw_wpn) {
+            g_fb_equipped[p] = 0u;
+        } else {
+            if (raw_wpn != 0u) MEM32(rec + 0x148u) = 0u;
+            if (MEM32(rec + 0xA4u) == 2u) {
+                uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+                if (pid < 512u && MEM32(PED_POOL_BASE + pid * PED_STRIDE + 0x60u) != 0u)
+                    MEM32(PED_POOL_BASE + pid * PED_STRIDE + 0x60u) = 0u;
+            }
+        }
+    }
+
+    for (int w = 0; w < 4; w++) g_fb_prev_ammo[p][w] = cur_ammo[w];
+    g_fb_ammo_tracked[p] = 1;
+}
+
 /* ---- Per-step entry points (called from pad.c:joyride_pad_input) --------- */
 
 void joyride_gta1_plus_pre_step(uint32_t word) {
@@ -324,12 +595,16 @@ void joyride_gta1_plus_pre_step(uint32_t word) {
     int32_t section = (int32_t)MEM32(0x6B3E28u);
     if (section != g_last_section) {
         reset_health_state();
+        /* Only clear firebombs on mid-run chapter transitions (g_last_section >= 0);
+         * on first step from menus (g_last_section == -1), savegame.c:load() may have just restored them. */
+        if (g_last_section >= 0) reset_firebombs();
         g_last_section = section;
     }
     int p = active_player(-1);
     uint32_t rec = player_rec(p);
     step_hearts(p, rec);
     step_smash_props(section);
+    step_firebombs_pre(p, rec);
 }
 
 void joyride_gta1_plus_post_input(uint32_t word) {
@@ -355,5 +630,49 @@ void joyride_gta1_plus_post_input(uint32_t word) {
         if (word) MEM32(word) = wval & ~0x00100004u;
         joyride_pad_rumble(22000, 32000, 120);
         joyride_toast("Rolled out the flames!");
+    }
+
+    /* Firebomb throwing & guest fist-punch suppression when Firebomb is equipped on foot */
+    if (joyride_net_driveby() < 0 && ped && g_fb_equipped[p] && g_fb_ammo[p] > 0u) {
+        uint32_t cur_w = word ? MEM32(word) : 0u;
+        int fire_down = (MEM8(0x5134D8u) != 0u) || ((cur_w & 0x00200008u) != 0u);
+        if (word && (cur_w & 0x00200008u)) {
+            uint32_t a[2] = { 5u, word };
+            hle_call_guest(0x4333C0u, 2, a);
+            MEM32(word) &= ~0x00200008u;
+        }
+        MEM8(ped + 0x46u) = 0u;
+        uint64_t now = SDL_GetTicks();
+        uint32_t pst = MEM32(ped + 0x70u);
+        if (fire_down && !joyride_wheel_open() && pst != 0xCu && pst != 0x17u && pst != 7u &&
+            now >= g_fb_next_throw_ms[p]) {
+            float ox = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+            float oy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+            int oz = (int32_t)MEM32(ped + 0x98u) >> 16;
+            float ang = (float)(MEM16(ped + 0xA8u) & 0x3FFu) * (6.2831853f / 1024.0f);
+            float dx = sinf(ang), dy = cosf(ang);
+            float hit = joyride_gta1_firebomb_target(ox, oy, oz, ang, NULL);
+            int slot = -1;
+            for (int i = 0; i < MAX_FLYING_BOMBS; i++) {
+                if (!g_flying[i].active) { slot = i; break; }
+            }
+            if (slot >= 0) {
+                g_flying[slot].active = 1;
+                g_flying[slot].owner = p;
+                g_flying[slot].step = 0;
+                g_flying[slot].total_steps = 14;
+                g_flying[slot].sx = ox + dx * 14.0f;
+                g_flying[slot].sy = oy + dy * 14.0f;
+                g_flying[slot].tx = ox + dx * hit;
+                g_flying[slot].ty = oy + dy * hit;
+                g_flying[slot].z_16_16 = MEM32(ped + 0x98u);
+                if (!(joyride_cfg.gta1_cheats & 1u)) {
+                    if (g_fb_ammo[p] > 0u) g_fb_ammo[p]--;
+                    if (g_fb_ammo[p] == 0u) g_fb_equipped[p] = 0u;
+                }
+                g_fb_next_throw_ms[p] = now + 420u;
+                joyride_pad_rumble(16000, 28000, 70);
+            }
+        }
     }
 }

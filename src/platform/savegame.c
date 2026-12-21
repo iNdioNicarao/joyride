@@ -1179,6 +1179,15 @@ static int write_save(char *msg, size_t n, const char *what) {
                                                        fwrite(g_ccmd, 24, ncmd, f) == ncmd &&
                                                        fwrite(&g_nkick, 4, 1, f) == 1 &&
                                                        fwrite(g_ccmd + ncmd * 24u, 32, g_nkick, f) == g_nkick));
+    if (ok) {
+        uint8_t ext[8] = {
+            'J', 'R', 'F', 'B', 1,
+            joyride_gta1_firebomb_ammo(-1),
+            (uint8_t)(joyride_gta1_active_weapon(-1, NULL) == JOYRIDE_WPN_FIREBOMB ? 1 : 0),
+            0
+        };
+        if (fwrite(ext, 1, sizeof ext, f) != sizeof ext) ok = 0;
+    }
     if (f && fclose(f)) ok = 0;
     if (!ok || rename(tmp, path)) {
         snprintf(msg, n, "Save failed: %s", strerror(errno));
@@ -1458,6 +1467,7 @@ static void load(void) {
     for (uint32_t i = 0; i < sizeof s.digits; i++) MEM8(r + 0x10C + i) = s.digits[i];
     for (uint32_t i = 0; i < 4; i++) MEM8(r + 0x140 + i) = s.ammo[i];
     MEM32(r + 0x148) = s.weapon;
+    joyride_gta1_set_firebomb(-1, 0u, 0);
     int put = 0;
     /* mission progress only from a save that has all of it (version 4): the
      * counters and phones without the processes left the script waiting on
@@ -1501,6 +1511,11 @@ static void load(void) {
             procs = 1;
         }
         free(proc), free(cmds);
+    }
+    {
+        uint8_t ext[8];
+        if (fread(ext, 1, sizeof ext, f) == sizeof ext && !memcmp(ext, "JRFB", 4) && ext[4] == 1)
+            joyride_gta1_set_firebomb(-1, ext[5], ext[6]);
     }
     fclose(f);
     slog("loaded %s: %d points x%d, %d counters, %d phones taken, processes %s\n", path, s.score,
