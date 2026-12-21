@@ -51,6 +51,17 @@ extern uint32_t joyride_texclamp;      /* texfilter.c: the polygon drawn is a ti
 #define MAXQ 8192
 static joyride_quad g_q[MAXQ];
 static int g_nq, g_drawing;
+static int g_zlevel = 6, g_player_floor_L = 4;
+static uint32_t g_prev_bfbe0;
+
+void joyride_hw_step_zlevel(void) {
+    if (!g_drawing || joyride_game != 1) return;
+    uint32_t b = MEM32(0x5BFBE0u);
+    if (b != g_prev_bfbe0) {
+        g_prev_bfbe0 = b;
+        if (g_zlevel > 0) g_zlevel--;
+    }
+}
 
 uint32_t joyride_tex_page_slot(uint32_t page);
 uint32_t joyride_tex_pal_slot(uint32_t pal);
@@ -85,6 +96,20 @@ void joyride_hw_offset(float *x, float *y) { *x = g_ox, *y = g_oy; }
 
 void joyride_hw_begin(void) {
     g_nq = 0;
+    g_zlevel = 6;
+    g_prev_bfbe0 = (joyride_game == 1) ? MEM32(0x5BFBE0u) : 0;
+    g_player_floor_L = 4;
+    if (joyride_game == 1 && MEM8(0x502F34u) != 0) {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        int on_foot = MEM32(rec + 0xA4u) == 2u;
+        uint32_t id = MEM32(rec + 0xA8u) & 0xFFFFu;
+        int pz = on_foot ? ((int32_t)MEM32(0x7284E0u + id * 256u + 0x98u) >> 16)
+                         : ((int32_t)MEM32(0x4BE248u + id * 688u + 0x258u) >> 16);
+        int fl = (pz + 12) / 64;
+        if (fl < 1) fl = 1;
+        if (fl > 5) fl = 5;
+        g_player_floor_L = fl;
+    }
     joyride_smooth_offset(&g_ox, &g_oy);
     int was = g_was_drawing;
     g_drawing = joyride_hwrender && joyride_screen_hwrender() && MEM32(0x504CB8) == 32;
@@ -150,6 +175,8 @@ int joyride_hw_polygon(void) {
     uint32_t type = MEM16(p + 2), n = MEM16(p + 6), tex = MEM32(p + 8);
     if (n < 3 || n > 4) return 0;
     uint32_t mode = JOYRIDE_QUAD_KEYED | (type != 2 ? JOYRIDE_QUAD_BLEND : 0);
+    if (joyride_texclamp && !g_arrow && joyride_game == 1 && g_zlevel < g_player_floor_L)
+        mode |= JOYRIDE_QUAD_CUTAWAY_ROOF;
     joyride_quad *q = add(tex, mode);
     if (!q) return 0;
     for (uint32_t i = 0; i < 4; i++) {
@@ -179,6 +206,8 @@ int joyride_hw_polygon(void) {
 static joyride_quad *wall(uint32_t axis) {
     uint32_t c80 = MEM32(0x4B8C80);
     uint32_t mode = axis | ((c80 & 0x80) ? JOYRIDE_QUAD_KEYED : 0) | JOYRIDE_QUAD_TILE;
+    if (joyride_game == 1 && g_zlevel < g_player_floor_L)
+        mode |= (g_zlevel == g_player_floor_L - 1) ? JOYRIDE_QUAD_CUTAWAY_WALL : JOYRIDE_QUAD_CUTAWAY_ROOF;
     return add(MEM32(0x4B8C58), mode);
 }
 

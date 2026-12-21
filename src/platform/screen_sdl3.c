@@ -526,7 +526,7 @@ static int filter_init(void) {
                              .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
                              .color_blend_op = SDL_GPU_BLENDOP_ADD,
                              .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-                             .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO,
+                             .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
                              .alpha_blend_op = SDL_GPU_BLENDOP_ADD },
         };
         SDL_GPUGraphicsPipelineCreateInfo pq = {
@@ -875,7 +875,15 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
         SDL_BindGPUFragmentSamplers(rp, 0, b, 2);
         SDL_BindGPUFragmentStorageBuffers(rp, 0, &g_qbuf, 1);
         SDL_PushGPUVertexUniformData(cmd, 0, view, sizeof view);
+#ifdef __APPLE__
+        struct { float prm[4]; float cut0[4]; float cut1[4]; } hwu = {
+            { prm[0], prm[1], prm[2], prm[3] }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }
+        };
+        joyride_guidance_cutaway(w, h, hwu.cut0, hwu.cut1);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &hwu, sizeof hwu);
+#else
         SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
+#endif
         SDL_DrawGPUPrimitives(rp, 6, (Uint32)n, 0, 0);
     }
     SDL_BindGPUGraphicsPipeline(rp, g_comppipe);

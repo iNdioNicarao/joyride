@@ -82,10 +82,12 @@ extern uint32_t joyride_rows;              /* the renderer's row table (guest ad
 
 /* the hardware renderer (hwrender.c): the world's quads, drawn by the GPU */
 #define JOYRIDE_KEY 0xA5FF00FFu            /* the surface before the CPU draws (no game colour has A5 on top) */
-#define JOYRIDE_QUAD_VERTICAL 1u           /* spans run down, not across */
-#define JOYRIDE_QUAD_KEYED    2u           /* colour 0 is see-through */
-#define JOYRIDE_QUAD_BLEND    4u           /* 50/50 with what is below */
-#define JOYRIDE_QUAD_TILE     8u           /* a 64x64 world tile: filter within it */
+#define JOYRIDE_QUAD_VERTICAL     1u       /* spans run down, not across */
+#define JOYRIDE_QUAD_KEYED        2u       /* colour 0 is see-through */
+#define JOYRIDE_QUAD_BLEND        4u       /* 50/50 with what is below */
+#define JOYRIDE_QUAD_TILE         8u       /* a 64x64 world tile: filter within it */
+#define JOYRIDE_QUAD_CUTAWAY_ROOF 16u      /* elevated lid or upper-story wall: dissolves to glass inside cutaway lens */
+#define JOYRIDE_QUAD_CUTAWAY_WALL 32u      /* 1st-story wall above player's floor: semi-translucent inside cutaway lens */
 typedef struct {                           /* std430, as shaders/hwquad.vert reads it */
     float x[4], y[4];                      /* corners, game pixels */
     float u[4], v[4];                      /* page coordinates, texels */
@@ -93,6 +95,7 @@ typedef struct {                           /* std430, as shaders/hwquad.vert rea
 } joyride_quad;
 extern int joyride_hwrender;
 void joyride_hw_begin(void);
+void joyride_hw_step_zlevel(void);         /* advances Z-level tracker per 0x43B620 pass */
 int  joyride_hw_quads(const joyride_quad **q);   /* -1: not in use this frame */
 void joyride_hw_done(void);
 int  joyride_hw_active(void);                 /* this draw is the hardware renderer's */
@@ -209,6 +212,7 @@ int  joyride_guidance_brief_count(void);
 const char *joyride_guidance_brief(int idx);
 int  joyride_hud_overlay_active(int in_play);
 int  joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play);
+void joyride_guidance_cutaway(int w, int h, float cut0[4], float cut1[4]);
 float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad);
 float joyride_lockon_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float base_angle_rad, int snap_hold);
 void joyride_gta2_record_ped_sprite(uint32_t sp, uint32_t step);
@@ -234,6 +238,7 @@ int  joyride_pager_key(int sdl_scancode, int down, int repeat);
 
 /* frames between the game's steps (smooth.c) */
 extern int joyride_smooth;
+uint32_t joyride_smooth_steps(void);
 void joyride_smooth_wait(void);
 int  joyride_smooth_skip(void);               /* the presenter: leave this flip out */
 int  joyride_smooth_running(void);            /* drawing between steps now */
@@ -255,6 +260,12 @@ enum {
     JOYRIDE_FILTER_SHARP_HD = 2,
     JOYRIDE_FILTER_XBR = 3,
     JOYRIDE_FILTER_COUNT = 4
+};
+enum {
+    JOYRIDE_AUTOZOOM_STEADY = 0,
+    JOYRIDE_AUTOZOOM_CLASSIC = 1,
+    JOYRIDE_AUTOZOOM_SUBTLE = 2,
+    JOYRIDE_AUTOZOOM_COUNT = 3
 };
 #define JOYRIDE_EXIT_DESKTOP 42
 typedef struct {
@@ -302,6 +313,8 @@ const char *joyride_pitch_key(int mode);
 const char *joyride_pitch_label(int mode);
 const char *joyride_aimassist_key(int mode);
 const char *joyride_aimassist_label(int mode);
+const char *joyride_autozoom_key(int mode);
+const char *joyride_autozoom_label(int mode);
 void joyride_toast(const char *fmt, ...);
 int  joyride_toast_active(void);
 const char *joyride_toast_text(uint8_t *alpha_out);

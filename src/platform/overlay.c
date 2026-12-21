@@ -64,7 +64,7 @@ joyride_settings joyride_cfg = {
     .gta1_cheats = 0,
     .radar = 1,
     .guidance = 1,
-    .autozoom = 1,
+    .autozoom = JOYRIDE_AUTOZOOM_STEADY,
     .aimassist = 2,
     .mods = 1,
     .pitch = 2,
@@ -171,6 +171,26 @@ static int parse_aimassist(const char *val) {
     if (!strcmp(val, "2") || !strcmp(val, "lockon") || !strcmp(val, "smart") || !strcmp(val, "on")) return 2;
     int n = atoi(val);
     return n < 0 ? 0 : n > 2 ? 2 : n;
+}
+
+static const char *const k_autozoom_keys[JOYRIDE_AUTOZOOM_COUNT]   = { "steady", "classic", "subtle" };
+static const char *const k_autozoom_labels[JOYRIDE_AUTOZOOM_COUNT] = { "steady (no pump)", "classic (1997)", "subtle" };
+
+const char *joyride_autozoom_key(int mode) {
+    return (mode >= 0 && mode < JOYRIDE_AUTOZOOM_COUNT) ? k_autozoom_keys[mode] : "steady";
+}
+const char *joyride_autozoom_label(int mode) {
+    return (mode >= 0 && mode < JOYRIDE_AUTOZOOM_COUNT) ? k_autozoom_labels[mode] : "steady (no pump)";
+}
+static int parse_autozoom(const char *val) {
+    if (!val || !*val) return JOYRIDE_AUTOZOOM_STEADY;
+    /* Migrate legacy boolean autozoom=1/0/off seamlessly to steady (no pump) */
+    if (!strcmp(val, "steady") || !strcmp(val, "0") || !strcmp(val, "1") || !strcmp(val, "off"))
+        return JOYRIDE_AUTOZOOM_STEADY;
+    if (!strcmp(val, "classic")) return JOYRIDE_AUTOZOOM_CLASSIC;
+    if (!strcmp(val, "subtle") || !strcmp(val, "2") || !strcmp(val, "dynamic") || !strcmp(val, "on"))
+        return JOYRIDE_AUTOZOOM_SUBTLE;
+    return JOYRIDE_AUTOZOOM_STEADY;
 }
 
 static char g_toast_msg[128];
@@ -295,7 +315,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "rumble")) joyride_cfg.rumble = atoi(val) != 0;
         else if (!strcmp(key, "radar")) joyride_cfg.radar = parse_radar(val);
         else if (!strcmp(key, "guidance")) joyride_cfg.guidance = atoi(val) != 0;
-        else if (!strcmp(key, "autozoom")) joyride_cfg.autozoom = atoi(val) != 0;
+        else if (!strcmp(key, "autozoom")) joyride_cfg.autozoom = parse_autozoom(val);
         else if (!strcmp(key, "aimassist")) joyride_cfg.aimassist = parse_aimassist(val);
         else if (!strcmp(key, "combat_hud")) joyride_cfg.combat_hud = atoi(val) != 0;
         else if (!strcmp(key, "mods")) joyride_cfg.mods = atoi(val) != 0;
@@ -336,7 +356,7 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RUMBLE")) && *e) joyride_cfg.rumble = *e != '0';
     if ((e = getenv("JOYRIDE_RADAR")) && *e) joyride_cfg.radar = parse_radar(e);
     if ((e = getenv("JOYRIDE_GUIDANCE")) && *e) joyride_cfg.guidance = *e != '0';
-    if ((e = getenv("JOYRIDE_AUTOZOOM")) && *e) joyride_cfg.autozoom = *e != '0';
+    if ((e = getenv("JOYRIDE_AUTOZOOM")) && *e) joyride_cfg.autozoom = parse_autozoom(e);
     if ((e = getenv("JOYRIDE_AIMASSIST")) && *e) joyride_cfg.aimassist = parse_aimassist(e);
     if ((e = getenv("JOYRIDE_COMBAT_HUD")) && *e) joyride_cfg.combat_hud = *e != '0';
     if ((e = getenv("JOYRIDE_MODS")) && *e) joyride_cfg.mods = *e != '0';
@@ -386,7 +406,7 @@ void joyride_config_save(void) {
     fprintf(f, "rumble=%d\n", joyride_cfg.rumble);
     fprintf(f, "radar=%s\n", joyride_radar_key(joyride_cfg.radar));
     fprintf(f, "guidance=%d\n", joyride_cfg.guidance);
-    fprintf(f, "autozoom=%d\n", joyride_cfg.autozoom);
+    fprintf(f, "autozoom=%s\n", joyride_autozoom_key(joyride_cfg.autozoom));
     fprintf(f, "aimassist=%s\n", joyride_aimassist_key(joyride_cfg.aimassist));
     fprintf(f, "combat_hud=%d\n", joyride_cfg.combat_hud);
     fprintf(f, "mods=%d\n", joyride_cfg.mods);
@@ -722,7 +742,7 @@ static void change(int dir) {
         joyride_config_save();
         break;
     case ITEM_AUTOZOOM:
-        joyride_cfg.autozoom = !joyride_cfg.autozoom;
+        joyride_cfg.autozoom = (joyride_cfg.autozoom + dir + JOYRIDE_AUTOZOOM_COUNT) % JOYRIDE_AUTOZOOM_COUNT;
         joyride_config_save();
         break;
     case ITEM_AIMASSIST:
@@ -1083,8 +1103,8 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             snprintf(val, 64, "%s", joyride_cfg.lookahead ? "on" : "off");
             break;
         case ITEM_AUTOZOOM:
-            snprintf(label, 32, "Speed auto-zoom");
-            snprintf(val, 64, "%s", joyride_cfg.autozoom ? "on" : "off");
+            snprintf(label, 32, "Speed zoom");
+            snprintf(val, 64, "%s", joyride_autozoom_label(joyride_cfg.autozoom));
             break;
         case ITEM_AIMASSIST:
             snprintf(label, 32, "Aim assist");

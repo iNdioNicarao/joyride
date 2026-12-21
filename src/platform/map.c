@@ -888,14 +888,14 @@ static void ensure_city_geom(void) {
                     uint32_t bi = u16(c + 2 + 2 * k);
                     if ((size_t)bi * 8 + 8 > blk_size) continue;
                     const uint8_t *b = blks + bi * 8;
-                    int L = 5 - k; /* 0 = roof top, 5 = bottom */
+                    int L = empty + k; /* 0 = roof top, 5 = bottom (matches 0x00438AE0..0x00438AF6) */
                     if (L < 0 || L > 5) continue;
                     uint16_t tm = u16(b);
                     int btype = (tm >> 4) & 7;
                     if (b[7] != 0) lm |= (uint8_t)(1u << L);
                     if (btype == 2 || (tm & 0xFu) != 0) {
                         rd = 2;
-                        rz = (uint8_t)L;
+                        rz = (uint8_t)(L < 5 ? L + 1 : 5);
                     } else if (btype == 5 || (b[3] || b[4] || b[5] || b[6])) {
                         wm |= (uint8_t)(1u << L);
                     } else if (!rd && b[7] != 0 && (btype == 0 || btype == 1) && L >= 3) {
@@ -990,7 +990,7 @@ int joyride_map_nearest_safe_curb(int bx, int by, int *wx_out, int *wy_out, int 
                     if (wy_out) *wy_out = ny * 64 + 32;
                     if (wz_out) {
                         int L = g_road_z[ny][nx];
-                        *wz_out = joyride_game == 2 ? L : (L > 1 ? (L - 1) * 64 - 1 : 63);
+                        *wz_out = joyride_game == 2 ? L : (L >= 1 ? L * 64 - 1 : 63);
                     }
                     return 1;
                 }
@@ -1299,8 +1299,8 @@ int joyride_map_has_roof_above(int bx, int by, int player_z_px) {
             if (lm & (1u << z)) return 1;
         return 0;
     }
-    /* GTA1: street z ~= 255 -> L = 4; smaller L is higher. Any lid at L < player_L occludes player. */
-    int pl = (player_z_px + 32) / 64;
+    /* GTA1: street z ~= 255 -> floor L = 4; smaller L is higher. Any lid at L < pl occludes player. */
+    int pl = (player_z_px + 12) / 64;
     if (pl < 1) pl = 1;
     if (pl > 5) pl = 5;
     for (int L = 0; L < pl; L++)

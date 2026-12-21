@@ -177,6 +177,7 @@ static int g_cam_modified;
 static uint32_t g_cstamp = ~0u;
 static int g_chas;
 static double g_look_x, g_look_y;
+static double g_pitch_scale = 1.0;
 static float g_drawn_view[8];
 static int g_drawn_valid;
 
@@ -222,6 +223,24 @@ static void camera_apply(void) {
             if (fabs(g_look_x) < 0.25) g_look_x = 0.0;
             if (fabs(g_look_y) < 0.25) g_look_y = 0.0;
         }
+        /* Gentle oblique pitch easing when creeping/parking near south buildings */
+        double want_ps = 1.0;
+        if (joyride_game == 1 && joyride_cfg.pitch > 0 && driving && MEM8(0x502F34u) != 0) {
+            double sp = g_chas ? hypot((double)(g_ccur[1] - g_cprev[1]), (double)(g_ccur[2] - g_cprev[2])) : 0.0;
+            if (sp < 11.0) {
+                uint32_t cid = MEM32(v + 0xA8u) & 0xFFFFu;
+                uint32_t car = 0x4BE248u + cid * 688u;
+                int bx = ((int32_t)MEM32(car + 0x48u) >> 16) / 64;
+                int by = ((int32_t)MEM32(car + 0x5Cu) >> 16) / 64;
+                int pz = (int32_t)MEM32(car + 0x258u) >> 16;
+                if (joyride_map_has_roof_above(bx, by, pz) ||
+                    joyride_map_has_roof_above(bx, by + 1, pz) ||
+                    joyride_map_has_roof_above(bx, by + 2, pz))
+                    want_ps = 0.52;
+            }
+        }
+        g_pitch_scale += (want_ps - g_pitch_scale) * 0.08;
+        if (fabs(g_pitch_scale - want_ps) < 0.002) g_pitch_scale = want_ps;
     }
     memcpy(g_csave, now, sizeof now);
     g_vcy_save = (int32_t)MEM32(v + 0x04u);
@@ -229,9 +248,10 @@ static void camera_apply(void) {
     g_cam_modified = 0;
 
     int use_lerp = joyride_smooth && g_chas;
-    double pitch_wy = joyride_cfg.pitch == 2 ? 176.0 : (joyride_cfg.pitch == 1 ? 112.0 : 0.0);
+    double pitch_wy = (joyride_cfg.pitch == 2 ? 176.0 : (joyride_cfg.pitch == 1 ? 112.0 : 0.0)) * g_pitch_scale;
     double lx = joyride_cfg.lookahead ? g_look_x : 0.0;
     double ly = joyride_cfg.lookahead ? g_look_y : 0.0;
+    if (joyride_cfg.pitch > 0 && ly > 0.0) ly *= 0.42;
 
     double fx = use_lerp ? (g_cprev[1] + (double)(g_ccur[1] - g_cprev[1]) * g_t / 65536.0) : (double)now[1];
     double fy = use_lerp ? (g_cprev[2] + (double)(g_ccur[2] - g_cprev[2]) * g_t / 65536.0) : (double)now[2];

@@ -114,20 +114,63 @@ static void pan_gains(int vol, int pan, int *l, int *r) {
     *r = pan >= 64 ? v : v * pan / 64;
 }
 
-/* Identify GTA 1 / London looping positional alarm & payphone sample IDs from
- * the loaded LEVEL00X.SDT table (0x7709C8) and .RAW base (0x770FEC). */
+/* Identify GTA 1 / London looping positional alarm, pager, horn & payphone
+ * sample IDs from the loaded LEVEL00X.SDT table (0x7709C8) and .RAW base (0x770FEC). */
 static int gta1_loop_sid(const voice_t *v) {
     if (joyride_game != 1 || v->loops != 0 || !v->len) return -1;
     uint32_t base = MEM32(0x770FECu);
     if (base < 0x10000u || base >= 0x7F000000u || v->addr < base) return -1;
     uint32_t off = v->addr - base;
-    static const uint8_t k_ids[] = { 0x1Cu, 0x40u, 0x42u, 0x43u, 0x46u };
+    static const uint8_t k_ids[] = {
+        0x1Cu, 0x35u, 0x3Au, 0x3Bu, 0x3Cu, 0x3Du, 0x3Eu, 0x3Fu,
+        0x40u, 0x42u, 0x43u, 0x45u, 0x46u, 0x47u, 0x4Au, 0x4Bu
+    };
     for (size_t i = 0; i < sizeof k_ids; i++) {
         uint32_t s = k_ids[i];
         if (MEM32(0x7709C8u + s * 12u) == off && MEM32(0x7709CCu + s * 12u) == v->len)
             return (int)s;
     }
     return -1;
+}
+
+/* Signature of active state-5 (timed countdown) GTA 1 belt pager offers so
+ * sid=0x47 (0.471s double-beep) plays at most 2 soft alert beeps per offer and
+ * stays silent for the rest of the multi-minute countdown, even across voice eviction. */
+static uint32_t g_pager_sig;
+static uint32_t g_pager_loops;
+static uint64_t g_pager_quiet_ms;
+
+static uint32_t gta1_pager_state5_sig(void) {
+    if (joyride_game != 1) return 0;
+    uint32_t h = 2166136261u;
+    int found = 0;
+    for (uint32_t slot = 0; slot < 10u; slot++) {
+        uint32_t base = 0x77F280u + slot * 0x4E0u;
+        if (MEM32(base + 0x4D0u) == 5u) {
+            found = 1;
+            h ^= (slot + 1u);
+            h *= 16777619u;
+            for (uint32_t i = 0; i < 16u; i++) {
+                h ^= MEM8(base + i);
+                h *= 16777619u;
+            }
+        }
+    }
+    if (found) return h ? h : 2u;
+    return MEM8(0x4BDDF2u) != 0 ? 1u : 0u;
+}
+
+static inline int loop_muted(int sid, uint32_t seq, uint32_t pager_loops) {
+    switch (sid) {
+    case 0x47: return pager_loops >= 2u;
+    case 0x40: return seq >= 6u;
+    case 0x45: return seq >= 4u;
+    case 0x1C: return (seq & 3u) >= 2u;
+    case 0x46: return seq >= 12u || (seq % 12u) >= 6u;
+    case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F:
+        return seq >= 8u;
+    default: return 0;
+    }
 }
 
 static void mix_voice(voice_t *v, int32_t *out, int frames) {
@@ -140,23 +183,41 @@ static void mix_voice(voice_t *v, int32_t *out, int frames) {
     const uint8_t *pcm = (const uint8_t *)hle_ptr(v->addr);
     int sid = joyride_cfg.tame_alarms ? gta1_loop_sid(v) : -1;
     int eff_vol = v->volume;
-    if (sid == 0x1C) {
+    if (sid == 0x47) {
+        /* 0.471s timed belt pager countdown beep: 2 soft alerts per message, then silent */
+        eff_vol = g_pager_loops >= 2u ? 0 : eff_vol * 28 / 100;
+    } else if (sid == 0x1C) {
         /* Payphone ring: 0..25 over 4 blocks -> mute beyond 2 blocks (<=12), softer peak */
         eff_vol = eff_vol <= 12 ? 0 : (eff_vol - 12) * 15 / 13;
     } else if (sid == 0x40) {
-        /* Car burglar alarm shrill 18.7 kHz beep */
-        eff_vol = eff_vol * 45 / 100;
+        /* Car burglar alarm shrill 0.365s beep: mute distant, soften & cap loops */
+        eff_vol = eff_vol <= 20 ? 0 : eff_vol * 35 / 100;
+    } else if (sid == 0x45) {
+        /* Truck/bus/van 0.503s reversing alarm: mute distant AI trucks, soften & cap */
+        eff_vol = eff_vol <= 22 ? 0 : eff_vol * 38 / 100;
     } else if (sid == 0x46) {
-        /* World/building 22 kHz alarm bell: tighten radius to ~2.2 blocks & soften */
-        eff_vol = eff_vol <= 38 ? 0 : (eff_vol - 38) * 38 / 51;
+        /* World/building 22 kHz alarm bell: tighten radius, soften & cap total ringing */
+        eff_vol = eff_vol <= 38 ? 0 : (eff_vol - 38) * 35 / 51;
+    } else if (sid == 0x4A) {
+        /* 0.424s under-roof / tunnel radio static burst */
+        eff_vol = eff_vol * (v->loop_seq >= 2u ? 12 : 28) / 100;
+    } else if (sid == 0x4B) {
+        /* 0.614s armed car-bomb 2 kHz beep */
+        eff_vol = eff_vol <= 18 ? 0 : eff_vol * 42 / 100;
+    } else if (sid == 0x35) {
+        /* 0.295s damaged-engine metallic clatter loop */
+        eff_vol = eff_vol * 40 / 100;
+    } else if (sid >= 0x3A && sid <= 0x3F) {
+        /* Car horns: keep player's own horn (>=60) crisp, mute distant & soften AI traffic jam horns */
+        if (eff_vol <= 20) eff_vol = 0;
+        else if (eff_vol < 60) eff_vol = eff_vol * 50 / 100;
     } else if (sid == 0x42 || sid == 0x43) {
         /* Sirens / alarm wails: trim harsh 8-bit square-wave clipping edge */
-        eff_vol = eff_vol * 78 / 100;
+        eff_vol = eff_vol * 75 / 100;
     }
     int gl, gr;
     pan_gains(eff_vol, v->pan, &gl, &gr);
-    int pause_ring = (sid == 0x1C) ? ((v->loop_seq & 3u) >= 2u)
-                   : (sid == 0x46) ? ((v->loop_seq % 12u) >= 6u) : 0;
+    int pause_ring = sid >= 0 ? loop_muted(sid, v->loop_seq, g_pager_loops) : 0;
     for (int i = 0; i < frames; i++) {
         uint32_t fi = (uint32_t)(v->pos >> 32);
         uint32_t end = v->loop_end && v->loops != 1 && v->loop_end / frame_bytes < nframes ? v->loop_end / frame_bytes : nframes;
@@ -164,8 +225,8 @@ static void mix_voice(voice_t *v, int32_t *out, int frames) {
             if (v->loops == 1) { v->status = SMP_DONE; return; }
             if (v->loops > 1) v->loops--;
             v->loop_seq++;
-            if (sid == 0x1C) pause_ring = ((v->loop_seq & 3u) >= 2u);
-            else if (sid == 0x46) pause_ring = ((v->loop_seq % 12u) >= 6u);
+            if (sid == 0x47 && g_pager_loops < 1000u) g_pager_loops++;
+            if (sid >= 0) pause_ring = loop_muted(sid, v->loop_seq, g_pager_loops);
             uint32_t start = v->loop_start / frame_bytes < end ? v->loop_start / frame_bytes : 0;
             v->pos -= (uint64_t)(end - start) << 32;
             fi = (uint32_t)(v->pos >> 32);
@@ -308,6 +369,22 @@ static void mix_out(Uint8 *stream, int len) {
         int n = frames > 4096 ? 4096 : frames;
         memset(acc, 0, sizeof(int32_t) * 2 * (size_t)n);
         pthread_mutex_lock(&g_mix);
+        if (joyride_game == 1 && joyride_cfg.tame_alarms) {
+            uint32_t sig = gta1_pager_state5_sig();
+            uint64_t now = SDL_GetTicks();
+            if (!sig) {
+                if (g_pager_sig && now - g_pager_quiet_ms > 1200u) {
+                    g_pager_sig = 0;
+                    g_pager_loops = 0;
+                }
+            } else {
+                g_pager_quiet_ms = now;
+                if (sig != g_pager_sig) {
+                    g_pager_sig = sig;
+                    g_pager_loops = 0;
+                }
+            }
+        }
         for (int i = 0; i < MAX_SAMPLES; i++)
             if (g_voice[i].handle && g_voice[i].status == SMP_PLAYING) mix_voice(&g_voice[i], acc, n);
         for (int i = 0; i < MAX_STREAMS; i++)

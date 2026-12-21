@@ -387,27 +387,33 @@ void joyride_guidance_step(void) {
         }
     }
 
-    /* GTA 1 speed-adaptive auto-zoom */
+    /* GTA 1 speed-adaptive auto-zoom (stepped strictly once per guest game step) */
+    static uint32_t prev_step1;
     static uint32_t prev_car_id = 0xFFFFFFFFu;
     static float prev_cx1, prev_cy1;
     uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
-    int on_foot = MEM32(rec + 0xA4u) == 2;
-    if (on_foot) {
-        joyride_autozoom_step_speed(0.0f);
-        prev_car_id = 0xFFFFFFFFu;
-    } else {
-        uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
-        uint32_t car = 0x4BE248u + cid * 688u;
-        float cx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
-        float cy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
-        if (cid == prev_car_id) {
-            float dist = hypotf(cx - prev_cx1, cy - prev_cy1);
-            if (dist < 220.0f) {
-                float norm = (dist - 2.5f) / 15.0f;
-                joyride_autozoom_step_speed(norm);
+    uint32_t step1 = joyride_smooth_steps();
+    if (step1 != prev_step1) {
+        uint32_t dsteps = step1 - prev_step1;
+        prev_step1 = step1;
+        int on_foot = MEM32(rec + 0xA4u) == 2;
+        if (on_foot) {
+            joyride_autozoom_step_speed(0.0f);
+            prev_car_id = 0xFFFFFFFFu;
+        } else {
+            uint32_t cid = MEM32(rec + 0xA8u) & 0xFFFFu;
+            uint32_t car = 0x4BE248u + cid * 688u;
+            float cx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+            float cy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+            if (cid == prev_car_id && dsteps > 0 && dsteps <= 6) {
+                float dist = hypotf(cx - prev_cx1, cy - prev_cy1) / (float)dsteps;
+                if (dist < 180.0f) {
+                    float norm = (dist - 3.5f) / 22.0f;
+                    joyride_autozoom_step_speed(norm);
+                }
             }
+            prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
         }
-        prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
     }
     takedown_step_gta1(now);
     car_alarm_step_gta1(now);
@@ -863,6 +869,81 @@ static int project_objective(const float obj_uv[2], int w, int h, float *vx_out,
     return project_world(obj_uv[0] * 16384.0f, obj_uv[1] * 16384.0f, 0.0f, w, h, vx_out, vy_out);
 }
 
+/* Compute screen-space spotlight cutaway lenses (in game surface w x h pixels)
+ * for k_msl_hwquad_fs: cut0 follows the player & forward/reverse parking bumper;
+ * cut1 peels back roofs over nearby mission objectives / open garage bays. */
+void joyride_guidance_cutaway(int w, int h, float cut0[4], float cut1[4]) {
+    if (cut0) cut0[0] = cut0[1] = cut0[2] = cut0[3] = 0.0f;
+    if (cut1) cut1[0] = cut1[1] = cut1[2] = cut1[3] = 0.0f;
+    if (joyride_game != 1 || MEM8(0x502F34u) == 0 || w <= 0 || h <= 0) return;
+
+    float dv[8];
+    float block_px = 64.0f;
+    if (joyride_camera_drawn_view(dv) && dv[2] > 1.0f && dv[6] > 1.0f)
+        block_px = 64.0f * dv[7] / dv[6] * ((float)w / dv[2]);
+    if (block_px < 20.0f) block_px = 20.0f;
+    if (block_px > 420.0f) block_px = 420.0f;
+
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t id = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float wx, wy, heading;
+    int pz, spd_signed = 0;
+    if (on_foot) {
+        uint32_t ped = 0x7284E0u + id * 256u;
+        wx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        wy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        pz = (int32_t)MEM32(ped + 0x98u) >> 16;
+        heading = (float)(MEM16(ped + 0xA8u) & 0x3FFu) * (6.2831853f / 1024.0f);
+    } else {
+        uint32_t car = 0x4BE248u + id * 688u;
+        wx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        wy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+        pz = (int32_t)MEM32(car + 0x258u) >> 16;
+        heading = (float)(MEM16(car + 0x268u) & 0x3FFu) * (6.2831853f / 1024.0f);
+        spd_signed = (int16_t)MEM16(car + 0x10u);
+    }
+    float dir_sign = spd_signed < -1 ? -1.0f : 1.0f;
+    int abs_spd = spd_signed < 0 ? -spd_signed : spd_signed;
+    float lead = on_foot ? 10.0f : (abs_spd < 16 ? 26.0f : 16.0f);
+    float fx = sinf(heading) * dir_sign, fy = cosf(heading) * dir_sign;
+    float sx = 0, sy = 0;
+    if (cut0 && project_world(wx + fx * lead, wy + fy * lead, 0.0f, w, h, &sx, &sy)) {
+        int under = joyride_map_has_roof_above((int)(wx / 64.0f), (int)(wy / 64.0f), pz);
+        float slow_t = on_foot ? 0.6f : (20.0f - (float)abs_spd) / 16.0f;
+        if (slow_t < 0.0f) slow_t = 0.0f;
+        if (slow_t > 1.0f) slow_t = 1.0f;
+        if (under) slow_t = 1.0f;
+        cut0[0] = sx;
+        cut0[1] = sy;
+        cut0[2] = block_px * (0.85f + 0.55f * slow_t);
+        cut0[3] = block_px * (1.45f + 0.75f * slow_t);
+    }
+
+    if (cut1) {
+        float pl[2] = { wx / 16384.0f, wy / 16384.0f }, obj[8][2];
+        int n = joyride_map_dots(pl, obj, 8);
+        float best_d = 640.0f;
+        int best_i = -1;
+        for (int i = 0; i < n; i++) {
+            float owx = obj[i][0] * 16384.0f, owy = obj[i][1] * 16384.0f;
+            float d = hypotf(owx - wx, owy - wy);
+            if (d < best_d) { best_d = d; best_i = i; }
+        }
+        if (best_i >= 0) {
+            float osx = 0, osy = 0;
+            if (project_world(obj[best_i][0] * 16384.0f, obj[best_i][1] * 16384.0f, 0.0f, w, h, &osx, &osy) &&
+                osx > -2.0f * block_px && osx < (float)w + 2.0f * block_px &&
+                osy > -2.0f * block_px && osy < (float)h + 2.0f * block_px) {
+                cut1[0] = osx;
+                cut1[1] = osy;
+                cut1[2] = block_px * 1.15f;
+                cut1[3] = block_px * 1.90f;
+            }
+        }
+    }
+}
+
 static void draw_thick_line(SDL_Renderer *r, float x0, float y0, float x1, float y1) {
     SDL_RenderLine(r, x0, y0, x1, y1);
     SDL_RenderLine(r, x0 + 1.0f, y0, x1 + 1.0f, y1);
@@ -931,7 +1012,27 @@ static int player_is_under_roof(float *wx_out, float *wy_out, int *on_foot_out, 
             }
         }
     }
-    if (!joyride_map_has_roof_above((int)(wx / 64.0f), (int)(wy / 64.0f), pz)) return 0;
+    int bx = (int)(wx / 64.0f), by = (int)(wy / 64.0f);
+    int occluded = joyride_map_has_roof_above(bx, by, pz);
+    if (!occluded && !on_foot) {
+        uint32_t car = 0x4BE248u + id * 688u;
+        for (int k = 0; k < 4 && !occluded; k++) {
+            float cx = (float)(int32_t)MEM32(car + 0x38u + (uint32_t)k * 4u) / 65536.0f;
+            float cy = (float)(int32_t)MEM32(car + 0x4Cu + (uint32_t)k * 4u) / 65536.0f;
+            if (joyride_map_has_roof_above((int)(cx / 64.0f), (int)(cy / 64.0f), pz)) occluded = 1;
+        }
+        if (!occluded) {
+            int spd_signed = (int16_t)MEM16(car + 0x10u);
+            float ds = spd_signed < -1 ? -1.0f : 1.0f;
+            float pwx = wx + sinf(h) * ds * 48.0f, pwy = wy + cosf(h) * ds * 48.0f;
+            if (joyride_map_has_roof_above((int)(pwx / 64.0f), (int)(pwy / 64.0f), pz)) occluded = 1;
+        }
+    }
+    if (!occluded && joyride_cfg.pitch > 0) {
+        if (joyride_map_has_roof_above(bx, by + 1, pz) || joyride_map_is_solid_wall(bx, by + 1, pz))
+            occluded = 1;
+    }
+    if (!occluded) return 0;
     if (wx_out) *wx_out = wx;
     if (wy_out) *wy_out = wy;
     if (on_foot_out) *on_foot_out = on_foot;
@@ -1034,6 +1135,36 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
         uint8_t bb = (uint8_t)(30 + (int)(55.0f * boost));
 
         if (vx >= 22.0f && vx <= (float)w - 22.0f && vy >= 22.0f && vy <= (float)h - 22.0f) {
+            /* Ground-level parking bay guide box for nearby covered / garage objectives */
+            if (joyride_game == 1 && dist_m < 45.0f) {
+                float owx = obj[i][0] * 16384.0f, owy = obj[i][1] * 16384.0f;
+                int obx = (int)(owx / 64.0f), oby = (int)(owy / 64.0f);
+                if (joyride_map_has_roof_above(obx, oby, 255) ||
+                    (joyride_cfg.pitch > 0 && joyride_map_has_roof_above(obx, oby + 1, 255))) {
+                    float bx0[4], by0[4];
+                    const float d = 26.0f;
+                    if (project_world(owx - d, owy - d, 0.0f, w, h, &bx0[0], &by0[0]) &&
+                        project_world(owx + d, owy - d, 0.0f, w, h, &bx0[1], &by0[1]) &&
+                        project_world(owx + d, owy + d, 0.0f, w, h, &bx0[2], &by0[2]) &&
+                        project_world(owx - d, owy + d, 0.0f, w, h, &bx0[3], &by0[3])) {
+                        SDL_Vertex btri1[3] = {
+                            { { bx0[0], by0[0] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                            { { bx0[1], by0[1] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                            { { bx0[2], by0[2] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                        };
+                        SDL_Vertex btri2[3] = {
+                            { { bx0[0], by0[0] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                            { { bx0[2], by0[2] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                            { { bx0[3], by0[3] }, { 0.15f, 0.95f, 0.55f, 0.20f }, { 0, 0 } },
+                        };
+                        SDL_RenderGeometry(r, NULL, btri1, 3, NULL, 0);
+                        SDL_RenderGeometry(r, NULL, btri2, 3, NULL, 0);
+                        SDL_SetRenderDrawColor(r, 70, 255, 165, 235);
+                        for (int k = 0; k < 4; k++)
+                            draw_thick_line(r, bx0[k], by0[k], bx0[(k + 1) & 3], by0[(k + 1) & 3]);
+                    }
+                }
+            }
             /* On-screen pulsing corner-bracket reticle + bouncing downward chevron + distance pill */
             float rad = 11.0f + pulse * (3.0f + boost * 3.0f);
             float arm = 5.5f;

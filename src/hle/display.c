@@ -136,19 +136,71 @@ void joyride_camera_zoom_reset(void) {
     joyride_toast("Zoom: 100%% (default)");
 }
 
+static float g_steady_z_above = 192.0f;
+static float g_car_base_z = 192.0f;
+static int g_steady_init;
+static uint32_t g_steady_car = 0xFFFFFFFFu;
+
+static int gta1_player_z_px(int *on_foot_out, uint32_t *id_out) {
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t id = MEM32(rec + 0xA8u) & 0xFFFFu;
+    int pz = on_foot ? ((int32_t)MEM32(0x7284E0u + id * 256u + 0x98u) >> 16)
+                     : ((int32_t)MEM32(0x4BE248u + id * 688u + 0x258u) >> 16);
+    if (pz < 0) pz = 0;
+    if (pz > 384) pz = 384;
+    if (on_foot_out) *on_foot_out = on_foot;
+    if (id_out) *id_out = id;
+    return pz;
+}
+
 void joyride_autozoom_step_speed(float speed_norm) {
     if (speed_norm < 0.0f) speed_norm = 0.0f;
     if (speed_norm > 1.0f) speed_norm = 1.0f;
-    float target = joyride_cfg.autozoom ? (1.0f - 0.34f * speed_norm) : 1.0f;
-    float alpha = target < g_autozoom ? 0.08f : 0.035f;        /* zoom out quickly at speed, ease back gently */
+    float target = (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_SUBTLE) ? (1.0f - 0.14f * speed_norm) : 1.0f;
+    float alpha = target < g_autozoom ? 0.045f : 0.018f;      /* gentle pull-back, ultra-steady hold */
     g_autozoom += (target - g_autozoom) * alpha;
     if (fabsf(g_autozoom - target) < 0.002f) g_autozoom = target;
 }
 
-float joyride_autozoom_factor(void) { return joyride_cfg.autozoom ? g_autozoom : 1.0f; }
+float joyride_autozoom_factor(void) {
+    return (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_SUBTLE) ? g_autozoom : 1.0f;
+}
 
 uint32_t joyride_view_scale(uint32_t view_h, uint32_t zoom, uint32_t scale) {
     (void)scale;
+    if (joyride_game == 1 && MEM8(0x502F34u) != 0) {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        float cz = (float)(int32_t)MEM32(rec + 0x18u);
+        int on_foot = 0;
+        uint32_t id = 0;
+        int pz = gta1_player_z_px(&on_foot, &id);
+        float z_above = cz - ((float)pz - 255.0f);
+        if (!g_steady_init || fabsf(z_above - g_steady_z_above) > 260.0f) {
+            g_steady_z_above = z_above;
+            g_car_base_z = 192.0f;
+            g_steady_init = 1;
+        }
+        if (on_foot) {
+            g_steady_z_above += (z_above - g_steady_z_above) * 0.14f;
+            g_steady_car = 0xFFFFFFFFu;
+        } else {
+            int spd = abs((int16_t)MEM16(0x4BE248u + id * 688u + 0x10u));
+            if (id != g_steady_car) {
+                g_steady_car = id;
+                if (spd <= 12 && z_above >= 120.0f && z_above <= 260.0f) g_car_base_z = z_above;
+            } else if (spd <= 10 && z_above >= 120.0f && z_above <= 260.0f) {
+                g_car_base_z += (z_above - g_car_base_z) * 0.08f;
+            }
+            float exc = z_above - g_car_base_z;
+            if (exc > 0.0f) exc = fminf(exc * 0.25f, 72.0f);
+            float want_z = g_car_base_z + exc;
+            float a = (want_z > g_steady_z_above) ? 0.045f : 0.018f;
+            g_steady_z_above += (want_z - g_steady_z_above) * a;
+        }
+    } else {
+        g_steady_init = 0;
+    }
     float want = k_zoom[g_zoom_i] * joyride_autozoom_factor();
     if (want < 0.45f) want = 0.45f;
     g_zoom += (want - g_zoom) * 0.3f;                  /* about a third of a second */
@@ -166,8 +218,14 @@ uint32_t joyride_view_scale(uint32_t view_h, uint32_t zoom, uint32_t scale) {
  * soon be under the roofs (it is only ~80 above them), so zooming in narrows
  * the view instead (joyride_view_scale). */
 uint32_t joyride_zoom_height(uint32_t z) {
-    if (g_zoom >= 1.0f) return z;                      /* closer: the camera can't go below the roofs */
-    return (uint32_t)(int32_t)lrintf(((float)(int32_t)z + 320.0f) / g_zoom - 320.0f);
+    joyride_hw_step_zlevel();
+    float zf = (float)(int32_t)z;
+    if (joyride_game == 1 && joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_STEADY && g_steady_init && MEM8(0x502F34u) != 0) {
+        int pz = gta1_player_z_px(NULL, NULL);
+        zf = g_steady_z_above + ((float)pz - 255.0f);
+    }
+    if (g_zoom >= 1.0f) return (uint32_t)(int32_t)lrintf(zf);  /* closer: the camera can't go below the roofs */
+    return (uint32_t)(int32_t)lrintf((zf + 320.0f) / g_zoom - 320.0f);
 }
 
 /* 0x43B7E0, at 0x43B877: a level's count of blocks across and down
