@@ -232,6 +232,10 @@ def process(path: str, gta1: bool = True, wraps=()) -> int:
                 indent = line[:len(line) - len(line.lstrip())]
                 out.append(f"{indent}RECOMP_BACKEDGE();\n")
                 added += 1
+        if gta1 and ("/* 0x0046B2F7: je 0x46b4bd */" in line or "/* 0x0046BDA2: je 0x46c3f7 */" in line):
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(f"{indent}{{ extern int joyride_trams_enabled(void); if (joyride_trams_enabled()) _flag_b = 0xFF000000u; }}\n")
+            hooked += 1
         out.append(line)
         a = ADDR.search(line)
         if gta1 and a and int(a.group(1), 16) in TEXAFTER and line.lstrip().startswith(("SET_HI8", "SET_LO8(eax, MEM8(0x503224))", "SET_LO8(eax, MEM8(0x502F34))", "RECOMP_CALL(sub_00430B20)", "RECOMP_CALL(sub_004749C0)", "RECOMP_CALL(sub_0047BC00)", "PUSH32(esp, 0x00784770u)", "PUSH32(esp, 0x00784658u)", "RECOMP_CALL(sub_004067C0)", "ebp = MEM32(ecx);", "RECOMP_CALL(sub_00430D40)",

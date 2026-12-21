@@ -82,6 +82,9 @@ joyride_settings joyride_cfg = {
     .combat_hud = 1,
     .forgiving = 1,
     .tame_alarms = 1,
+    .hearts = 1,
+    .smash_props = 1,
+    .trams = 1,
 };
 static char g_path[4096];
 
@@ -486,6 +489,9 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "takedowns")) joyride_cfg.takedowns = atoi(val) != 0;
         else if (!strcmp(key, "audio_cues")) joyride_cfg.audio_cues = atoi(val) != 0;
         else if (!strcmp(key, "tame_alarms")) joyride_cfg.tame_alarms = atoi(val) != 0;
+        else if (!strcmp(key, "hearts")) joyride_cfg.hearts = atoi(val) != 0;
+        else if (!strcmp(key, "smash_props")) joyride_cfg.smash_props = atoi(val) != 0;
+        else if (!strcmp(key, "trams")) joyride_cfg.trams = atoi(val) != 0;
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -546,6 +552,9 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_TAKEDOWNS")) && *e) joyride_cfg.takedowns = *e != '0';
     if ((e = getenv("JOYRIDE_AUDIO_CUES")) && *e) joyride_cfg.audio_cues = *e != '0';
     if ((e = getenv("JOYRIDE_TAME_ALARMS")) && *e) joyride_cfg.tame_alarms = *e != '0';
+    if ((e = getenv("JOYRIDE_HEARTS")) && *e) joyride_cfg.hearts = *e != '0' && strcmp(e, "off") != 0;
+    if ((e = getenv("JOYRIDE_SMASH_PROPS")) && *e) joyride_cfg.smash_props = *e != '0' && strcmp(e, "off") != 0;
+    if ((e = getenv("JOYRIDE_TRAMS")) && *e) joyride_cfg.trams = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -600,6 +609,9 @@ void joyride_config_save(void) {
     fprintf(f, "takedowns=%d\n", joyride_cfg.takedowns);
     fprintf(f, "audio_cues=%d\n", joyride_cfg.audio_cues);
     fprintf(f, "tame_alarms=%d\n", joyride_cfg.tame_alarms);
+    fprintf(f, "hearts=%d\n", joyride_cfg.hearts);
+    fprintf(f, "smash_props=%d\n", joyride_cfg.smash_props);
+    fprintf(f, "trams=%d\n", joyride_cfg.trams);
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
@@ -619,7 +631,7 @@ void joyride_config_save(void) {
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
-       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING,
+       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TRAMS,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
        ITEM_RESUME, ITEM_QUIT_LAUNCHER, ITEM_EXIT_OS, ITEM_COUNT };
@@ -658,7 +670,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -857,6 +869,18 @@ static void change(int dir) {
         break;
     case ITEM_FORGIVING:
         joyride_cfg.forgiving = !joyride_cfg.forgiving;
+        joyride_config_save();
+        break;
+    case ITEM_HEARTS:
+        joyride_cfg.hearts = !joyride_cfg.hearts;
+        joyride_config_save();
+        break;
+    case ITEM_SMASH_PROPS:
+        joyride_cfg.smash_props = !joyride_cfg.smash_props;
+        joyride_config_save();
+        break;
+    case ITEM_TRAMS:
+        joyride_cfg.trams = !joyride_cfg.trams;
         joyride_config_save();
         break;
     case ITEM_CONTROLS:
@@ -1345,6 +1369,21 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_FORGIVING:
             snprintf(label, 32, "Forgiving busts");
             snprintf(val, 64, "%s", joyride_cfg.forgiving ? "on (keep gear/mult)" : "off (classic wipe)");
+            break;
+        case ITEM_HEARTS:
+            snprintf(label, 32, "5-heart health");
+            if (joyride_net_driveby() >= 0) snprintf(val, 64, "off (online)");
+            else snprintf(val, 64, "%s", joyride_cfg.hearts ? "on (5 hearts + roll)" : "off (1-hit lethal)");
+            break;
+        case ITEM_SMASH_PROPS:
+            snprintf(label, 32, "Breakable poles");
+            if (joyride_net_driveby() >= 0) snprintf(val, 64, "off (online)");
+            else snprintf(val, 64, "%s", joyride_cfg.smash_props ? "on (GTA 2 style)" : "off (1997 brick)");
+            break;
+        case ITEM_TRAMS:
+            snprintf(label, 32, "San Andreas trams");
+            if (joyride_net_driveby() >= 0) snprintf(val, 64, "off (online)");
+            else snprintf(val, 64, "%s", joyride_cfg.trams ? "on (restored)" : "off (cut)");
             break;
         case ITEM_CAR_SWAP:
             snprintf(label, 32, "Cycle vehicle");

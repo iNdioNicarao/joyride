@@ -210,7 +210,8 @@ add_library(joyride_runtime STATIC
     src/platform/backdrop.c
     src/platform/driveby.c
     src/platform/savegame.c
-    src/platform/guidance.c)
+    src/platform/guidance.c
+    src/platform/gta1_plus.c)
 target_include_directories(joyride_runtime PRIVATE src/hle src/platform)
 if(APPLE)
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_GPU_FILTER)

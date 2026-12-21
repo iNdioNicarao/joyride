@@ -1548,7 +1548,10 @@ static void present(int flip) {
     unsigned seq = 0;
     if (!hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq) &&
         !hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
-    if (bpp != 32 && joyride_game == 1) joyride_savegame_menus();   /* the game's menus (16 bits): a level starts afresh */
+    if (bpp != 32 && joyride_game == 1) {
+        joyride_savegame_menus();   /* the game's menus (16 bits): a level starts afresh */
+        joyride_gta1_plus_menus();
+    }
     if (flip && joyride_smooth_skip()) {                 /* smooth.c draws this moment itself */
         if (joyride_hw_active() && bpp == 32) hw_scan(px, w, h, pitch, NULL);   /* what to clear next */
         return;

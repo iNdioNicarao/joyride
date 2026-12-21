@@ -528,7 +528,7 @@ void joyride_guidance_step(void) {
                             MEM8(rec + 0x140u + (uint32_t)w) = fg_ammo[w];
                     }
                     if (fg_wpn <= 4u) MEM32(rec + 0x148u) = fg_wpn;
-                    if (MEM16(rec + 0x190u) < 1u) MEM16(rec + 0x190u) = 1u;
+                    if (joyride_gta1_real_armor(-1) < 1u) joyride_gta1_set_real_armor(-1, 1u);
                     joyride_toast("Hospital release: gear kept, mult x%u", (unsigned)MEM32(rec + 0xE0u));
                 } else {
                     for (int w = 0; w < 4; w++) {
@@ -544,13 +544,13 @@ void joyride_guidance_step(void) {
             fg_mult = MEM32(rec + 0xE0u);
             for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
             fg_wpn = MEM32(rec + 0x148u);
-            fg_armor = MEM16(rec + 0x190u);
+            fg_armor = joyride_gta1_real_armor(-1);
             fg_have = 1;
         } else {
             fg_mult = MEM32(rec + 0xE0u);
             for (int w = 0; w < 4; w++) fg_ammo[w] = MEM8(rec + 0x140u + (uint32_t)w);
             fg_wpn = MEM32(rec + 0x148u);
-            fg_armor = MEM16(rec + 0x190u);
+            fg_armor = joyride_gta1_real_armor(-1);
             fg_have = 1;
         }
         (void)fg_armor;
@@ -1650,6 +1650,36 @@ static const char *gta2_weapon_name(int s) {
     }
 }
 
+static void draw_pixel_heart(SDL_Renderer *r, float x, float y, int state, int flash) {
+    /* 9x8 crisp pixel-art heart: state 0=empty, 1=half, 2=full */
+    static const uint16_t k_mask[8] = {
+        0x0C6u, /* .##...##. */
+        0x1FFu, /* ######### */
+        0x1FFu, /* ######### */
+        0x1FFu, /* ######### */
+        0x0FEu, /* .#######. */
+        0x07Cu, /* ..#####.. */
+        0x038u, /* ...###... */
+        0x010u, /* ....#.... */
+    };
+    for (int row = 0; row < 8; row++) {
+        uint16_t bits = k_mask[row];
+        for (int col = 0; col < 9; col++) {
+            if (!((bits >> (8 - col)) & 1u)) continue;
+            int filled = (state >= 2) || (state == 1 && col <= 4);
+            if (filled) {
+                if (flash) SDL_SetRenderDrawColor(r, 255, 245, 190, 255);
+                else if (row == 1 && (col == 2 || col == 6)) SDL_SetRenderDrawColor(r, 255, 180, 190, 255);
+                else SDL_SetRenderDrawColor(r, 238, 42, 64, 252);
+            } else {
+                SDL_SetRenderDrawColor(r, 46, 36, 48, 215);
+            }
+            SDL_FRect px = { x + (float)col, y + (float)row, 1.0f, 1.0f };
+            SDL_RenderFillRect(r, &px);
+        }
+    }
+}
+
 static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
     if (!joyride_cfg.combat_hud) return;
     uint64_t now = SDL_GetTicks();
@@ -1738,7 +1768,7 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
     uint32_t wpn = MEM32(rec + 0x148u);
     if (wpn > 4u) wpn = 0u;
     uint8_t ammo = wpn >= 1u ? MEM8(rec + 0x13Fu + wpn) : 0u;
-    uint16_t armor = MEM16(rec + 0x190u);
+    uint16_t armor = joyride_gta1_real_armor(-1);
     if (armor > 3u) armor = 3u;
 
     int is_tank = 0;
@@ -1827,24 +1857,37 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
         }
     }
 
-    /* Persistent Tactical Weapon / Ammo / Armor Pill (Bottom-Right) */
+    /* Persistent Tactical Weapon / Ammo / Hearts / Armor Pill (Bottom-Right) */
+    int show_hearts = (joyride_cfg.hearts && joyride_net_driveby() < 0);
+    int h_flash = 0, h_burning = 0;
+    int h_tenths = show_hearts ? joyride_gta1_hearts_tenth(-1, &h_flash, &h_burning) : 10;
     char wbuf[36];
     if (wpn == 0u) snprintf(wbuf, sizeof wbuf, "FISTS");
     else snprintf(wbuf, sizeof wbuf, "%s %02u", gta1_weapon_name(wpn), ammo);
     float text_w = (float)((int)strlen(wbuf) * 8);
+    float hearts_w = show_hearts ? 58.0f : 0.0f;
     float armor_w = 34.0f;
-    float pw = text_w + armor_w + 22.0f;
+    float pw = text_w + hearts_w + armor_w + 22.0f;
     float ph = 18.0f;
     float bx = (float)w - pw - 8.0f;
     float by = (float)h - ph - ((MEM8(0x784740u) != 0 || MEM8(0x77E7A4u) != 0) ? 28.0f : 8.0f);
     SDL_FRect box = { bx, by, pw, ph };
-    SDL_SetRenderDrawColor(r, 12, 14, 22, 222);
+    SDL_SetRenderDrawColor(r, h_flash ? 58 : 12, 14, 22, 222);
     SDL_RenderFillRect(r, &box);
-    SDL_SetRenderDrawColor(r, armor > 0u ? 75 : 235, armor > 0u ? 205 : 195, armor > 0u ? 255 : 45, 235);
+    SDL_SetRenderDrawColor(r, h_flash ? 255 : (armor > 0u ? 75 : 235), h_flash ? 70 : (armor > 0u ? 205 : 195), h_flash ? 70 : (armor > 0u ? 255 : 45), 235);
     SDL_RenderRect(r, &box);
     SDL_SetRenderDrawColor(r, 248, 248, 250, 255);
     SDL_RenderDebugText(r, bx + 7.0f, by + 5.0f, wbuf);
-    float ax0 = bx + text_w + 15.0f;
+    float cur_x = bx + text_w + 15.0f;
+    if (show_hearts) {
+        for (int k = 0; k < 5; k++) {
+            int rem = h_tenths - k * 2;
+            int st = rem >= 2 ? 2 : (rem == 1 ? 1 : 0);
+            draw_pixel_heart(r, cur_x + (float)k * 11.0f, by + 5.0f, st, h_flash);
+        }
+        cur_x += hearts_w;
+    }
+    float ax0 = cur_x;
     for (int k = 0; k < 3; k++) {
         SDL_FRect pip = { ax0 + (float)k * 10.0f, by + 4.0f, 8.0f, 10.0f };
         if (k < (int)armor) {
@@ -1858,6 +1901,21 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
             SDL_SetRenderDrawColor(r, 120, 70, 70, 210);
             SDL_RenderRect(r, &pip);
         }
+    }
+    if (show_hearts && h_burning && on_foot) {
+        int bflash = (int)((now / 120u) & 1u);
+        const char *bmsg = joyride_pad_connected() ? "ON FIRE! [CROSS] ROLL!" : "ON FIRE! [SPACE] ROLL!";
+        float px_s = (float)w * 0.5f, py_s = by - 20.0f;
+        uint32_t ped = 0x7284E0u + pid * 256u;
+        float pwx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        float pwy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        float psx, psy;
+        if (project_world(pwx, pwy, 0.0f, w, h, &psx, &psy) &&
+            psx > 96.0f && psx < (float)w - 96.0f && psy > 34.0f && psy < (float)h - 34.0f) {
+            px_s = psx;
+            py_s = psy - 22.0f;
+        }
+        draw_pill(r, px_s, py_s, bmsg, 255, bflash ? 70 : 190, 30, 250);
     }
 
     /* Live Vehicle Integrity / Damage Gauge + Critical Smoke Warning while driving */

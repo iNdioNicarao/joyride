@@ -241,6 +241,15 @@ int  joyride_mods_radio_dirs(char out_dirs[2][1024]);
 /* mission guidance, briefing log, soft aim-assist & on-screen keyboard (guidance.c) */
 void joyride_guidance_step(void);
 void joyride_guidance_recall(void);
+
+/* GTA1Plus gameplay modernizations & restorations (src/platform/gta1_plus.c) */
+int      joyride_trams_enabled(void);
+void     joyride_gta1_plus_menus(void);
+void     joyride_gta1_plus_pre_step(uint32_t word);
+void     joyride_gta1_plus_post_input(uint32_t word);
+uint16_t joyride_gta1_real_armor(int p);           /* p < 0: active player */
+void     joyride_gta1_set_real_armor(int p, uint16_t armor);
+int      joyride_gta1_hearts_tenth(int p, int *flash_out, int *burning_out); /* 0..10 half-hearts (10 = 5 full hearts) */
 int  joyride_brief_card_active(void);
 int  joyride_brief_dismiss(void);
 float joyride_guidance_pulse_boost(void);
@@ -352,6 +361,9 @@ typedef struct {
     int combat_hud;         /* laser sight, rocket blast ring, ammo/armor HUD & L1 weapon wheel */
     int forgiving;          /* softened Busted/Wasted weapon & multiplier penalties (GTA1/London) */
     int tame_alarms;        /* shorten & soften shrill GTA1 car alarms & payphone rings */
+    int hearts;             /* 5-heart on-foot health buffer + Stop, Drop & Roll fire extinguish (GTA1/London) */
+    int smash_props;        /* drive-through thin street furniture: poles/signs/hydrants (GTA1/London) */
+    int trams;              /* restore DMA Design's cut San Andreas streetcars/trams (GTA1) */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */

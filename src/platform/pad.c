@@ -666,12 +666,16 @@ void joyride_pad_input(uint32_t word) {
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
     joyride_gta1_cheats_apply(1);                           /* live cheats (debug.c), keyboard or pad */
+    joyride_gta1_plus_pre_step(word);                       /* 5-heart buffer, breakable props (gta1_plus.c) */
     joyride_guidance_step();
     pad_t p;
     read_pad(&p);
     g_share_car = 0;                                        /* set again below while driving */
     g_last_pad = p;
-    if (!p.present) { prev = 0; r3_down_ms = share_down_ms = 0; return; }
+    if (!p.present) {
+        joyride_gta1_plus_post_input(word);
+        prev = 0; r3_down_ms = share_down_ms = 0; return;
+    }
     if (joyride_quit_asking()) {                            /* the game's "Ya want out?": A Enter, B Esc */
         uint32_t pr = p.buttons & ~prev, rl = prev & ~p.buttons;
         if (pr & BTN(SDL_GAMEPAD_BUTTON_SOUTH)) joyride_screen_key(SDL_SCANCODE_RETURN, 1);
@@ -841,6 +845,7 @@ void joyride_pad_input(uint32_t word) {
     /* L4 / L5 (the left back buttons): debugging (debug.c): a report; all weapons and the next vehicle */
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1)) joyride_debug_report();
     if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2)) joyride_debug_give();
+    joyride_gta1_plus_post_input(word);
     prev = p.buttons;
 }
 
