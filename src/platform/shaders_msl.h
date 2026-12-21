@@ -661,6 +661,79 @@ static const char k_msl_d3d_fs[] =
 "}\n";
 
 /*
+ * Native Apple Metal GTA 2-Style Dynamic City Lighting Pass (Dusk & Night).
+ *
+ * Runs AFTER 3D world quads (g_hwpipe -> g_world_raw) and BEFORE native CPU HUD
+ * composite (g_comppipe -> g_world), radar, beacons, and overlays so all UI
+ * remains 100% crisp and un-dimmed.
+ */
+static const char k_msl_lighting_fs[] =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct FSIn { float4 pos [[position]]; };\n"
+"struct WorldLight {\n"
+"    float4 pos_rad;   // u, v (0..1), radius_uv_x, aspect\n"
+"    float4 col_int;   // r, g, b, intensity\n"
+"    float4 dir_cone;  // dir_x, dir_y (unit pixel dir), cos_outer, cos_inner (-2 = radial)\n"
+"};\n"
+"static_assert(sizeof(WorldLight) == 48, \"WorldLight struct mismatch\");\n"
+"struct LightUBO {\n"
+"    float4 ambient;   // amb_r, amb_g, amb_b, mode (1=dusk, 2=night)\n"
+"    float4 meta;      // n_lights, emissive_keep, aspect, time_s\n"
+"    WorldLight lights[28];\n"
+"};\n"
+"static_assert(sizeof(LightUBO) == 1376, \"LightUBO struct mismatch\");\n"
+"fragment float4 main0(FSIn in [[stage_in]],\n"
+"                      texture2d<float> world_raw [[texture(0)]],\n"
+"                      constant LightUBO &u [[buffer(0)]]) {\n"
+"    uint w = world_raw.get_width();\n"
+"    uint h = world_raw.get_height();\n"
+"    uint2 at = min(uint2(in.pos.xy), uint2(w - 1u, h - 1u));\n"
+"    float3 base = world_raw.read(at, 0).rgb;\n"
+"    float2 uv = in.pos.xy / float2(float(w), float(h));\n"
+"    float aspect = max(u.meta.z, 0.5f);\n"
+"    float luma = dot(base, float3(0.299f, 0.587f, 0.114f));\n"
+"    float max_c = max(base.r, max(base.g, base.b));\n"
+"    float min_c = min(base.r, min(base.g, base.b));\n"
+"    float sat = (max_c > 1e-4f) ? ((max_c - min_c) / max_c) : 0.0f;\n"
+"    // Preserve bright self-emissive texels (incandescent explosion cores, fire, neon signs)\n"
+"    float emissive = max(smoothstep(0.74f, 0.96f, max_c) * sat, smoothstep(0.84f, 0.98f, luma)) * u.meta.y;\n"
+"    float3 amb = mix(u.ambient.rgb, float3(1.0f), emissive * 0.92f);\n"
+"    // Subtle warm sunset glow across the top/edges in Dusk mode\n"
+"    if (u.ambient.w < 1.5f) {\n"
+"        float horizon = smoothstep(0.85f, 0.0f, uv.y);\n"
+"        amb += float3(0.14f, 0.06f, 0.01f) * horizon;\n"
+"    }\n"
+"    float3 acc = float3(0.0f);\n"
+"    int n = min(int(u.meta.x + 0.5f), 28);\n"
+"    for (int i = 0; i < n; i++) {\n"
+"        WorldLight L = u.lights[i];\n"
+"        float r = L.pos_rad.z;\n"
+"        if (r <= 1e-4f) continue;\n"
+"        float2 d = float2(uv.x - L.pos_rad.x, (uv.y - L.pos_rad.y) / aspect);\n"
+"        float dist2 = dot(d, d);\n"
+"        if (dist2 >= r * r) continue;\n"
+"        float dist = sqrt(dist2);\n"
+"        float atten = 1.0f - smoothstep(0.0f, r, dist);\n"
+"        atten = atten * atten;\n"
+"        float beam = 1.0f;\n"
+"        if (L.dir_cone.z > -1.5f) {\n"
+"            float2 dn = (dist > 1e-5f) ? (d / dist) : L.dir_cone.xy;\n"
+"            float ca = dot(dn, L.dir_cone.xy);\n"
+"            float cone = smoothstep(L.dir_cone.z, L.dir_cone.w, ca);\n"
+"            float grille = (1.0f - smoothstep(0.0f, r * 0.16f, dist)) * 0.35f;\n"
+"            beam = max(cone, grille);\n"
+"        }\n"
+"        acc += L.col_int.rgb * (L.col_int.w * atten * beam);\n"
+"    }\n"
+"    // Multiplicative scene illumination + soft light-pool wash on dark asphalt\n"
+"    float3 lit = base * min(amb + acc * 1.25f, float3(1.75f)) + acc * (0.14f + 0.20f * luma);\n"
+"    // Soft shoulder roll-off so overlapping headlights/sirens glow vividly without harsh clipping\n"
+"    lit = lit / (1.0f + max(lit - float3(0.92f), float3(0.0f)) * 0.55f);\n"
+"    return float4(clamp(lit, 0.0f, 1.0f), 1.0f);\n"
+"}\n";
+
+/*
  * Native Apple Metal Composable 3dfx Voodoo 1 + CRT / Scanlines Post-Processor.
  *
  * Single-pass 2-stage pipeline (u.opt):

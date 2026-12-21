@@ -449,7 +449,7 @@ static const uint32_t k_ovl_fs[] =
 #endif
 #endif
 
-static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe, *g_crtpipe;
+static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe, *g_crtpipe, *g_lightpipe;
 static SDL_GPUTextureFormat g_crt_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
 static SDL_GPUSampler *g_linear;
 static SDL_GPUSampler *g_near;
@@ -515,6 +515,10 @@ static int filter_init(void) {
     SDL_GPUShaderCreateInfo of = { .code_size = strlen(k_msl_overlay_fs), .code = (const Uint8 *)k_msl_overlay_fs, .entrypoint = "main0",
                                    .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo lf = { .code_size = strlen(k_msl_lighting_fs), .code = (const Uint8 *)k_msl_lighting_fs, .entrypoint = "main0",
+                                   .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShader *lfs = SDL_CreateGPUShader(g_gpu, &lf);
 #else
     SDL_GPUShaderCreateInfo hv = { .code_size = sizeof k_hw_vs, .code = (const Uint8 *)k_hw_vs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
@@ -580,7 +584,20 @@ static int filter_init(void) {
             };
             g_ovlpipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &po);
         }
+#ifdef __APPLE__
+        if (lfs) {                                       /* GTA 2-style Dusk/Night dynamic city lighting */
+            SDL_GPUGraphicsPipelineCreateInfo pl = {
+                .vertex_shader = vs, .fragment_shader = lfs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .target_info = { .color_target_descriptions = &plain, .num_color_targets = 1 },
+            };
+            g_lightpipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &pl);
+            if (!g_lightpipe) fprintf(stderr, "[screen] Metal lighting pipeline failed: %s\n", SDL_GetError());
+        }
+#endif
     }
+#ifdef __APPLE__
+    if (lfs) SDL_ReleaseGPUShader(g_gpu, lfs);
+#endif
     if (mfs) SDL_ReleaseGPUShader(g_gpu, mfs);
     if (ofs) SDL_ReleaseGPUShader(g_gpu, ofs);
     if (vs) SDL_ReleaseGPUShader(g_gpu, vs);
@@ -606,7 +623,7 @@ static int filter_init(void) {
     g_filter_ok = g_fpipe && g_near && g_pages && g_pals;
     if (!g_filter_ok) fprintf(stderr, "[screen] texture filtering on the GPU unavailable: %s\n", SDL_GetError());
 #ifdef __APPLE__
-    else if (g_hwpipe && g_comppipe) fprintf(stderr, "[screen] Metal GPU pipelines ready (hwrender, texfilter, map, overlay, CRT)\n");
+    else if (g_hwpipe && g_comppipe) fprintf(stderr, "[screen] Metal GPU pipelines ready (hwrender, texfilter, lighting, map, overlay, CRT)\n");
 #endif
     joyride_gbuf_forget();
 #endif
@@ -811,6 +828,8 @@ static int filter_pass(SDL_GPUCommandBuffer *cmd, const uint32_t *gb, int gw, in
 
 static SDL_GPUTexture *g_world;                  /* the frame, drawn by the GPU */
 static int g_ww, g_wh;
+static SDL_GPUTexture *g_world_raw;              /* unlit 3D world quads before Dusk/Night lighting */
+static int g_wrw, g_wrh;
 static SDL_GPUBuffer *g_qbuf;
 static Uint32 g_qcap;
 static SDL_GPUTransferBuffer *g_qup;
@@ -878,14 +897,28 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
     }
     SDL_EndGPUCopyPass(cp);
 
-    SDL_GPUColorTargetInfo ct = { .texture = g_world, .load_op = SDL_GPU_LOADOP_CLEAR,
-                                  .clear_color = { 0, 0, 0, 1 }, .store_op = SDL_GPU_STOREOP_STORE };
-    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
-    if (!rp) return 0;
     float ox, oy;                                        /* the camera's rounding (smooth.c) */
     joyride_hw_offset(&ox, &oy);
     float view[4] = { (float)w, (float)h, ox, oy };
     float prm[4] = { (float)scale, joyride_texfilter ? (float)joyride_cfg.filter : 0.0f, ox, oy };
+
+    joyride_light_ubo_t lubo;
+    int use_light = 0;
+#ifdef __APPLE__
+    if (g_lightpipe && joyride_cfg.lighting > JOYRIDE_LIGHT_DAY && joyride_collect_world_lights(w, h, &lubo)) {
+        if (!g_world_raw || g_wrw != tw || g_wrh != th) {
+            if (g_world_raw) SDL_ReleaseGPUTexture(g_gpu, g_world_raw);
+            g_world_raw = make_tex(tw, th, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+            g_wrw = tw, g_wrh = th;
+        }
+        if (g_world_raw) use_light = 1;
+    }
+#endif
+
+    SDL_GPUColorTargetInfo ct = { .texture = use_light ? g_world_raw : g_world, .load_op = SDL_GPU_LOADOP_CLEAR,
+                                  .clear_color = { 0, 0, 0, 1 }, .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (!rp) return 0;
     if (n > 0) {
         SDL_BindGPUGraphicsPipeline(rp, g_hwpipe);
         SDL_BindGPUVertexStorageBuffers(rp, 0, &g_qbuf, 1);
@@ -903,6 +936,18 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
         SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
 #endif
         SDL_DrawGPUPrimitives(rp, 6, (Uint32)n, 0, 0);
+    }
+    if (use_light) {
+        SDL_EndGPURenderPass(rp);
+        SDL_GPUColorTargetInfo lct = { .texture = g_world, .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                                       .store_op = SDL_GPU_STOREOP_STORE };
+        rp = SDL_BeginGPURenderPass(cmd, &lct, 1, NULL);
+        if (!rp) return 0;
+        SDL_BindGPUGraphicsPipeline(rp, g_lightpipe);
+        SDL_GPUTextureSamplerBinding lb = { g_world_raw, g_near };
+        SDL_BindGPUFragmentSamplers(rp, 0, &lb, 1);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &lubo, sizeof lubo);
+        SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     }
     SDL_BindGPUGraphicsPipeline(rp, g_comppipe);
     SDL_GPUTextureSamplerBinding fb = { g_tex, g_near };
@@ -1895,6 +1940,13 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
     if (sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_F6 || sc == SDL_SCANCODE_ESCAPE || joyride_overlay_open() ||
         ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && joyride_quit_asking())) {   /* F6, Esc in play: the pause menu */
         if (joyride_overlay_key((int)sc, down, repeat)) return;
+    }
+    if (sc == SDL_SCANCODE_F3 && down && !repeat && !joyride_overlay_open()) {
+        joyride_cfg.lighting = (joyride_cfg.lighting + 1) % JOYRIDE_LIGHT_COUNT;
+        joyride_config_save();
+        joyride_toast("Lighting: %s", joyride_lighting_label(joyride_cfg.lighting));
+        joyride_screen_refresh();
+        return;
     }
     if (sc == SDL_SCANCODE_F7 || sc == SDL_SCANCODE_F8) {   /* debugging (debug.c) */
         if (down && !repeat) sc == SDL_SCANCODE_F7 ? joyride_debug_report() : joyride_debug_give();

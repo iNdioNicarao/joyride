@@ -57,6 +57,7 @@ int joyride_smooth = 1;                 /* the overlay switches it */
 
 static uint32_t g_step;                 /* steps drawn so far */
 static int32_t g_t = 0;                 /* the draw's position between steps, 0..65536 */
+static int32_t g_t_drawn = 0;           /* g_t latched for the last drawn frame */
 static int g_drawing;                   /* inside a draw with interpolation applied */
 static int g_extra;                     /* flipping one of joyride's frames */
 static int g_on_now;                    /* drawing between steps this step */
@@ -136,6 +137,20 @@ static int track(uint32_t a, int32_t pos[3], uint16_t *ang) {
     if (d >= 0x200) d -= 0x400;
     *ang = (uint16_t)((o->pa + (int)(((int64_t)d * g_t) >> 16)) & 0x3FF);
     return 1;
+}
+
+int joyride_smooth_sprite_drawn(uint32_t sprite_va, float out_xyz[3]) {
+    if (!sprite_va || !out_xyz || !joyride_smooth) return 0;
+    uint32_t h = (sprite_va * 2654435761u) >> 19;
+    for (int i = 0; i < 16; i++) {
+        const obj_t *o = &g_obj[(h + (uint32_t)i) & (NOBJ - 1)];
+        if (o->addr == sprite_va && o->has_prev && o->stamp + 1 >= g_step) {
+            for (int k = 0; k < 3; k++)
+                out_xyz[k] = (float)lerp(o->prev[k], o->cur[k], g_t_drawn) / 65536.0f;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* 0x47C050 entry and exit: one sprite object (and what is attached to it) */
@@ -348,6 +363,7 @@ static void begin(int32_t t, int shown) {
     if (trace < 0) trace = getenv("JOYRIDE_SMOOTH_TRACE") != NULL;
     if (trace && shown) fprintf(stderr, "[smooth-t] %.4f\n", g_step + t / 65536.0);
     g_t = t;
+    g_t_drawn = t;
     g_drawing = 1;
     g_sn = 0;
     camera_apply();

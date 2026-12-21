@@ -208,6 +208,7 @@ void joyride_autozoom_step_speed(float speed_norm);
 uint32_t joyride_zoom_height(uint32_t z);
 void joyride_smooth_offset(float *x, float *y);
 int  joyride_smooth_frame_kind(void);     /* the camera's rounding (smooth.c) */
+int  joyride_smooth_sprite_drawn(uint32_t sprite_va, float out_xyz[3]);
 int  joyride_camera_drawn_view(float out[8]);        /* vcx, vcy, vw, vh, cam_x, cam_y, cam_z_st, scale */
 int  joyride_map_has_roof_above(int bx, int by, int player_z_px);
 int  joyride_map_is_solid_wall(int bx, int by, int z_px);
@@ -271,6 +272,18 @@ const char *joyride_guidance_brief(int idx);
 int  joyride_hud_overlay_active(int in_play);
 int  joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play);
 void joyride_guidance_cutaway(int w, int h, float cut0[4], float cut1[4]);
+#define JOYRIDE_MAX_LIGHTS 28
+typedef struct {
+    float pos_rad[4];   /* u, v (0..1 screen UV), radius_uv_x, aspect_w_over_h */
+    float col_int[4];   /* r, g, b, intensity */
+    float dir_cone[4];  /* dir_x, dir_y (unit screen-pixel dir), cos_outer, cos_inner (-2 = omni radial) */
+} joyride_gpu_light_t;
+typedef struct {
+    float ambient[4];   /* amb_r, amb_g, amb_b, mode (1=dusk, 2=night) */
+    float meta[4];      /* n_lights, emissive_keep, aspect, time_s */
+    joyride_gpu_light_t lights[JOYRIDE_MAX_LIGHTS];
+} joyride_light_ubo_t;
+int  joyride_collect_world_lights(int w, int h, joyride_light_ubo_t *ubo);
 float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad);
 float joyride_lockon_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float base_angle_rad, int snap_hold);
 void joyride_gta2_record_ped_sprite(uint32_t sp, uint32_t step);
@@ -327,6 +340,12 @@ enum {
     JOYRIDE_AUTOZOOM_COUNT = 3
 };
 enum {
+    JOYRIDE_LIGHT_DAY = 0,
+    JOYRIDE_LIGHT_DUSK = 1,
+    JOYRIDE_LIGHT_NIGHT = 2,
+    JOYRIDE_LIGHT_COUNT = 3
+};
+enum {
     JOYRIDE_RES_AUTO    = 0,   /* Auto Full Screen: matches active display (16:10 laptop or 16:9 HDMI TV) */
     JOYRIDE_RES_SCALE1X = 1,   /* 1x Base (~480p full-screen widescreen at active display aspect) */
     JOYRIDE_RES_SCALE2X = 2,   /* 2x Render (~720p/800p full-screen widescreen at active display aspect) */
@@ -357,6 +376,7 @@ typedef struct {
     int fps;                /* GTA2: frames a second, 30 (the game's steps) or more between them */
     int crt;                /* CRT / Scanlines post-process (0 off, 1 scanlines, 2 trinitron, 3 arcade) */
     int voodoo;             /* 3dfx Voodoo 1 16-bit RGB565 Bayer dither + RAMDAC stage (stackable with CRT) */
+    int lighting;           /* GTA 2-style dynamic Metal lighting (0 daylight, 1 dusk, 2 night) */
     int airplay;            /* AirPlay / wireless TV mode: 1080p cap, 4:2:0-safe CRT, 60Hz VSync & +0.5-step low-lag lead */
     int rumble;             /* DualShock 4 haptic rumble + reactive lightbar LED */
     uint32_t gta1_cheats;   /* GTA1 / London: live cheats bitmask (debug.c) */
@@ -392,6 +412,8 @@ const char *joyride_aimassist_key(int mode);
 const char *joyride_aimassist_label(int mode);
 const char *joyride_autozoom_key(int mode);
 const char *joyride_autozoom_label(int mode);
+const char *joyride_lighting_key(int mode);
+const char *joyride_lighting_label(int mode);
 void joyride_toast(const char *fmt, ...);
 int  joyride_toast_active(void);
 const char *joyride_toast_text(uint8_t *alpha_out);

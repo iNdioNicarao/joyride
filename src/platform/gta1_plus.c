@@ -48,7 +48,6 @@ static int      g_hp[4]             = { 100, 100, 100, 100 };
 static uint16_t g_real_armor[4]     = { 0, 0, 0, 0 };
 static uint8_t  g_vshield[4]        = { 0, 0, 0, 0 };
 static uint8_t  g_was_dead[4]       = { 0, 0, 0, 0 };
-static int      g_post_roll_hp[4]   = { 0, 0, 0, 0 };
 static uint64_t g_hit_flash_ms[4]   = { 0, 0, 0, 0 };
 static int      g_prev_jump[4]      = { 0, 0, 0, 0 };
 static int      g_hearts_inited[4]  = { 0, 0, 0, 0 };
@@ -97,13 +96,21 @@ static uint8_t  g_prop_thin[MAX_PROP_TYPES];
 static int      g_prop_applied      = 0;
 static uint32_t g_prop_scan_tick    = 0;
 
+static int ped_is_burning(uint32_t ped) {
+    if (!ped || MEM8(ped + 0x49u) == 0u) return 0;
+    uint32_t pst = MEM32(ped + 0x70u);
+    if (pst == 0xCu || pst == 0x17u) return 0;
+    int16_t fid = (int16_t)MEM16(ped + 0x58u);
+    return fid >= 0 && fid < (int16_t)OBJ_POOL_MAX &&
+           MEM16(OBJ_POOL_BASE + (uint32_t)fid * OBJ_STRIDE + 0x0Cu) != 0u;
+}
+
 static void reset_health_state(void) {
     for (int i = 0; i < 4; i++) {
         g_hp[i] = 100;
         g_real_armor[i] = 0;
         g_vshield[i] = 0;
         g_was_dead[i] = 0;
-        g_post_roll_hp[i] = 0;
         g_hit_flash_ms[i] = 0;
         g_prev_jump[i] = 0;
         g_hearts_inited[i] = 0;
@@ -166,7 +173,7 @@ int joyride_gta1_hearts_tenth(int p, int *flash_out, int *burning_out) {
     if (flash_out) *flash_out = (SDL_GetTicks() < g_hit_flash_ms[pi]) ? 1 : 0;
     if (burning_out && MEM32(rec + 0xA4u) == 2u) {
         uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
-        if (pid < 512u && MEM32(PED_POOL_BASE + pid * PED_STRIDE + 0x70u) == 7u)
+        if (pid < 512u && ped_is_burning(PED_POOL_BASE + pid * PED_STRIDE))
             *burning_out = 1;
     }
     if (g_was_dead[pi]) return 0;
@@ -201,7 +208,6 @@ static void step_hearts(int p, uint32_t rec) {
         g_hp[p] = 100;
         g_vshield[p] = 0;
         g_was_dead[p] = 0;
-        g_post_roll_hp[p] = 0;
         g_real_armor[p] = raw_arm;
     }
 
@@ -210,7 +216,6 @@ static void step_hearts(int p, uint32_t rec) {
     if (dead_now) {
         g_was_dead[p] = 1;
         g_vshield[p] = 0;
-        g_post_roll_hp[p] = 0;
         return;
     }
 
@@ -218,7 +223,6 @@ static void step_hearts(int p, uint32_t rec) {
         g_was_dead[p] = 0;
         g_hp[p] = 100;
         g_vshield[p] = 0;
-        g_post_roll_hp[p] = 0;
         g_real_armor[p] = raw_arm;
         if (ped) MEM8(ped + 0x49u) = 100u;
     } else {
@@ -250,36 +254,19 @@ static void step_hearts(int p, uint32_t rec) {
         }
 
         if (ped) {
-            if (g_post_roll_hp[p] > 0 && pst != 7u) {
-                /* Native extinguish transition (0x45C450) resets ped+0x49 to 100; keep honest burn HP */
-                if (MEM8(ped + 0x49u) > (uint8_t)g_post_roll_hp[p])
-                    MEM8(ped + 0x49u) = (uint8_t)g_post_roll_hp[p];
-                g_hp[p] = g_post_roll_hp[p];
-                if (pst == 2u) g_post_roll_hp[p] = 0;
-            } else {
-                int ped_hp = (int)MEM8(ped + 0x49u);
-                if (ped_hp > 0 && ped_hp < g_hp[p]) {
-                    g_hp[p] = ped_hp;
-                    g_hit_flash_ms[p] = SDL_GetTicks() + 220u;
-                } else if (ped_hp > g_hp[p]) {
-                    MEM8(ped + 0x49u) = (uint8_t)g_hp[p];
-                }
-            }
-
-            if (pst == 7u) {
-                /* Burning on foot: slow lethal burn slightly (~1.4s window) so player can Stop-Drop-Roll */
-                uint16_t bt = MEM16(ped + 0xFCu);
-                if (bt >= 5u && bt < 95u) MEM16(ped + 0xFCu) = (uint16_t)(bt - 2u);
-                if (g_hp[p] > 15) {
-                    g_hp[p] -= 3;
-                    if (g_hp[p] < 15) g_hp[p] = 15;
-                }
+            int ped_hp = (int)MEM8(ped + 0x49u);
+            if (ped_hp > 0 && ped_hp < g_hp[p]) {
+                g_hp[p] = ped_hp;
+                g_hit_flash_ms[p] = SDL_GetTicks() + 220u;
+            } else if (ped_hp > g_hp[p]) {
+                MEM8(ped + 0x49u) = (uint8_t)g_hp[p];
             }
         }
     }
 
     int invuln = (joyride_cfg.gta1_cheats & 2u) != 0u;
-    int want_shield = !invuln && (g_real_armor[p] == 0u) && (g_hp[p] > 20) && !(ped && pst == 7u);
+    int burning = ped_is_burning(ped);
+    int want_shield = !invuln && (g_real_armor[p] == 0u) && (g_hp[p] > 20) && !burning;
     if (want_shield) {
         g_vshield[p] = 1;
         MEM16(rec + 0x190u) = 1u;
@@ -621,12 +608,14 @@ void joyride_gta1_plus_post_input(uint32_t word) {
     int jump_edge = jump_now && !g_prev_jump[p];
     g_prev_jump[p] = jump_now;
 
-    if (joyride_cfg.hearts && joyride_net_driveby() < 0 && ped && MEM32(ped + 0x70u) == 7u && jump_edge) {
-        /* "Stop, Drop & Roll": trigger native extinguish transition (0x44E66D -> 0x45C443) */
-        MEM32(ped + 0x70u) = 0x18u;
-        MEM32(ped + 0x7Cu) = 2u;
-        MEM16(ped + 0xFCu) = 0u;
-        g_post_roll_hp[p] = g_hp[p] < 15 ? 15 : g_hp[p];
+    if (joyride_cfg.hearts && joyride_net_driveby() < 0 && ped && ped_is_burning(ped) && jump_edge) {
+        /* "Stop, Drop & Roll": delete attached flame object (0x44EB90) and clear ped+0x58 */
+        int16_t fid = (int16_t)MEM16(ped + 0x58u);
+        if (fid >= 0 && fid < (int16_t)OBJ_POOL_MAX) {
+            uint32_t farg = (uint32_t)fid;
+            hle_call_guest(0x44EB90u, 1, &farg);
+        }
+        MEM16(ped + 0x58u) = 0xFFFFu;
         if (word) MEM32(word) = wval & ~0x00100004u;
         joyride_pad_rumble(22000, 32000, 120);
         joyride_toast("Rolled out the flames!");

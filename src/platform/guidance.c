@@ -1027,6 +1027,298 @@ void joyride_guidance_cutaway(int w, int h, float cut0[4], float cut1[4]) {
     }
 }
 
+typedef struct {
+    float prio;
+    joyride_gpu_light_t L;
+} light_cand_t;
+
+static void push_light_cand(light_cand_t *cands, int *nc, int max_c, float prio,
+                            float sx, float sy, float rad_px, int w, int h,
+                            float r, float g, float b, float intensity,
+                            float dx, float dy, float cos_outer, float cos_inner) {
+    if (*nc >= max_c || rad_px <= 1.0f || intensity <= 0.01f) return;
+    if (sx < -rad_px || sx > (float)w + rad_px || sy < -rad_px || sy > (float)h + rad_px) return;
+    light_cand_t *c = &cands[(*nc)++];
+    c->prio = prio;
+    c->L.pos_rad[0] = sx / (float)w;
+    c->L.pos_rad[1] = sy / (float)h;
+    c->L.pos_rad[2] = rad_px / (float)w;
+    c->L.pos_rad[3] = (float)w / (float)h;
+    c->L.col_int[0] = r;
+    c->L.col_int[1] = g;
+    c->L.col_int[2] = b;
+    c->L.col_int[3] = intensity;
+    c->L.dir_cone[0] = dx;
+    c->L.dir_cone[1] = dy;
+    c->L.dir_cone[2] = cos_outer;
+    c->L.dir_cone[3] = cos_inner;
+}
+
+int joyride_collect_world_lights(int w, int h, joyride_light_ubo_t *ubo) {
+    if (!ubo || joyride_game != 1 || joyride_cfg.lighting <= JOYRIDE_LIGHT_DAY ||
+        MEM8(0x502F34u) == 0u || joyride_movie_playing() || w <= 0 || h <= 0)
+        return 0;
+
+    memset(ubo, 0, sizeof *ubo);
+    int mode = joyride_cfg.lighting;
+    float aspect = (float)w / (float)h;
+    uint64_t now = SDL_GetTicks();
+    float now_s = (float)now * 0.001f;
+
+    if (mode == JOYRIDE_LIGHT_DUSK) {
+        ubo->ambient[0] = 0.58f; ubo->ambient[1] = 0.50f; ubo->ambient[2] = 0.66f; ubo->ambient[3] = 1.0f;
+        ubo->meta[1] = 0.72f;
+    } else {
+        ubo->ambient[0] = 0.32f; ubo->ambient[1] = 0.37f; ubo->ambient[2] = 0.54f; ubo->ambient[3] = 2.0f;
+        ubo->meta[1] = 0.88f;
+    }
+    ubo->meta[2] = aspect;
+    ubo->meta[3] = now_s;
+
+    float dv[8];
+    float block_px = 64.0f;
+    if (joyride_camera_drawn_view(dv) && dv[2] > 1.0f && dv[6] > 1.0f)
+        block_px = 64.0f * dv[7] / dv[6] * ((float)w / dv[2]);
+    if (block_px < 18.0f) block_px = 18.0f;
+    if (block_px > 420.0f) block_px = 420.0f;
+
+    light_cand_t cands[96];
+    int nc = 0;
+
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = (MEM32(rec + 0xA4u) == 2u);
+    uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+    uint32_t wanted = gta1_wanted_heads(rec);
+    int strobe = (int)((now / 110u) & 1u);
+    float night_boost = (mode == JOYRIDE_LIGHT_NIGHT) ? 1.15f : 0.85f;
+    float cx_scr = (float)w * 0.5f, cy_scr = (float)h * 0.5f;
+
+    /* 1. Player on-foot soft streetlamp visibility halo */
+    if (on_foot && pid < 512u) {
+        uint32_t ped = 0x7284E0u + pid * 256u;
+        float pwx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        float pwy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        float pwz = (float)(int32_t)MEM32(ped + 0x98u) / 65536.0f;
+        float psx, psy;
+        if (project_world(pwx, pwy, pwz - 320.0f, w, h, &psx, &psy)) {
+            push_light_cand(cands, &nc, 96, 110.0f,
+                            psx, psy, block_px * 1.75f, w, h,
+                            1.0f, 0.88f, 0.68f, 0.44f * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+    }
+
+    /* 2. Active vehicles: headlights, taillights, and emergency red/blue strobes */
+    for (uint32_t i = 0; i < 320u && nc < 90; i++) {
+        uint32_t c = 0x4BE248u + i * 688u;
+        if ((int16_t)MEM16(c + 8u) == -1) continue;
+        int dmg = (int)(int16_t)MEM16(c + 0xFCu);
+        if (dmg >= 100) continue;
+        float wx = 0.0f, wy = 0.0f, wz = 255.0f;
+        float sxyz[3];
+        if (joyride_smooth_sprite_drawn(c + 0x250u, sxyz)) {
+            wx = sxyz[0]; wy = sxyz[1]; wz = sxyz[2];
+        } else {
+            wx = (float)(int32_t)MEM32(c + 0x250u) / 65536.0f;
+            wy = (float)(int32_t)MEM32(c + 0x254u) / 65536.0f;
+            wz = (float)(int32_t)MEM32(c + 0x258u) / 65536.0f;
+            if (wx < 1.0f && wy < 1.0f) {
+                wx = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
+                wy = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+            }
+        }
+        if (wx < 1.0f || wy < 1.0f || wx > 16384.0f || wy > 16384.0f) continue;
+
+        float zoff = wz - 320.0f;
+        float csx, csy;
+        if (!project_world(wx, wy, zoff, w, h, &csx, &csy)) continue;
+        float margin = block_px * 3.4f;
+        if (csx < -margin || csx > (float)w + margin || csy < -margin || csy > (float)h + margin) continue;
+
+        int is_player = (!on_foot && i == pid);
+        int has_driver = ((int16_t)MEM16(c + 2u) >= 0);
+        uint16_t em = MEM16(c + 0xEEu);
+        int spd = (int)(int16_t)MEM16(c + 0x10u);
+        int lights_on = is_player || has_driver || em != 0u || abs(spd) > 0;
+        if (!lights_on) continue;
+
+        /* Forward vector directly from front axle (0x14/0x18) minus rear exhaust axle (0xAC/0xB0) */
+        float ax = (float)((int32_t)MEM32(c + 0x14u) - (int32_t)MEM32(c + 0xACu)) / 65536.0f;
+        float ay = (float)((int32_t)MEM32(c + 0x18u) - (int32_t)MEM32(c + 0xB0u)) / 65536.0f;
+        float alen = hypotf(ax, ay);
+        float fx, fy;
+        if (alen > 1.0f) {
+            fx = ax / alen;
+            fy = ay / alen;
+        } else {
+            float hrad = (float)(MEM16(c + 0x268u) & 0x3FFu) * (6.2831853f / 1024.0f);
+            fx = sinf(hrad);
+            fy = -cosf(hrad);
+        }
+        float half_l = (float)(int16_t)MEM16(c + 0x8Cu);
+        if (half_l < 10.0f || half_l > 64.0f) half_l = 18.0f;
+
+        float fsx, fsy, asx, asy, rsx, rsy;
+        if (!project_world(wx + fx * half_l, wy + fy * half_l, zoff, w, h, &fsx, &fsy)) continue;
+        if (!project_world(wx + fx * (half_l + 56.0f), wy + fy * (half_l + 56.0f), zoff, w, h, &asx, &asy)) continue;
+        float dpx = asx - fsx, dpy = asy - fsy;
+        float dlen = hypotf(dpx, dpy);
+        if (dlen < 1e-3f) { dpx = fx; dpy = fy; dlen = 1.0f; }
+        dpx /= dlen; dpy /= dlen;
+
+        float dc = hypotf(csx - cx_scr, csy - cy_scr) / fmaxf((float)w, 1.0f);
+        float base_prio = is_player ? 120.0f : (em != 0u ? 92.0f : (62.0f - dc * 40.0f));
+
+        /* Warm halogen forward headlight cone */
+        float cone_rad = block_px * (is_player ? 3.25f : 2.45f);
+        float cone_int = (is_player ? 1.30f : 0.96f) * night_boost;
+        push_light_cand(cands, &nc, 96, base_prio,
+                        fsx, fsy, cone_rad, w, h,
+                        1.0f, 0.91f, 0.68f, cone_int,
+                        dpx, dpy, is_player ? 0.60f : 0.66f, 0.90f);
+
+        /* Soft close bumper spill on player car so immediate hood/curb is well-lit */
+        if (is_player) {
+            push_light_cand(cands, &nc, 96, 118.0f,
+                            csx, csy, block_px * 1.15f, w, h,
+                            1.0f, 0.90f, 0.72f, 0.42f * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+
+        /* Ruby rear taillights (brighter when braking/slow) */
+        if (project_world(wx - fx * half_l, wy - fy * half_l, zoff, w, h, &rsx, &rsy)) {
+            float brake = (abs(spd) <= 4) ? 1.25f : 0.85f;
+            push_light_cand(cands, &nc, 96, base_prio - 8.0f,
+                            rsx, rsy, block_px * (is_player ? 0.78f : 0.60f), w, h,
+                            1.0f, 0.14f, 0.10f, (is_player ? 0.75f : 0.56f) * brake * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+
+        /* Emergency police / ambulance / fire truck red & blue lightbar strobe */
+        if (em != 0u && (wanted > 0u || is_player || abs(spd) > 4)) {
+            int ph = strobe ^ ((int)i & 1);
+            float sx_l = csx + (ph ? -dpy : dpy) * (block_px * 0.14f);
+            float sy_l = csy + (ph ? dpx : -dpx) * (block_px * 0.14f);
+            float lr = ph ? 1.0f : 0.16f;
+            float lg = ph ? 0.12f : 0.48f;
+            float lb = ph ? 0.15f : 1.0f;
+            push_light_cand(cands, &nc, 96, is_player ? 116.0f : 96.0f,
+                            sx_l, sy_l, block_px * 2.55f, w, h,
+                            lr, lg, lb, 1.18f * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+    }
+
+    /* 3. Airborne Firebombs, burning peds, and world fires/explosions */
+    joyride_firebomb_vis_t fb[8];
+    int nfb = joyride_gta1_flying_firebombs(fb, 8);
+    for (int i = 0; i < nfb && nc < 94; i++) {
+        float sx, sy;
+        if (project_world(fb[i].wx, fb[i].wy, fb[i].wz - 320.0f, w, h, &sx, &sy)) {
+            float flk = 0.90f + 0.22f * sinf(now_s * 34.0f + (float)i * 1.9f);
+            push_light_cand(cands, &nc, 96, 102.0f,
+                            sx, sy - fb[i].lift_px * 0.5f, block_px * 1.85f, w, h,
+                            1.0f, 0.55f, 0.14f, 1.05f * flk * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+    }
+    for (uint32_t id = 0; id < 200u && nc < 94; id++) {
+        uint32_t ped = 0x7284E0u + id * 256u;
+        if (MEM8(ped + 0x1Cu) != 1u || MEM8(ped + 0x49u) == 0u) continue;
+        int16_t fid = (int16_t)MEM16(ped + 0x58u);
+        if (fid < 0 || fid >= 0xDAC || MEM16(0x6B40D0u + (uint32_t)fid * 0x88u + 0x0Cu) == 0u) continue;
+        float wx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        float wy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        float wz = (float)(int32_t)MEM32(ped + 0x98u) / 65536.0f;
+        float sx, sy;
+        if (project_world(wx, wy, wz - 320.0f, w, h, &sx, &sy)) {
+            float flk = 0.88f + 0.20f * sinf(now_s * 26.0f + (float)id);
+            push_light_cand(cands, &nc, 96, 98.0f,
+                            sx, sy, block_px * 1.65f, w, h,
+                            1.0f, 0.48f, 0.12f, 0.95f * flk * night_boost,
+                            0.0f, 0.0f, -2.0f, -2.0f);
+        }
+    }
+    int n_fires = 0;
+    for (uint32_t id = 0; id < 0xDACu && n_fires < 8 && nc < 95; id++) {
+        uint32_t obj = 0x6B40D0u + id * 0x88u;
+        if (MEM16(obj + 0x0Cu) == 0u) continue;
+        uint16_t ot = MEM16(obj + 0x10u);
+        if (ot != 0x33u && ot != 0x4Bu) continue;
+        float wx = (float)(int32_t)MEM32(obj + 0x2Cu) / 65536.0f;
+        float wy = (float)(int32_t)MEM32(obj + 0x30u) / 65536.0f;
+        float wz = (float)(int32_t)MEM32(obj + 0x34u) / 65536.0f;
+        float sx, sy;
+        if (!project_world(wx, wy, wz - 320.0f, w, h, &sx, &sy)) continue;
+        if (sx < -block_px * 2.0f || sx > (float)w + block_px * 2.0f ||
+            sy < -block_px * 2.0f || sy > (float)h + block_px * 2.0f) continue;
+        float flk = 0.85f + 0.25f * sinf(now_s * 22.0f + (float)id * 1.3f);
+        push_light_cand(cands, &nc, 96, 94.0f,
+                        sx, sy, block_px * (ot == 0x4Bu ? 2.4f : 1.75f), w, h,
+                        1.0f, 0.50f, 0.14f, (ot == 0x4Bu ? 1.25f : 0.90f) * flk * night_boost,
+                        0.0f, 0.0f, -2.0f, -2.0f);
+        n_fires++;
+    }
+
+    /* 4. Active trains & restored San Andreas trams: forward transit headlight */
+    if (MEM8(0x75377Au) != 0u) {
+        uint32_t n_lines = MEM8(0x75377Bu);
+        if (n_lines > 20u) n_lines = 20u;
+        for (uint32_t i = 0; i < n_lines && nc < 95; i++) {
+            uint32_t line = 0x7514A8u + i * 1480u;
+            uint8_t kind = MEM8(line + 0x00u);
+            uint8_t st   = MEM8(line + 0x02u);
+            if ((kind != 1u && kind != 2u) || st == 0x0Du) continue;
+            float tx = 0.0f, ty = 0.0f, tz = 255.0f;
+            uint32_t tang = 0;
+            if (kind == 2u) {
+                tx = (float)(int32_t)MEM32(line + 0x24u) / 65536.0f;
+                ty = (float)(int32_t)MEM32(line + 0x28u) / 65536.0f;
+                tz = (float)(int32_t)MEM32(line + 0x2Cu) / 65536.0f;
+                tang = MEM16(line + 0x3Cu) & 0x3FFu;
+            }
+            if (tx < 1.0f && ty < 1.0f) {
+                uint32_t carr = line + 0x100u;
+                if (MEM8(carr + 0x5Du) != 0x0Eu) continue;
+                tx = (float)(int32_t)MEM32(carr + 0x00u) / 65536.0f;
+                ty = (float)(int32_t)MEM32(carr + 0x04u) / 65536.0f;
+                tz = (float)(int32_t)MEM32(carr + 0x08u) / 65536.0f;
+                tang = MEM16(carr + 0x18u) & 0x3FFu;
+            }
+            if (tx < 1.0f || ty < 1.0f || tx > 16384.0f || ty > 16384.0f) continue;
+            float hrad = (float)tang * (6.2831853f / 1024.0f);
+            float fx = sinf(hrad), fy = cosf(hrad);
+            float fsx, fsy, asx, asy;
+            if (!project_world(tx + fx * 28.0f, ty + fy * 28.0f, tz - 320.0f, w, h, &fsx, &fsy)) continue;
+            if (!project_world(tx + fx * 84.0f, ty + fy * 84.0f, tz - 320.0f, w, h, &asx, &asy)) continue;
+            float dpx = asx - fsx, dpy = asy - fsy;
+            float dlen = hypotf(dpx, dpy);
+            if (dlen < 1e-3f) continue;
+            push_light_cand(cands, &nc, 96, 86.0f,
+                            fsx, fsy, block_px * 3.6f, w, h,
+                            1.0f, 0.94f, 0.78f, 1.25f * night_boost,
+                            dpx / dlen, dpy / dlen, 0.65f, 0.92f);
+        }
+    }
+
+    /* Keep the top JOYRIDE_MAX_LIGHTS highest-priority lights */
+    int out_n = nc < JOYRIDE_MAX_LIGHTS ? nc : JOYRIDE_MAX_LIGHTS;
+    for (int i = 0; i < out_n; i++) {
+        int best = i;
+        for (int j = i + 1; j < nc; j++) {
+            if (cands[j].prio > cands[best].prio) best = j;
+        }
+        if (best != i) {
+            light_cand_t tmp = cands[i];
+            cands[i] = cands[best];
+            cands[best] = tmp;
+        }
+        ubo->lights[i] = cands[i].L;
+    }
+    ubo->meta[0] = (float)out_n;
+    return 1;
+}
+
 static void draw_thick_line(SDL_Renderer *r, float x0, float y0, float x1, float y1) {
     SDL_RenderLine(r, x0, y0, x1, y1);
     SDL_RenderLine(r, x0 + 1.0f, y0, x1 + 1.0f, y1);
@@ -1298,9 +1590,12 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
             float t = tx < ty ? tx : ty;
             float ex = cx + ux * t, ey = cy + uy * t;
 
-            /* Keep clear of bottom-left circular radar */
+            /* Keep clear of bottom-left circular radar and bottom-right Tactical HUD */
             if (radar_r > 0.0f && ex < radar_excl_x && ey > radar_excl_y) {
                 ey = radar_excl_y;
+            }
+            if (joyride_cfg.combat_hud && ex > (float)w - 230.0f && ey > (float)h - 62.0f) {
+                ey = (float)h - 62.0f;
             }
             float tip_x = ex + ux * (9.0f + pulse * 3.0f);
             float tip_y = ey + uy * (9.0f + pulse * 3.0f);
