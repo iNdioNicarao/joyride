@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -382,6 +385,7 @@ static int cap_fps(void) {
         g_fps_env = e != NULL;
         g_max_fps = e ? atoi(e) : display_hz();
     }
+    if (joyride_cfg.airplay && !g_fps_env) return g_max_fps > 60 ? 60 : g_max_fps;
     if (g_fps_env || joyride_smooth_running() || (joyride_game == 2 && joyride_cfg.fps > 60)) return g_max_fps;   /* GTA2 at 120: the display's */
     return g_max_fps > 60 ? 60 : g_max_fps;
 }
@@ -625,7 +629,7 @@ static int crt_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int 
                     SDL_GPUTexture *swap, int sw, int sh, int clear) {
 #if defined(__APPLE__) && defined(JOYRIDE_GPU_FILTER)
     (void)sw; (void)sh;
-    if (joyride_cfg.crt <= JOYRIDE_CRT_OFF || !filter_init() || !g_linear) return 0;
+    if ((joyride_cfg.crt <= JOYRIDE_CRT_OFF && !joyride_cfg.voodoo) || !filter_init() || !g_linear) return 0;
     SDL_GPUTextureFormat fmt = g_win ? SDL_GetGPUSwapchainTextureFormat(g_gpu, g_win) : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     if (!g_crtpipe || g_crt_fmt != fmt) {
         if (g_crtpipe) SDL_ReleaseGPUGraphicsPipeline(g_gpu, g_crtpipe), g_crtpipe = NULL;
@@ -667,7 +671,8 @@ static int crt_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int 
     struct { float dst[4], src[4], opt[4]; } u = {
         .dst = { g_dst.x, g_dst.y, g_dst.w, g_dst.h },
         .src = { (float)pw, (float)ph, 0.0f, 0.0f },
-        .opt = { (float)joyride_cfg.crt, g_mode != MODE_SMOOTH ? 1.0f : 0.0f, 0.0f, 0.0f },
+        .opt = { (float)joyride_cfg.crt, g_mode != MODE_SMOOTH ? 1.0f : 0.0f,
+                 joyride_cfg.voodoo ? 1.0f : 0.0f, joyride_cfg.airplay ? 1.0f : 0.0f },
     };
     SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
@@ -1656,8 +1661,8 @@ static void present(int flip) {
         return;
     }
     int clear = !backdrop_pass(cmd, swap, (int)sw, (int)sh, w, h);
-    if (joyride_cfg.crt > JOYRIDE_CRT_OFF && crt_pass(cmd, pic, pw, ph, swap, (int)sw, (int)sh, clear)) {
-        /* rendered directly to swapchain through native Metal CRT / Scanlines pipeline */
+    if ((joyride_cfg.crt > JOYRIDE_CRT_OFF || joyride_cfg.voodoo) && crt_pass(cmd, pic, pw, ph, swap, (int)sw, (int)sh, clear)) {
+        /* rendered directly to swapchain through native Metal 3dfx Voodoo + CRT / Scanlines pipeline */
     } else if (g_mode == MODE_SHARP && (g_dst.w > pw || g_dst.h > ph)) {
         int k = (int)ceil(fmax(g_dst.w / pw, g_dst.h / ph));
         if (!g_pre || g_pw != pw * k || g_ph != ph * k) {
@@ -1733,6 +1738,7 @@ void joyride_screen_pixels(int *w, int *h) {             /* the window's drawabl
  * else the display's own pace. Off: shown at once (it may tear), where
  * the driver allows it. */
 static SDL_GPUPresentMode present_mode(int vsync) {
+    if (joyride_cfg.airplay) return SDL_GPU_PRESENTMODE_VSYNC;
     if (!vsync && SDL_WindowSupportsGPUPresentMode(g_gpu, g_win, SDL_GPU_PRESENTMODE_IMMEDIATE)) return SDL_GPU_PRESENTMODE_IMMEDIATE;
     return SDL_WindowSupportsGPUPresentMode(g_gpu, g_win, SDL_GPU_PRESENTMODE_MAILBOX)
          ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;
@@ -1770,9 +1776,17 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         return;
     }
     if (sc == SDL_SCANCODE_F4 && down && !repeat) {
-        joyride_cfg.crt = (joyride_cfg.crt + 1) % JOYRIDE_CRT_COUNT;
+        if (mod & SDL_KMOD_SHIFT)
+            joyride_cfg.voodoo = !joyride_cfg.voodoo;
+        else
+            joyride_cfg.crt = (joyride_cfg.crt + 1) % JOYRIDE_CRT_COUNT;
         joyride_config_save();
-        joyride_toast("Display / CRT: %s", joyride_crt_label(joyride_cfg.crt));
+        if (joyride_cfg.voodoo && joyride_cfg.crt > JOYRIDE_CRT_OFF)
+            joyride_toast("Display: %s + 3dfx Voodoo", joyride_crt_label(joyride_cfg.crt));
+        else if (joyride_cfg.voodoo)
+            joyride_toast("Display: 3dfx Voodoo");
+        else
+            joyride_toast("Display: %s", joyride_crt_label(joyride_cfg.crt));
         joyride_screen_refresh();
         return;
     }
@@ -1986,6 +2000,10 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
 
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");        /* SIGINT and SIGTERM end the process */
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
+    SDL_DisableScreenSaver();                             /* lean-back controller play: never dim or drop AirPlay */
+#ifdef __APPLE__
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     joyride_pad_init();
     g_win = SDL_CreateWindow(title, 1280, 960, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
                                                | (fullscreen ? SDL_WINDOW_FULLSCREEN : 0));

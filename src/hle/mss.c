@@ -29,7 +29,7 @@
 #include "win32hle.h"
 #include "joyride_hle.h"
 
-#define OUT_RATE 44100
+#define OUT_RATE 48000
 #define MAX_SAMPLES 64
 #define MAX_STREAMS 8
 #define MAX_TIMERS 16
@@ -411,6 +411,7 @@ static void stream_cb(void *ud, SDL_AudioStream *st, int additional, int total) 
 
 static void audio_open(void) {
     if (g_sdl_out) return;
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE, "game");
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         fprintf(stderr, "[mss] no audio: %s\n", SDL_GetError());
         return;

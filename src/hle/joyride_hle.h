@@ -255,8 +255,7 @@ enum {
     JOYRIDE_CRT_SCANLINES = 1,
     JOYRIDE_CRT_TRINITRON = 2,
     JOYRIDE_CRT_ARCADE = 3,
-    JOYRIDE_CRT_VOODOO = 4,
-    JOYRIDE_CRT_COUNT = 5
+    JOYRIDE_CRT_COUNT = 4
 };
 enum {
     JOYRIDE_FILTER_SHARP = 0,
@@ -299,7 +298,9 @@ typedef struct {
     char language;          /* GTA2: its text, data/<letter>.gxt (e English, s Spanish, ...) */
     uint32_t cheats;        /* GTA2: the game's debug flags joyride sets, a bit each (gta2.c) */
     int fps;                /* GTA2: frames a second, 30 (the game's steps) or more between them */
-    int crt;                /* CRT / Visuals post-process (0 off, 1 scanlines, 2 trinitron, 3 arcade, 4 voodoo) */
+    int crt;                /* CRT / Scanlines post-process (0 off, 1 scanlines, 2 trinitron, 3 arcade) */
+    int voodoo;             /* 3dfx Voodoo 1 16-bit RGB565 Bayer dither + RAMDAC stage (stackable with CRT) */
+    int airplay;            /* AirPlay / wireless TV mode: 1080p cap, 4:2:0-safe CRT, 60Hz VSync & +0.5-step low-lag lead */
     int rumble;             /* DualShock 4 haptic rumble + reactive lightbar LED */
     uint32_t gta1_cheats;   /* GTA1 / London: live cheats bitmask (debug.c) */
     int radar;              /* live circular corner minimap / radar (0 off, 1 corner, 2 large) */

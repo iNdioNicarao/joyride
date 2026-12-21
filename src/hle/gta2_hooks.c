@@ -188,7 +188,7 @@ void sub_00461960(void) {
     if (!g_extra) {                                     /* the game's own: a step back */
         joyride_gta2_lerp_real = 1;
         joyride_gta2_lerp_step = MEM32(STEP_COUNT);
-        joyride_gta2_lerp_t = frames_a_step() > 1 && !MEM32(NETGAME) ? 0.0f : -1.0f;
+        joyride_gta2_lerp_t = frames_a_step() > 1 && !MEM32(NETGAME) ? (joyride_cfg.airplay ? 0.5f : 0.0f) : -1.0f;
     }
     sub_00461960_lifted();
     joyride_gta2_lerp_real = 0;
@@ -289,7 +289,9 @@ void sub_00462A30(void) {
     g_slot = slot;
     uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx;
     g_extra = 1;
-    joyride_gta2_lerp_t = (float)slot / (float)n;
+    float lt = (float)slot / (float)n + (joyride_cfg.airplay ? 0.5f : 0.0f);
+    if (lt > 1.25f) lt = 1.25f;
+    joyride_gta2_lerp_t = lt;
     hle_call_guest(0x00461960u, 0, NULL);
     g_extra = 0;
     g_eax = eax, g_ecx = ecx, g_edx = edx;

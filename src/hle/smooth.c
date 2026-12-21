@@ -382,7 +382,7 @@ void joyride_smooth_begin(void) {
             g_drawn_valid = 0;
         return;
     }
-    int32_t t = 0;
+    int32_t t = joyride_cfg.airplay ? 32768 : 0;
     uint64_t period = period_now(), now = SDL_GetTicksNS();
     if (period && g_on_now) {
         uint64_t earliest = now + g_draw_ns;
@@ -391,7 +391,12 @@ void joyride_smooth_begin(void) {
         if (slot < now + 2 * g_draw_ns + 1000000) {          /* a frame of joyride's would miss it */
             int64_t rel = (int64_t)slot - (int64_t)start;
             t = rel <= 0 ? 0 : (int32_t)(((uint64_t)rel << 16) / STEP_NS);
-            if (t > 65536) t = 65536;
+            if (joyride_cfg.airplay) {
+                t += 32768;
+                if (t > 65536 * 3 / 2) t = 65536 * 3 / 2;
+            } else if (t > 65536) {
+                t = 65536;
+            }
             g_real_shown = 1, g_real_slot = slot, g_last_at = slot;
             g_deadline = step_due() > 1000000 ? step_due() - 1000000 : step_due();
         }
@@ -454,6 +459,7 @@ void joyride_smooth_wait(void) {
         uint64_t at = grid_ceil(earliest, period);
         int64_t rel = (int64_t)at - (int64_t)start;
         int32_t t = rel <= 0 ? 0 : (int32_t)(((uint64_t)rel << 16) / STEP_NS);
+        if (joyride_cfg.airplay) t += 32768;
         if (t > 65536 * 3 / 2) t = 65536 * 3 / 2;           /* past the step: extrapolated, not far */
         if (log)
             fprintf(stderr, "[smooth]   now +%.1f -> slot +%.1f (t %.2f) due +%.1f\n", (double)(int64_t)(now - start) / 1e6,

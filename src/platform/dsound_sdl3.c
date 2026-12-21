@@ -41,7 +41,7 @@
 #define DSBSTATUS_PLAYING   0x00000001u
 #define DSBSTATUS_LOOPING   0x00000004u
 
-#define OUT_RATE 44100
+#define OUT_RATE 48000
 
 typedef struct {
     uint8_t *data;              /* the samples, guest-visible */
@@ -306,6 +306,7 @@ static int audio_open(void) {
     if (g_audio_ok >= 0) return g_audio_ok;
     g_audio_ok = 0;
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process, not WM_CLOSE */
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE, "game");
     SDL_AudioSpec want = { SDL_AUDIO_S16, 2, OUT_RATE };
     if (SDL_InitSubSystem(SDL_INIT_AUDIO))
         g_sdl_out = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, stream_cb, NULL);

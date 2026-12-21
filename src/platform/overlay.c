@@ -63,6 +63,8 @@ joyride_settings joyride_cfg = {
 #else
     .crt = JOYRIDE_CRT_OFF,
 #endif
+    .voodoo = 0,
+    .airplay = 0,
     .rumble = 1,
     .gta1_cheats = 0,
     .radar = 1,
@@ -84,8 +86,8 @@ static char g_path[4096];
 
 /* ---- CRT / filter / radar presets & OSD toast notifications -------------- */
 
-static const char *const k_crt_keys[JOYRIDE_CRT_COUNT]   = { "off", "scanlines", "trinitron", "crt", "voodoo" };
-static const char *const k_crt_labels[JOYRIDE_CRT_COUNT] = { "off", "scanlines", "Trinitron", "arcade CRT (curved)", "3dfx Voodoo" };
+static const char *const k_crt_keys[JOYRIDE_CRT_COUNT]   = { "off", "scanlines", "trinitron", "crt" };
+static const char *const k_crt_labels[JOYRIDE_CRT_COUNT] = { "off", "scanlines", "Trinitron", "arcade CRT (curved)" };
 
 const char *joyride_crt_key(int mode) {
     return (mode >= 0 && mode < JOYRIDE_CRT_COUNT) ? k_crt_keys[mode] : "off";
@@ -93,12 +95,15 @@ const char *joyride_crt_key(int mode) {
 const char *joyride_crt_label(int mode) {
     return (mode >= 0 && mode < JOYRIDE_CRT_COUNT) ? k_crt_labels[mode] : "off";
 }
-static int parse_crt(const char *val) {
+static int parse_crt(const char *val, int *migrated_voodoo) {
     if (!val || !*val) return JOYRIDE_CRT_OFF;
+    if (!strcmp(val, "voodoo") || !strcmp(val, "3dfx") || !strcmp(val, "3dfx-voodoo") || !strcmp(val, "4")) {
+        if (migrated_voodoo) *migrated_voodoo = 1;
+        return JOYRIDE_CRT_OFF;
+    }
     for (int i = 0; i < JOYRIDE_CRT_COUNT; i++)
         if (!strcmp(val, k_crt_keys[i])) return i;
     if (!strcmp(val, "arcade") || !strcmp(val, "arcade-crt")) return JOYRIDE_CRT_ARCADE;
-    if (!strcmp(val, "3dfx") || !strcmp(val, "3dfx-voodoo")) return JOYRIDE_CRT_VOODOO;
     int n = atoi(val);
     return (n >= 0 && n < JOYRIDE_CRT_COUNT) ? n : JOYRIDE_CRT_OFF;
 }
@@ -297,9 +302,16 @@ static void resolve_res_mode(int mode, int custom_w, int custom_h, int *out_w, i
     int is_16_9  = abs(tw * 9  - th * 16) <= th;
 
     switch (mode) {
-    case JOYRIDE_RES_AUTO:
-        fit_valid_even(tw, th, out_w, out_h);
+    case JOYRIDE_RES_AUTO: {
+        int aw = tw, ah = th;
+        if (joyride_cfg.airplay && (aw > 1920 || ah > 1200)) {
+            double s = fmin(1920.0 / (double)aw, 1200.0 / (double)ah);
+            aw = (int)lrint((double)aw * s);
+            ah = (int)lrint((double)ah * s);
+        }
+        fit_valid_even(aw, ah, out_w, out_h);
         break;
+    }
     case JOYRIDE_RES_SCALE1X:
         fit_valid_even((int)lrint(480.0 * aspect), 480, out_w, out_h);
         break;
@@ -427,7 +439,7 @@ void joyride_config_load(const char *path) {
     snprintf(g_path, sizeof g_path, "%s", path);
     FILE *f = fopen(path, "r");
     char line[256];
-    int saw_res_mode = 0, legacy_game = 0;
+    int saw_res_mode = 0, legacy_game = 0, saw_voodoo = 0, mig_voodoo = 0;
     joyride_cfg.res_mode = JOYRIDE_RES_AUTO;
     while (f && fgets(line, sizeof line, f)) {
         char key[64], val[128];
@@ -455,7 +467,9 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "retry")) joyride_cfg.retry = atoi(val) != 0;
         else if (!strcmp(key, "forgiving")) joyride_cfg.forgiving = atoi(val) != 0;
         else if (!strcmp(key, "vsync")) joyride_cfg.vsync = atoi(val) != 0;
-        else if (!strcmp(key, "crt")) joyride_cfg.crt = parse_crt(val);
+        else if (!strcmp(key, "crt")) joyride_cfg.crt = parse_crt(val, &mig_voodoo);
+        else if (!strcmp(key, "voodoo")) { joyride_cfg.voodoo = atoi(val) != 0; saw_voodoo = 1; }
+        else if (!strcmp(key, "airplay")) joyride_cfg.airplay = atoi(val) != 0;
         else if (!strcmp(key, "rumble")) joyride_cfg.rumble = atoi(val) != 0;
         else if (!strcmp(key, "radar")) joyride_cfg.radar = parse_radar(val);
         else if (!strcmp(key, "guidance")) joyride_cfg.guidance = atoi(val) != 0;
@@ -477,9 +491,14 @@ void joyride_config_load(const char *path) {
     }
     if (f) fclose(f);
     if (!saw_res_mode && legacy_game) joyride_cfg.res_mode = JOYRIDE_RES_CLASSIC;
+    if (!saw_voodoo && mig_voodoo) {
+        joyride_cfg.voodoo = 1;
+        fprintf(stderr, "[joyride] migrated legacy crt=voodoo -> voodoo=1, crt=off\n");
+    }
 
     /* one-run overrides */
     const char *e;
+    if ((e = getenv("JOYRIDE_AIRPLAY")) && *e) joyride_cfg.airplay = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_RES")) && *e) {
         int w = 0, h = 0;
         if (!strcmp(e, "auto") || !strcmp(e, "desktop")) joyride_cfg.res_mode = JOYRIDE_RES_AUTO;
@@ -504,7 +523,12 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RETRY")) && *e) joyride_cfg.retry = *e != '0';
     if ((e = getenv("JOYRIDE_FORGIVING")) && *e) joyride_cfg.forgiving = *e != '0';
     if ((e = getenv("JOYRIDE_VSYNC")) && *e) joyride_cfg.vsync = *e != '0';
-    if ((e = getenv("JOYRIDE_CRT")) && *e) joyride_cfg.crt = parse_crt(e);
+    if ((e = getenv("JOYRIDE_CRT")) && *e) {
+        int mv = 0;
+        joyride_cfg.crt = parse_crt(e, &mv);
+        if (mv) joyride_cfg.voodoo = 1;
+    }
+    if ((e = getenv("JOYRIDE_VOODOO")) && *e) joyride_cfg.voodoo = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_RUMBLE")) && *e) joyride_cfg.rumble = *e != '0';
     if ((e = getenv("JOYRIDE_RADAR")) && *e) joyride_cfg.radar = parse_radar(e);
     if ((e = getenv("JOYRIDE_GUIDANCE")) && *e) joyride_cfg.guidance = *e != '0';
@@ -556,6 +580,8 @@ void joyride_config_save(void) {
     fprintf(f, "forgiving=%d\n", joyride_cfg.forgiving);
     fprintf(f, "vsync=%d\n", joyride_cfg.vsync);
     fprintf(f, "crt=%s\n", joyride_crt_key(joyride_cfg.crt));
+    fprintf(f, "voodoo=%d\n", joyride_cfg.voodoo);
+    fprintf(f, "airplay=%d\n", joyride_cfg.airplay);
     fprintf(f, "rumble=%d\n", joyride_cfg.rumble);
     fprintf(f, "radar=%s\n", joyride_radar_key(joyride_cfg.radar));
     fprintf(f, "guidance=%d\n", joyride_cfg.guidance);
@@ -587,7 +613,7 @@ void joyride_config_save(void) {
 /* ---- the menu ------------------------------------------------------------ */
 
 /* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
+enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_FORGIVING,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
@@ -853,6 +879,16 @@ static void change(int dir) {
     }
     case ITEM_CRT:
         joyride_cfg.crt = (joyride_cfg.crt + dir + JOYRIDE_CRT_COUNT) % JOYRIDE_CRT_COUNT;
+        joyride_config_save();
+        break;
+    case ITEM_VOODOO:
+        joyride_cfg.voodoo = !joyride_cfg.voodoo;
+        joyride_config_save();
+        break;
+    case ITEM_AIRPLAY:
+        joyride_cfg.airplay = !joyride_cfg.airplay;
+        joyride_screen_vsync(joyride_cfg.vsync);
+        joyride_overlay_display_changed();
         joyride_config_save();
         break;
     case ITEM_RUMBLE:
@@ -1142,8 +1178,19 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             snprintf(val, 64, "%s", joyride_screen_scaling_label(joyride_cfg.scaling));
             break;
         case ITEM_CRT:
-            snprintf(label, 32, "Display / CRT");
-            snprintf(val, 64, "%s", joyride_crt_label(joyride_cfg.crt));
+            snprintf(label, 32, "CRT / Scanlines");
+            if (joyride_cfg.airplay && joyride_cfg.crt >= JOYRIDE_CRT_TRINITRON)
+                snprintf(val, 64, "%s (4:2:0 AirPlay)", joyride_crt_label(joyride_cfg.crt));
+            else
+                snprintf(val, 64, "%s", joyride_crt_label(joyride_cfg.crt));
+            break;
+        case ITEM_VOODOO:
+            snprintf(label, 32, "3dfx Voodoo");
+            snprintf(val, 64, "%s", joyride_cfg.voodoo ? "on (16-bit Glide DAC)" : "off");
+            break;
+        case ITEM_AIRPLAY:
+            snprintf(label, 32, "AirPlay / TV mode");
+            snprintf(val, 64, "%s", joyride_cfg.airplay ? "on (1080p + low lag)" : "off");
             break;
         case ITEM_RENDERER:
             snprintf(label, 32, "Renderer");
@@ -1174,7 +1221,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             break;
         case ITEM_VSYNC:
             snprintf(label, 32, "V-Sync");
-            snprintf(val, 64, "%s", joyride_cfg.vsync ? "on" : "off (may tear)");
+            snprintf(val, 64, "%s", joyride_cfg.airplay ? "locked 60 Hz (AirPlay)" : joyride_cfg.vsync ? "on" : "off (may tear)");
             break;
         case ITEM_LANGUAGE:
             snprintf(label, 32, "Language");
