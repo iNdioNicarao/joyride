@@ -688,7 +688,7 @@ static int crt_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int 
 
 static void hud_overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph, int in_play) {
     if (!joyride_hud_overlay_active(in_play) || !filter_init() || !g_ovlpipe) return;
-    int scale = ph / 360;
+    int scale = (ph + 90) / 360;
     if (scale < 1) scale = 1;
     int tw = (pw + scale - 1) / scale, th = (ph + scale - 1) / scale;
     if (tw < 160 || th < 120 || tw > 2048 || th > 2048) return;
@@ -1375,6 +1375,14 @@ static int hud_boxes(const uint8_t *px, int w, int h, int pitch, const band_t *b
         o->w = (x1 + 1) * HUD_CELL > w ? w - o->x : (x1 + 1 - x0) * HUD_CELL;
         o->h = (y1 + 1) * HUD_CELL > h ? h - o->y : (y1 + 1 - y0) * HUD_CELL;
         int kk = k;
+        if (joyride_game == 1 && MEM8(0x7850F4u) != 0 &&
+            o->x < 64 && o->y < 64 && o->w <= 220 && o->h <= 96) {
+            int pk = h >= 1350 ? 4 : h >= 900 ? 3 : h >= 600 ? 2 : 1;
+            if (joyride_cfg.hud > 0 && joyride_cfg.hud + 1 > pk)
+                pk = joyride_cfg.hud + 1 <= 5 ? joyride_cfg.hud + 1 : 5;
+            if (pk > kk) kk = pk;
+            while (kk > k && (o->w * kk > w / 2 || o->h * kk > h / 3)) kk--;
+        }
         while (kk > 1 && (o->w * kk > w || o->h * kk > h)) kk--;
         o->k = kk;
     }
@@ -1453,7 +1461,9 @@ static int hw_upload(SDL_GPUCommandBuffer *cmd, const uint8_t *px, int w, int h,
     static hudbox_t box[HUD_MAXBOX];
     if ((h + HW_BAND - 1) / HW_BAND > (int)(sizeof bands / sizeof *bands)) return 0;
     int nb = hw_scan(px, w, h, pitch, bands);
-    int k = joyride_screen_hud_scale(h), nbox = k > 1 ? hud_boxes(px, w, h, pitch, bands, nb, k, box) : -1;
+    int k = joyride_screen_hud_scale(h);
+    int want_boxes = k > 1 || (joyride_game == 1 && MEM8(0x7850F4u) != 0 && h >= 600);
+    int nbox = want_boxes ? hud_boxes(px, w, h, pitch, bands, nb, k, box) : -1;
     if (nbox >= 0) {                                  /* the pieces, larger, if they fit the buffer */
         size_t need = 0;
         for (int i = 0; i < nbox; i++) need += (size_t)box[i].w * box[i].k * (size_t)box[i].h * box[i].k * 4;

@@ -54,6 +54,7 @@ joyride_settings joyride_cfg = {
     .hud = 0,
     .driveby = 0,
     .retry = 1,
+    .timer_2x = 1,
     .vsync = 1,
     .language = 'e',
     .cheats = 0,
@@ -465,6 +466,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "hud")) joyride_cfg.hud = !strcmp(val, "auto") ? 0 : atoi(val) < 1 ? 1 : atoi(val) > 4 ? 4 : atoi(val);
         else if (!strcmp(key, "driveby")) joyride_cfg.driveby = !strcmp(val, "always");
         else if (!strcmp(key, "retry")) joyride_cfg.retry = atoi(val) != 0;
+        else if (!strcmp(key, "timer_2x")) joyride_cfg.timer_2x = atoi(val) != 0;
         else if (!strcmp(key, "forgiving")) joyride_cfg.forgiving = atoi(val) != 0;
         else if (!strcmp(key, "vsync")) joyride_cfg.vsync = atoi(val) != 0;
         else if (!strcmp(key, "crt")) joyride_cfg.crt = parse_crt(val, &mig_voodoo);
@@ -521,6 +523,7 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RENDERER")) && *e) joyride_cfg.hwrender = !strcmp(e, "gpu");
     if ((e = getenv("JOYRIDE_DRIVEBY")) && *e) joyride_cfg.driveby = !strcmp(e, "always");
     if ((e = getenv("JOYRIDE_RETRY")) && *e) joyride_cfg.retry = *e != '0';
+    if ((e = getenv("JOYRIDE_TIMER_2X")) && *e) joyride_cfg.timer_2x = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_FORGIVING")) && *e) joyride_cfg.forgiving = *e != '0';
     if ((e = getenv("JOYRIDE_VSYNC")) && *e) joyride_cfg.vsync = *e != '0';
     if ((e = getenv("JOYRIDE_CRT")) && *e) {
@@ -577,6 +580,7 @@ void joyride_config_save(void) {
     else fprintf(f, "hud=auto\n");
     fprintf(f, "driveby=%s\n", joyride_cfg.driveby ? "always" : "game");
     fprintf(f, "retry=%d\n", joyride_cfg.retry);
+    fprintf(f, "timer_2x=%d\n", joyride_cfg.timer_2x);
     fprintf(f, "forgiving=%d\n", joyride_cfg.forgiving);
     fprintf(f, "vsync=%d\n", joyride_cfg.vsync);
     fprintf(f, "crt=%s\n", joyride_crt_key(joyride_cfg.crt));
@@ -615,7 +619,7 @@ void joyride_config_save(void) {
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
-       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_FORGIVING,
+       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
        ITEM_RESUME, ITEM_QUIT_LAUNCHER, ITEM_EXIT_OS, ITEM_COUNT };
@@ -654,7 +658,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_FORGIVING || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -845,6 +849,10 @@ static void change(int dir) {
         break;
     case ITEM_RETRY:
         joyride_cfg.retry = !joyride_cfg.retry;
+        joyride_config_save();
+        break;
+    case ITEM_TIMERS:
+        joyride_cfg.timer_2x = !joyride_cfg.timer_2x;
         joyride_config_save();
         break;
     case ITEM_FORGIVING:
@@ -1312,6 +1320,11 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_RETRY:
             snprintf(label, 32, "Retry missions");
             snprintf(val, 64, "%s", joyride_cfg.retry ? "yes" : "no (a failed one is lost)");
+            break;
+        case ITEM_TIMERS:
+            snprintf(label, 32, "Mission timers");
+            if (joyride_net_driveby() >= 0) snprintf(val, 64, "1x (online)");
+            else snprintf(val, 64, "%s", joyride_cfg.timer_2x ? "2x (< 3 min)" : "1x (original)");
             break;
         case ITEM_FORGIVING:
             snprintf(label, 32, "Forgiving busts");

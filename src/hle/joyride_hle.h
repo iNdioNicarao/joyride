@@ -149,6 +149,32 @@ int  joyride_savegame_save(char *msg, size_t n);/* 1 saved; msg says what happen
 int  joyride_savegame_mission_secs(void);      /* since the mission under way started, -1 none */
 int  joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz);
 int  joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy);
+enum {
+    JOYRIDE_TIMER_NONE = 0,
+    JOYRIDE_TIMER_BOMB,
+    JOYRIDE_TIMER_FRENZY,
+    JOYRIDE_TIMER_PHONE,
+    JOYRIDE_TIMER_DROPOFF,
+    JOYRIDE_TIMER_MISSION,
+    JOYRIDE_TIMER_DEADLINE,
+    JOYRIDE_TIMER_PAGER
+};
+typedef struct {
+    int active;             /* 1 if any mission/event timer is ticking */
+    int kind;               /* JOYRIDE_TIMER_* */
+    uint32_t timer_id;      /* stable ID for latching initial duration & start-alert flash */
+    int secs_left;          /* whole seconds remaining (rounded up) */
+    int total_secs;         /* initial duration in seconds (at current 1x/2x scale), 0 if unknown */
+    int doubled;            /* 1 if this timer was doubled by timer_2x */
+    int pre_ring;           /* 1 while in pre-ring approach phase (SURVIVE -> P_BRIEF_TIMED -> ANSWER/DROPOFF) */
+    int has_target;         /* 1 if target_wx/wy is valid */
+    int32_t target_wx, target_wy;
+    int has_score;          /* 1 for Kill Frenzy live score progress */
+    int32_t score_cur, score_goal;
+    char why[40];           /* short title: WHY the timer started */
+    char what[68];          /* concrete action: WHAT TO DO */
+} joyride_timer_info_t;
+int  joyride_savegame_active_timer(joyride_timer_info_t *out);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
 int  joyride_pause_open(void);
@@ -296,6 +322,7 @@ typedef struct {
     int hud;                /* HUD size with the GPU renderer: 0 auto, else that many times */
     int driveby;            /* drive-bys: 0 as the game (London 1961's missions), 1 always */
     int retry;              /* a failed mission is put back, to start again (savegame.c) */
+    int timer_2x;           /* double mission & timed-event timers under 3 min (GTA1/London) */
     int vsync;              /* the presenter waits for the display (no tearing) */
     char language;          /* GTA2: its text, data/<letter>.gxt (e English, s Spanish, ...) */
     uint32_t cheats;        /* GTA2: the game's debug flags joyride sets, a bit each (gta2.c) */

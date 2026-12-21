@@ -199,6 +199,50 @@ static uint8_t g_pprev[MAXPHONE];
 static int32_t g_cprev_a[MAXCOUNT];
 static uint64_t g_death_banner_ms;
 
+/* ---- mission & event timer doubling (< 3 min) + live timer tracker ---- */
+enum {
+    OP_LOCATE_STOPPED    = 0,
+    OP_DESTROY           = 1,
+    OP_ANSWER            = 2,
+    OP_STEAL             = 3,
+    OP_SURVIVE           = 4,
+    OP_DISABLE           = 18,
+    OP_GOTO              = 21,
+    OP_ARROW_OFF         = 36,
+    OP_GOTO_DROPOFF      = 57,
+    OP_P_BRIEF_TIMED     = 68,
+    OP_CHECK_CAR         = 85,
+    OP_KICKSTART         = 89,
+    OP_IS_PED_IN_CAR     = 90,
+    OP_CANCEL_BRIEFING   = 91,
+    OP_KILL_SIDE_PROC    = 98,
+    OP_KILL_SPEC_PROC    = 101,
+    OP_FRENZY_CHECK      = 104,
+    OP_IS_GOAL_DEAD      = 105,
+    OP_GENERAL_ONSCREEN  = 106,
+    OP_LOCATE            = 109,
+    OP_MESSAGE_BRIEF     = 116,
+    OP_COMPARE           = 128,
+    OP_RESET             = 129,
+    OP_IS_POWERUP_DONE   = 133,
+    OP_STOP_FRENZY       = 134,
+    OP_FRENZY_BRIEF      = 135,
+    OP_KF_BRIEF_TIMED    = 137,
+    OP_KF_CANCEL_BRIEF   = 138,
+    OP_KF_BRIEF_GENERAL  = 139,
+    OP_KF_CANCEL_GENERAL = 140,
+    OP_RESET_KF          = 142
+};
+enum {
+    TF_SCALE_2X = 1u << 0,
+    TF_PRE_RING = 1u << 1,   /* SURVIVE right before P_BRIEF_TIMED -> ANSWER / GOTO_DROPOFF */
+    TF_FRENZY   = 1u << 2,   /* Kill Frenzy countdown SURVIVE */
+    TF_DEADLINE = 1u << 3    /* Mission deadline SURVIVE watchdog */
+};
+static int32_t g_orig_arg4[MAXCMD];
+static uint8_t g_cmd_tflags[MAXCMD];
+static int g_applied_2x = -1;
+
 /* the log: what saving and retrying did, printed and kept for the L4 report */
 #define NLOG 40
 static char g_log[NLOG][200];
@@ -310,14 +354,635 @@ static void find_kicks(void) {
     }
 }
 
+static int32_t cmd_of_line(int32_t line) {
+    if (line <= 0 || (uint32_t)line >= NLINES) return -1;
+    int32_t c = (int16_t)MEM16(CMDLINES + 2u * (uint32_t)line);
+    return (c >= 0 && (uint32_t)c < g_ncmd) ? c : -1;
+}
+
+static int cmd_reaches_fail(uint32_t start, int max_steps, int *is_frenzy_out) {
+    if (is_frenzy_out) *is_frenzy_out = 0;
+    uint32_t q[32], vis[32];
+    int qh = 0, qt = 0, nvis = 0, steps = 0;
+    int32_t first_a2 = (int32_t)MEM32(CMDS + start * 24u + 8u);
+    int32_t nxt = (first_a2 == 0) ? (int32_t)(start + 1u) : cmd_of_line(first_a2);
+    if (nxt < 0 || (uint32_t)nxt >= g_ncmd || (uint32_t)nxt == start) return 0;
+    q[qt++] = (uint32_t)nxt;
+    vis[nvis++] = (uint32_t)nxt;
+
+    while (qh < qt && steps < max_steps) {
+        uint32_t u = q[qh++];
+        steps++;
+        uint16_t op = MEM16(CMDS + u * 24u);
+        int32_t a2 = (int32_t)MEM32(CMDS + u * 24u + 8u);
+        int32_t a3 = (int32_t)MEM32(CMDS + u * 24u + 12u);
+        int32_t a5 = (int32_t)MEM32(CMDS + u * 24u + 20u);
+
+        if (op == OP_STOP_FRENZY || op == OP_RESET_KF || op == OP_KF_CANCEL_BRIEF ||
+            op == OP_KF_CANCEL_GENERAL || (op == OP_MESSAGE_BRIEF && a5 == 2504)) {
+            if (is_frenzy_out) *is_frenzy_out = 1;
+            return 1;
+        }
+        if (op == OP_KILL_SIDE_PROC || op == OP_KILL_SPEC_PROC || op == OP_RESET ||
+            op == OP_CANCEL_BRIEFING || op == OP_DISABLE || (op == OP_MESSAGE_BRIEF && a5 == 2501)) {
+            return 1;
+        }
+        if (op == OP_ANSWER || op == OP_GOTO || op == OP_LOCATE || op == OP_LOCATE_STOPPED ||
+            op == OP_STEAL || op == OP_DESTROY || op == OP_GOTO_DROPOFF || op == OP_SURVIVE)
+            continue;
+
+        int32_t edges[2] = { -1, -1 };
+        int ne = 0;
+        if (a2 == 0 && u + 1u < g_ncmd) edges[ne++] = (int32_t)(u + 1u);
+        else if (a2 > 0) edges[ne++] = cmd_of_line(a2);
+
+        if (op == OP_COMPARE || op == OP_CHECK_CAR || op == OP_IS_PED_IN_CAR ||
+            op == OP_IS_GOAL_DEAD || op == OP_GENERAL_ONSCREEN || op == OP_FRENZY_CHECK ||
+            op == OP_IS_POWERUP_DONE) {
+            if (a3 == 0 && u + 1u < g_ncmd) edges[ne++] = (int32_t)(u + 1u);
+            else if (a3 > 0) edges[ne++] = cmd_of_line(a3);
+        }
+
+        for (int e = 0; e < ne; e++) {
+            int32_t v = edges[e];
+            if (v < 0 || (uint32_t)v >= g_ncmd || (uint32_t)v == start) continue;
+            int seen = 0;
+            for (int k = 0; k < nvis; k++) if (vis[k] == (uint32_t)v) { seen = 1; break; }
+            if (!seen && qt < 32 && nvis < 32) {
+                vis[nvis++] = (uint32_t)v;
+                q[qt++] = (uint32_t)v;
+            }
+        }
+    }
+    return 0;
+}
+
+static void classify_timed_cmds(void) {
+    memset(g_cmd_tflags, 0, sizeof g_cmd_tflags);
+    for (uint32_t c = 0; c < g_ncmd && c < MAXCMD; c++) {
+        g_orig_arg4[c] = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+    }
+    for (uint32_t c = 0; c < g_ncmd && c < MAXCMD; c++) {
+        uint16_t op = MEM16(CMDS + c * 24u);
+        int32_t a3 = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+        int32_t a4 = g_orig_arg4[c];
+        switch (op) {
+        case OP_P_BRIEF_TIMED:
+        case OP_FRENZY_BRIEF:
+        case OP_KF_BRIEF_TIMED:
+        case OP_KF_BRIEF_GENERAL:
+            if (a4 >= 7 && a4 <= 180) g_cmd_tflags[c] |= TF_SCALE_2X;
+            break;
+        case OP_ANSWER:
+            if (a4 >= 1 && a4 <= 90 && cmd_of_line(a3) != (int32_t)c)
+                g_cmd_tflags[c] |= TF_SCALE_2X;
+            break;
+        case OP_GOTO_DROPOFF:
+            if (a4 >= 20 && a4 <= 562 && cmd_of_line(a3) != (int32_t)c)
+                g_cmd_tflags[c] |= TF_SCALE_2X;
+            break;
+        case OP_LOCATE_STOPPED:
+        case OP_DESTROY:
+        case OP_STEAL:
+        case OP_GOTO:
+        case OP_LOCATE:
+            if (a4 >= 50 && a4 <= 4500 && cmd_of_line(a3) != (int32_t)c)
+                g_cmd_tflags[c] |= TF_SCALE_2X;
+            break;
+        case OP_IS_POWERUP_DONE:
+            if (a4 >= 500 && a4 <= 4500) g_cmd_tflags[c] |= TF_SCALE_2X;
+            break;
+        case OP_SURVIVE:
+            if (a4 >= 50 && a4 <= 4500 && c + 2u < g_ncmd &&
+                MEM16(CMDS + (c + 1u) * 24u) == OP_P_BRIEF_TIMED) {
+                int32_t pbt = g_orig_arg4[c + 1u];
+                uint16_t op2 = MEM16(CMDS + (c + 2u) * 24u);
+                int32_t a3_2 = (int32_t)MEM32(CMDS + (c + 2u) * 24u + 0x0Cu);
+                int32_t a4_2 = g_orig_arg4[c + 2u];
+                int ok2 = ((op2 == OP_ANSWER && a4_2 >= 1 && a4_2 <= 90) ||
+                           (op2 == OP_GOTO_DROPOFF && a4_2 >= 20 && a4_2 <= 562)) &&
+                          cmd_of_line(a3_2) != (int32_t)(c + 2u);
+                if (pbt >= 7 && pbt <= 180 && ok2) {
+                    g_cmd_tflags[c] |= (TF_SCALE_2X | TF_PRE_RING);
+                    break;
+                }
+            }
+            if (a4 >= 175 && a4 <= 4500) {
+                int is_fr = 0;
+                if (cmd_reaches_fail(c, 24, &is_fr))
+                    g_cmd_tflags[c] |= (uint8_t)(TF_SCALE_2X | (is_fr ? TF_FRENZY : TF_DEADLINE));
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static int cmd_is_active_in_proc(uint32_t c) {
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) != 0 && MEM16(0x676620u + p * 2u) == c) return 1;
+    }
+    return 0;
+}
+
+static int cmd_is_active_in_snap(const uint8_t *proc, uint32_t c) {
+    if (!proc) return 0;
+    for (uint32_t p = 0; p < 32u; p++) {
+        uint16_t on = 0, idx = 0;
+        memcpy(&on, proc + p * 2u, 2);
+        memcpy(&idx, proc + 64u + p * 2u, 2);
+        if (on && idx == c) return 1;
+    }
+    return 0;
+}
+
+static void patch_snap_timers(uint8_t *cmds, const uint8_t *proc, int mult) {
+    if (!cmds) return;
+    for (uint32_t c = 0; c < g_ncmd && c < MAXCMD; c++) {
+        if (!(g_cmd_tflags[c] & TF_SCALE_2X)) continue;
+        uint16_t op = 0;
+        memcpy(&op, cmds + c * 24u, 2);
+        if (op == OP_GOTO_DROPOFF && cmd_is_active_in_snap(proc, c)) continue;
+        int32_t target = g_orig_arg4[c] * mult;
+        memcpy(cmds + c * 24u + 0x10u, &target, 4);
+    }
+}
+
+static void apply_timer_scale(int prev_mode, int new_mode) {
+    int mult = new_mode ? 2 : 1;
+    int live_toggle = (prev_mode >= 0 && prev_mode != new_mode);
+    int n_scaled = 0;
+    for (uint32_t c = 0; c < g_ncmd && c < MAXCMD; c++) {
+        if (!(g_cmd_tflags[c] & TF_SCALE_2X)) continue;
+        n_scaled++;
+        uint16_t op = MEM16(CMDS + c * 24u);
+        int32_t target = g_orig_arg4[c] * mult;
+        if (op == OP_GOTO_DROPOFF && cmd_is_active_in_proc(c)) {
+            if (live_toggle) {
+                int32_t cur = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+                if (cur > 0) {
+                    int32_t ncur = new_mode ? cur * 2 : (cur + 1) / 2;
+                    if (ncur < 1) ncur = 1;
+                    MEM32(CMDS + c * 24u + 0x10u) = (uint32_t)ncur;
+                }
+            }
+        } else {
+            MEM32(CMDS + c * 24u + 0x10u) = (uint32_t)target;
+        }
+    }
+    if (live_toggle) {
+        patch_snap_timers(g_ccmd, g_cproc, mult);
+        patch_snap_timers(g_ccity.cmds, g_ccity.proc, mult);
+        patch_snap_timers(g_rcity.cmds, g_rcity.proc, mult);
+        patch_snap_timers(g_scity.cmds, g_scity.proc, mult);
+        patch_snap_timers(g_scity_cand.cmds, g_scity_cand.proc, mult);
+    }
+
+    if (live_toggle) {
+        for (uint32_t p = 0; p < 32u; p++) {
+            if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+            uint32_t c = MEM16(0x676620u + p * 2u);
+            if (c >= g_ncmd || !(g_cmd_tflags[c] & TF_SCALE_2X)) continue;
+            uint16_t op = MEM16(CMDS + c * 24u);
+            if (op == OP_SURVIVE) {
+                int32_t rem = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+                if (rem > 1) {
+                    int32_t nrem = new_mode ? rem * 2 : (rem + 1) / 2;
+                    if (nrem < 1) nrem = 1;
+                    MEM32(CMDS + c * 24u + 0x0Cu) = (uint32_t)nrem;
+                }
+            } else if (op == OP_ANSWER) {
+                int32_t v = (int32_t)MEM16(0x6560B8u + p * 2u);
+                if (v > 10) {
+                    int32_t rem = v - 10;
+                    int32_t nrem = new_mode ? rem * 2 : (rem + 1) / 2;
+                    if (nrem < 1) nrem = 1;
+                    if (nrem > 29990) nrem = 29990;
+                    MEM16(0x6560B8u + p * 2u) = (uint16_t)(nrem + 10);
+                }
+            } else if (op == OP_GOTO || op == OP_STEAL || op == OP_LOCATE_STOPPED || op == OP_DESTROY) {
+                int32_t v = (int32_t)MEM16(0x6560B8u + p * 2u);
+                if (v > 5) {
+                    int32_t rem = v - 5;
+                    int32_t nrem = new_mode ? rem * 2 : (rem + 1) / 2;
+                    if (nrem < 1) nrem = 1;
+                    if (nrem > 29995) nrem = 29995;
+                    MEM16(0x6560B8u + p * 2u) = (uint16_t)(nrem + 5);
+                }
+            } else if (op == OP_LOCATE) {
+                int32_t v = (int32_t)MEM16(0x6560B8u + p * 2u);
+                if (v > 5) {
+                    int32_t nrem = new_mode ? v * 2 : (v + 1) / 2;
+                    if (nrem < 6) nrem = 6;
+                    if (nrem > 30000) nrem = 30000;
+                    MEM16(0x6560B8u + p * 2u) = (uint16_t)nrem;
+                }
+            }
+        }
+        uint32_t pi = MEM32(0x74F83Cu) & 3u;
+        uint32_t kf_addrs[2] = { 0x74F2F6u + pi * 444u, 0x74F2F8u + pi * 444u };
+        for (int i = 0; i < 2; i++) {
+            int32_t v = (int32_t)(int16_t)MEM16(kf_addrs[i]);
+            if (v > 0 && v <= 10000) {
+                int32_t nv = new_mode ? v * 2 : (v + 1) / 2;
+                if (nv < 1) nv = 1;
+                if (nv > 20000) nv = 20000;
+                MEM16(kf_addrs[i]) = (uint16_t)nv;
+            }
+        }
+        for (uint32_t slot = 0; slot < 10u; slot++) {
+            uint32_t base = 0x77F280u + slot * 0x4E0u;
+            if (MEM32(base + 0x4D0u) != 5u) continue;
+            uint16_t s = MEM16(base + 0x4D8u);
+            if (new_mode && s > 6u && s <= 180u) MEM16(base + 0x4D8u) = (uint16_t)(s * 2u);
+            else if (!new_mode && s > 12u && s <= 360u) MEM16(base + 0x4D8u) = (uint16_t)((s + 1u) / 2u);
+        }
+    }
+    g_applied_2x = new_mode;
+    slog("timers %s: %d timed cmds scaled\n", new_mode ? "2x" : "1x", n_scaled);
+}
+
+static uint32_t car_at(int32_t id);
+
+/* Thread-safe pure read-only script object coordinate lookup (world pixels) */
+static int obj_where_ro(int32_t line, int32_t *wx_out, int32_t *wy_out) {
+    if (line <= 0 || (uint32_t)line >= NLINES) return 0;
+    int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)line);
+    if (o < 0 || (uint32_t)o >= MAXOBJ) return 0;
+    uint32_t a = OBJS + (uint32_t)o * 32u;
+    int32_t t = (int32_t)MEM32(a);
+    int32_t id = (int32_t)MEM32(a + 4u);
+    if (t == 0 || t == 5 || t == 6 || t == 18 || t == 21 || t == 22 || t == 27) {
+        if (id >= 0 && id < 1024) {
+            uint32_t c = car_at(id);
+            if ((int16_t)MEM16(c + 8u) != -1) {
+                int32_t x = (int32_t)MEM32(c + 0x48u) >> 16;
+                int32_t y = (int32_t)MEM32(c + 0x5Cu) >> 16;
+                if (x > 0 && x < 16384 && y > 0 && y < 16384) {
+                    *wx_out = x, *wy_out = y;
+                    return 1;
+                }
+            }
+        }
+    } else if (t == 3 || t == 99) {
+        if (id >= 0 && id < 512) {
+            uint32_t ped = PEDS + (uint32_t)id * 0x100u;
+            int32_t x = (int32_t)MEM32(ped + 0x90u) >> 16;
+            int32_t y = (int32_t)MEM32(ped + 0x94u) >> 16;
+            if (x > 0 && x < 16384 && y > 0 && y < 16384) {
+                *wx_out = x, *wy_out = y;
+                return 1;
+            }
+        }
+    }
+    int32_t ox = (int32_t)MEM32(a + 0x10u);
+    int32_t oy = (int32_t)MEM32(a + 0x14u);
+    if (t == 1 || t == 4 || t == 10 || t == 24) {
+        if (ox > 0 && ox < 16384 && oy > 0 && oy < 16384) { *wx_out = ox, *wy_out = oy; return 1; }
+        return 0;
+    }
+    if (ox > 0 && ox < 256 && oy > 0 && oy < 256) {
+        *wx_out = ox * 64 + 32, *wy_out = oy * 64 + 32;
+        return 1;
+    }
+    if (ox >= 256 && ox < 16384 && oy >= 256 && oy < 16384) {
+        *wx_out = ox, *wy_out = oy;
+        return 1;
+    }
+    return 0;
+}
+
+static int player_pos_ro(int32_t *wx_out, int32_t *wy_out, int *on_foot_out, uint32_t *ent_id_out) {
+    uint32_t r = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(r + 0xA4u) == 2u;
+    uint32_t id = MEM32(r + 0xA8u) & 0xFFFFu;
+    if (on_foot_out) *on_foot_out = on_foot;
+    if (ent_id_out) *ent_id_out = id;
+    if (on_foot) {
+        if (id >= 512u) return 0;
+        uint32_t ped = PEDS + id * 0x100u;
+        *wx_out = (int32_t)MEM32(ped + 0x90u) >> 16;
+        *wy_out = (int32_t)MEM32(ped + 0x94u) >> 16;
+        return 1;
+    }
+    if (id >= 1024u) return 0;
+    uint32_t c = car_at((int32_t)id);
+    *wx_out = (int32_t)MEM32(c + 0x48u) >> 16;
+    *wy_out = (int32_t)MEM32(c + 0x5Cu) >> 16;
+    return 1;
+}
+
+static int active_arrow_pos_ro(int32_t *wx_out, int32_t *wy_out) {
+    if (MEM32(0x784234u) == 0u) return 0;
+    uint32_t kind = MEM32(0x784744u);
+    if (kind == 1u) {
+        int32_t x = (int32_t)MEM32(0x78474Cu) >> 16;
+        int32_t y = (int32_t)MEM32(0x784750u) >> 16;
+        if (x > 0 && x < 16384 && y > 0 && y < 16384) { *wx_out = x, *wy_out = y; return 1; }
+    } else if (kind == 2u) {
+        uint32_t cid = MEM16(0x784748u);
+        if (cid < 1024u) {
+            uint32_t c = car_at((int32_t)cid);
+            int32_t x = (int32_t)MEM32(c + 0x48u) >> 16;
+            int32_t y = (int32_t)MEM32(c + 0x5Cu) >> 16;
+            if (x > 0 && x < 16384 && y > 0 && y < 16384) { *wx_out = x, *wy_out = y; return 1; }
+        }
+    } else if (kind == 3u) {
+        uint32_t pid = MEM16(0x784748u);
+        if (pid < 512u) {
+            uint32_t ped = PEDS + pid * 0x100u;
+            int32_t x = (int32_t)MEM32(ped + 0x90u) >> 16;
+            int32_t y = (int32_t)MEM32(ped + 0x94u) >> 16;
+            if (x > 0 && x < 16384 && y > 0 && y < 16384) { *wx_out = x, *wy_out = y; return 1; }
+        }
+    }
+    return 0;
+}
+
+int joyride_savegame_active_timer(joyride_timer_info_t *out) {
+    if (out) memset(out, 0, sizeof *out);
+    if (joyride_game != 1 || g_menus || g_ncmd == 0 || !out) return 0;
+
+    int32_t pwx = 0, pwy = 0;
+    int on_foot = 1;
+    uint32_t pl_ent = 0xFFFFFFFFu;
+    int have_pl = player_pos_ro(&pwx, &pwy, &on_foot, &pl_ent);
+
+    /* 1. Armed timed car bomb (car +0x9C == 2, fuse ticks in +0xA0 at 25 Hz) */
+    uint32_t ncars = MEM32(0x501554u);
+    if (ncars > 400u) ncars = 400u;
+    int best_bomb_ticks = 0;
+    uint32_t best_bomb_cid = 0;
+    int32_t best_bomb_x = 0, best_bomb_y = 0;
+    for (uint32_t i = 0; i < ncars; i++) {
+        uint32_t c = car_at((int32_t)i);
+        if ((int16_t)MEM16(c + 8u) == -1 || (int16_t)MEM16(c + 0xFCu) >= 100) continue;
+        if (MEM32(c + 0x9Cu) != 2u) continue;
+        int ticks = (int)MEM16(c + 0xA0u);
+        if (ticks <= 0 || ticks > 5000) continue;
+        int32_t cx = (int32_t)MEM32(c + 0x48u) >> 16;
+        int32_t cy = (int32_t)MEM32(c + 0x5Cu) >> 16;
+        int is_pl_car = (!on_foot && i == pl_ent);
+        if (!is_pl_car && have_pl && hypotf((float)(cx - pwx), (float)(cy - pwy)) > 768.0f) continue;
+        if (!best_bomb_ticks || ticks < best_bomb_ticks) {
+            best_bomb_ticks = ticks;
+            best_bomb_cid = i;
+            best_bomb_x = cx, best_bomb_y = cy;
+        }
+    }
+    if (best_bomb_ticks > 0) {
+        int in_bomb = (!on_foot && best_bomb_cid == pl_ent);
+        out->active = 1;
+        out->kind = JOYRIDE_TIMER_BOMB;
+        out->timer_id = 0x50000u | best_bomb_cid;
+        out->secs_left = (best_bomb_ticks + 24) / 25;
+        out->total_secs = 0;
+        out->doubled = 0;
+        out->has_target = 1;
+        out->target_wx = best_bomb_x;
+        out->target_wy = best_bomb_y;
+        snprintf(out->why, sizeof out->why, "CAR BOMB ARMED");
+        snprintf(out->what, sizeof out->what, "%s", in_bomb ? "BAIL OUT & GET CLEAR!" : "GET CLEAR OF BLAST!");
+        return 1;
+    }
+
+    /* 2. Active Kill Frenzy (player KF timer or TF_FRENZY SURVIVE + live FRENZY_CHECK score) */
+    uint32_t pi = MEM32(0x74F83Cu) & 3u;
+    int kf1 = (int)(int16_t)MEM16(0x74F2F6u + pi * 444u);
+    int kf2 = (int)(int16_t)MEM16(0x74F2F8u + pi * 444u);
+    int kf_ticks = kf1 > 0 ? kf1 : (kf2 > 0 ? kf2 : 0);
+    int best_fr_c = -1, best_fr_rem = 0, best_fr_tot = 0;
+    int have_fr_score = 0;
+    int32_t fr_cur = 0, fr_goal = 0;
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+        uint32_t c = MEM16(0x676620u + p * 2u);
+        if (c >= g_ncmd) continue;
+        uint16_t op = MEM16(CMDS + c * 24u);
+        if (op == OP_SURVIVE && (g_cmd_tflags[c] & TF_FRENZY)) {
+            int32_t rem = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+            if (rem > 0 && (best_fr_c < 0 || rem < best_fr_rem)) {
+                best_fr_c = (int)c;
+                best_fr_rem = rem;
+                best_fr_tot = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+            }
+        } else if (op == OP_FRENZY_CHECK) {
+            int32_t goal = (int32_t)MEM32(CMDS + c * 24u + 0x04u);
+            int32_t base_sc = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+            if (goal > 0) {
+                int32_t cur = (int32_t)MEM32(0x74F160u + pi * 444u + 0xDCu) - base_sc;
+                if (cur < 0) cur = 0;
+                have_fr_score = 1;
+                fr_cur = cur;
+                fr_goal = goal;
+            }
+        }
+    }
+    if (best_fr_c >= 0 || kf_ticks > 0) {
+        out->active = 1;
+        out->kind = JOYRIDE_TIMER_FRENZY;
+        if (best_fr_c >= 0) {
+            out->timer_id = 0x20000u | (uint32_t)best_fr_c;
+            out->secs_left = (best_fr_rem + 24) / 25;
+            out->total_secs = (best_fr_tot + 24) / 25;
+            out->doubled = (g_applied_2x == 1) && ((g_cmd_tflags[best_fr_c] & TF_SCALE_2X) != 0);
+        } else {
+            out->timer_id = 0x28000u | (kf1 > 0 ? 1u : 2u);
+            out->secs_left = (kf_ticks + 24) / 25;
+            out->total_secs = 0;
+            out->doubled = (g_applied_2x == 1);
+        }
+        out->has_score = have_fr_score;
+        out->score_cur = fr_cur;
+        out->score_goal = fr_goal;
+        snprintf(out->why, sizeof out->why, "KILL FRENZY");
+        if (have_fr_score && fr_goal > 0)
+            snprintf(out->what, sizeof out->what, "SCORE $%d / $%d BEFORE TIME UP", (int)fr_cur, (int)fr_goal);
+        else
+            snprintf(out->what, sizeof out->what, "CAUSE MAXIMUM CHAOS!");
+        return 1;
+    }
+
+    /* 3. Pre-ring SURVIVE right before P_BRIEF_TIMED -> ANSWER / GOTO_DROPOFF (visible from t=0!) */
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+        uint32_t c = MEM16(0x676620u + p * 2u);
+        if (c + 2u >= g_ncmd || !(g_cmd_tflags[c] & TF_PRE_RING)) continue;
+        if (MEM16(CMDS + c * 24u) != OP_SURVIVE) continue;
+        int32_t rem = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+        if (rem <= 0) continue;
+        uint16_t op2 = MEM16(CMDS + (c + 2u) * 24u);
+        int32_t a1_2 = (int32_t)MEM32(CMDS + (c + 2u) * 24u + 0x04u);
+        int32_t a4_2 = (int32_t)MEM32(CMDS + (c + 2u) * 24u + 0x10u);
+        int phase2_s = (op2 == OP_ANSWER) ? (a4_2 * 2) : ((a4_2 * 8 + 24) / 25);
+        int surv_tot = ((int32_t)MEM32(CMDS + c * 24u + 0x10u) + 24) / 25;
+        out->active = 1;
+        out->kind = (op2 == OP_ANSWER) ? JOYRIDE_TIMER_PHONE : JOYRIDE_TIMER_DROPOFF;
+        out->timer_id = 0x10000u | (c + 2u);
+        out->secs_left = (rem + 24) / 25 + phase2_s;
+        out->total_secs = surv_tot + phase2_s;
+        out->doubled = (g_applied_2x == 1) && ((g_cmd_tflags[c] & TF_SCALE_2X) != 0);
+        out->pre_ring = 1;
+        out->has_target = obj_where_ro(a1_2, &out->target_wx, &out->target_wy);
+        if (!out->has_target) out->has_target = active_arrow_pos_ro(&out->target_wx, &out->target_wy);
+        snprintf(out->why, sizeof out->why, "%s",
+                 op2 == OP_ANSWER ? "TIMED PAYPHONE CALL" : "TIMED DROP-OFF");
+        snprintf(out->what, sizeof out->what, "%s",
+                 op2 == OP_ANSWER ? "RACE TO RINGING PAYPHONE" : "DRIVE TO DROP-OFF ZONE");
+        return 1;
+    }
+
+    /* 4. Active timed objective commands (ANSWER, GOTO_DROPOFF, GOTO, LOCATE, LOCATE_STOPPED, STEAL, DESTROY) */
+    int best_s = 0, best_tot = 0, best_doubled = 0;
+    uint32_t best_c = 0;
+    uint16_t best_op = 0;
+    int32_t best_a1 = 0;
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+        uint32_t c = MEM16(0x676620u + p * 2u);
+        if (c >= g_ncmd) continue;
+        uint16_t op = MEM16(CMDS + c * 24u);
+        int32_t a1 = (int32_t)MEM32(CMDS + c * 24u + 0x04u);
+        int32_t a3 = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+        int32_t a4 = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+        if (cmd_of_line(a3) == (int32_t)c || g_orig_arg4[c] <= 0) continue;
+        int sl = 0, tot = 0;
+        int dbl = (g_applied_2x == 1) && ((g_cmd_tflags[c] & TF_SCALE_2X) != 0);
+        if (op == OP_ANSWER) {
+            int v = (int)MEM16(0x6560B8u + p * 2u);
+            if (v <= 10 || a4 <= 0) continue;
+            sl = (v - 10) * 2;
+            tot = a4 * 2;
+        } else if (op == OP_GOTO_DROPOFF) {
+            if (a4 <= 0) continue;
+            sl = (a4 * 8 + 24) / 25;
+            tot = ((g_orig_arg4[c] * (dbl ? 2 : 1)) * 8 + 24) / 25;
+        } else if (op == OP_GOTO || op == OP_STEAL || op == OP_LOCATE_STOPPED || op == OP_DESTROY) {
+            int v = (int)MEM16(0x6560B8u + p * 2u);
+            if (v <= 5 || a4 <= 0) continue;
+            sl = (v - 5 + 24) / 25;
+            tot = (a4 + 24) / 25;
+        } else if (op == OP_LOCATE) {
+            int v = (int)MEM16(0x6560B8u + p * 2u);
+            if (v <= 5 || a4 <= 0) continue;
+            sl = (v + 24) / 25;
+            tot = (a4 + 24) / 25;
+        } else {
+            continue;
+        }
+        if (sl > 0 && (!best_s || sl < best_s)) {
+            best_s = sl;
+            best_tot = tot;
+            best_doubled = dbl;
+            best_c = c;
+            best_op = op;
+            best_a1 = a1;
+        }
+    }
+    if (best_s > 0) {
+        out->active = 1;
+        out->timer_id = 0x10000u | best_c;
+        out->secs_left = best_s;
+        out->total_secs = best_tot;
+        out->doubled = best_doubled;
+        out->has_target = obj_where_ro(best_a1, &out->target_wx, &out->target_wy);
+        if (!out->has_target) out->has_target = active_arrow_pos_ro(&out->target_wx, &out->target_wy);
+        switch (best_op) {
+        case OP_ANSWER:
+            out->kind = JOYRIDE_TIMER_PHONE;
+            snprintf(out->why, sizeof out->why, "TIMED PAYPHONE CALL");
+            snprintf(out->what, sizeof out->what, "ANSWER THE RINGING PAYPHONE");
+            break;
+        case OP_GOTO_DROPOFF:
+            out->kind = JOYRIDE_TIMER_DROPOFF;
+            snprintf(out->why, sizeof out->why, "TIMED DROP-OFF");
+            snprintf(out->what, sizeof out->what, "DELIVER VEHICLE TO DROP-OFF");
+            break;
+        case OP_STEAL:
+            out->kind = JOYRIDE_TIMER_MISSION;
+            snprintf(out->why, sizeof out->why, "TIMED VEHICLE THEFT");
+            snprintf(out->what, sizeof out->what, "STEAL THE TARGET VEHICLE");
+            break;
+        case OP_DESTROY:
+            out->kind = JOYRIDE_TIMER_MISSION;
+            snprintf(out->why, sizeof out->why, "TIMED TAKEDOWN");
+            snprintf(out->what, sizeof out->what, "DESTROY THE TARGET");
+            break;
+        case OP_LOCATE_STOPPED:
+            out->kind = JOYRIDE_TIMER_MISSION;
+            snprintf(out->why, sizeof out->why, "TIMED RENDEZVOUS");
+            snprintf(out->what, sizeof out->what, "STOP AT THE TARGET MARKER");
+            break;
+        default:
+            out->kind = JOYRIDE_TIMER_MISSION;
+            snprintf(out->why, sizeof out->why, "TIMED OBJECTIVE");
+            snprintf(out->what, sizeof out->what, "REACH THE TARGET MARKER");
+            break;
+        }
+        return 1;
+    }
+
+    /* 5. Active TF_DEADLINE SURVIVE watchdog */
+    int best_dl_c = -1, best_dl_rem = 0, best_dl_tot = 0;
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+        uint32_t c = MEM16(0x676620u + p * 2u);
+        if (c >= g_ncmd || !(g_cmd_tflags[c] & TF_DEADLINE)) continue;
+        if (MEM16(CMDS + c * 24u) != OP_SURVIVE) continue;
+        int32_t rem = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+        if (rem > 0 && (best_dl_c < 0 || rem < best_dl_rem)) {
+            best_dl_c = (int)c;
+            best_dl_rem = rem;
+            best_dl_tot = (int32_t)MEM32(CMDS + c * 24u + 0x10u);
+        }
+    }
+    if (best_dl_c >= 0) {
+        out->active = 1;
+        out->kind = JOYRIDE_TIMER_DEADLINE;
+        out->timer_id = 0x30000u | (uint32_t)best_dl_c;
+        out->secs_left = (best_dl_rem + 24) / 25;
+        out->total_secs = (best_dl_tot + 24) / 25;
+        out->doubled = (g_applied_2x == 1) && ((g_cmd_tflags[best_dl_c] & TF_SCALE_2X) != 0);
+        out->has_target = active_arrow_pos_ro(&out->target_wx, &out->target_wy);
+        snprintf(out->why, sizeof out->why, "MISSION TIME LIMIT");
+        snprintf(out->what, sizeof out->what, "%s",
+                 out->has_target ? "COMPLETE OBJECTIVE AT MARKER" : "COMPLETE OBJECTIVE BEFORE TIME UP");
+        return 1;
+    }
+
+    /* 6. Fallback: active state-5 native belt pager countdown */
+    for (uint32_t slot = 0; slot < 10u; slot++) {
+        uint32_t base = 0x77F280u + slot * 0x4E0u;
+        if (MEM32(base + 0x4D0u) != 5u) continue;
+        int secs = (int)MEM16(base + 0x4D8u);
+        if (secs <= 0) continue;
+        int is_fuse = (secs <= 6);
+        out->active = 1;
+        out->kind = is_fuse ? JOYRIDE_TIMER_BOMB : JOYRIDE_TIMER_PAGER;
+        out->timer_id = 0x40000u | (MEM32(base + 0x4D4u) & 0xFFFFu);
+        out->secs_left = secs;
+        out->total_secs = 0;
+        out->doubled = (g_applied_2x == 1) && !is_fuse && secs <= 360;
+        out->has_target = active_arrow_pos_ro(&out->target_wx, &out->target_wy);
+        snprintf(out->why, sizeof out->why, "%s", is_fuse ? "EXPLOSIVE FUSE" : "MISSION COUNTDOWN");
+        snprintf(out->what, sizeof out->what, "%s",
+                 is_fuse ? "GET CLEAR!" : (out->has_target ? "FOLLOW MARKER BEFORE TIME UP" : "COMPLETE TASK BEFORE TIME UP"));
+        return 1;
+    }
+    return 0;
+}
+
 static void city_free(city_t *c) {
     free(c->cmds), free(c->objs), free(c->cars);
     c->cmds = c->objs = NULL, c->cars = NULL;
 }
 static int city_alloc(city_t *c) {
     city_free(c);
-    c->cmds = malloc(CMDBYTES ? CMDBYTES : 1);
-    c->objs = malloc((size_t)(g_nobj ? g_nobj : 1) * 32u);
+    memset(c->proc, 0, sizeof c->proc);
+    memset(c->trig, 0, sizeof c->trig);
+    c->cmds = calloc(CMDBYTES ? CMDBYTES : 1, 1);
+    c->objs = calloc((size_t)(g_nobj ? g_nobj : 1) * 32u, 1);
     c->cars = calloc(g_nobj ? g_nobj : 1, sizeof *c->cars);
     return c->cmds && c->objs && c->cars;
 }
@@ -596,6 +1261,7 @@ static void retry_now(void) {
     for (uint32_t i = 0; i < g_nobj * 32u; i++) MEM8(OBJS + i) = r->objs[i];
     for (uint32_t i = 0; i < TRIGBYTES; i++) MEM8(TRIGS + i) = r->trig[i];
     put_script(r->proc, r->cmds);
+    apply_timer_scale(-1, (joyride_cfg.timer_2x && joyride_net_driveby() < 0) ? 1 : 0);
     /* not in the old one's place in the cars: what burns there (a wreck's
      * fire) is the place's, and would burn on the new car. Its +0x139 set
      * keeps the game's search for a free one (0x407AB0) off it */
@@ -818,6 +1484,9 @@ void joyride_savegame_step(void) {
         g_stage_cand_t0 = 0;
         g_death_banner_ms = 0;
         fail_texts();
+        classify_timed_cmds();
+        g_applied_2x = -1;
+        apply_timer_scale(-1, (joyride_cfg.timer_2x && joyride_net_driveby() < 0) ? 1 : 0);
         load();
         find_counters();
         checkpoint(1);
@@ -838,9 +1507,33 @@ void joyride_savegame_step(void) {
         put_script(g_pend_proc, g_pend_cmd);
         free(g_pend_proc), free(g_pend_cmd);
         g_pend_proc = g_pend_cmd = NULL;
+        apply_timer_scale(-1, (joyride_cfg.timer_2x && joyride_net_driveby() < 0) ? 1 : 0);
         checkpoint(1);
         slog("processes put back\n");
         return;
+    }
+    {
+        int want_2x = (joyride_cfg.timer_2x && joyride_net_driveby() < 0) ? 1 : 0;
+        if (want_2x != g_applied_2x && g_ncmd > 0) apply_timer_scale(g_applied_2x, want_2x);
+        /* Pre-ring SURVIVE arrival fast-forward: if player arrives within 3 blocks (192 px)
+         * of the target phone or drop-off, ring / activate immediately instead of waiting! */
+        int32_t pwx = 0, pwy = 0;
+        if (g_ncmd > 0 && player_pos_ro(&pwx, &pwy, NULL, NULL)) {
+            for (uint32_t p = 0; p < 32u; p++) {
+                if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+                uint32_t c = MEM16(0x676620u + p * 2u);
+                if (c + 2u >= g_ncmd || !(g_cmd_tflags[c] & TF_PRE_RING)) continue;
+                if (MEM16(CMDS + c * 24u) != OP_SURVIVE) continue;
+                int32_t rem = (int32_t)MEM32(CMDS + c * 24u + 0x0Cu);
+                if (rem <= 8) continue;
+                int32_t tline = (int32_t)MEM32(CMDS + (c + 2u) * 24u + 0x04u);
+                int32_t twx = 0, twy = 0;
+                if (obj_where_ro(tline, &twx, &twy) &&
+                    hypotf((float)(twx - pwx), (float)(twy - pwy)) <= 192.0f) {
+                    MEM32(CMDS + c * 24u + 0x0Cu) = 8u;
+                }
+            }
+        }
     }
     int fail = fail_shown();
     if (g_retry && !fail && !g_fail_on && joyride_cfg.retry && g_rcity.objs &&

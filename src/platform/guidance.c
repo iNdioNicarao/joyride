@@ -47,6 +47,14 @@ static void clean_text(const char *in, char *out, size_t cap) {
     out[j] = 0;
 }
 
+static int starts_with_ci(const char *s, const char *pfx) {
+    while (*pfx) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pfx)) return 0;
+        s++, pfx++;
+    }
+    return 1;
+}
+
 static void read_guest_cstr(uint32_t va, char *out, size_t cap) {
     out[0] = 0;
     if (!valid_guest_ptr(va) || cap < 2) return;
@@ -84,6 +92,13 @@ static int g_nbriefs;
 static uint64_t g_recall_until_ms;
 static uint64_t g_recall_dur_ms;
 static uint64_t g_boost_until_ms;
+
+/* live mission / event timer HUD state (polled from savegame.c) */
+static joyride_timer_info_t g_tinfo;
+static uint32_t g_cur_timer_id;
+static int g_cur_timer_total;
+static uint64_t g_timer_flash_until_ms;
+static char g_timer_brief[160];
 
 static void brief_push(const char *txt) {
     if (!txt || strlen(txt) < 4) return;
@@ -326,6 +341,7 @@ void joyride_guidance_step(void) {
     last_ms = now;
 
     if (joyride_game == 2) {
+        g_tinfo.active = 0;
         uint32_t hud = MEM32(0x672F40u);
         if (valid_guest_ptr(hud)) {
             char buf[240];
@@ -397,6 +413,51 @@ void joyride_guidance_step(void) {
         if (valid_guest_ptr(hp)) {
             read_guest_cstr(hp, buf, sizeof buf);
             if (buf[0]) brief_push(buf);
+        }
+    }
+    /* Capture scrolling GTA 1 native belt-pager messages (state == 0) into brief log */
+    if (MEM8(0x7850F4u) != 0) {
+        uint32_t slot = MEM32(0x78425Cu);
+        if (slot < 10u) {
+            uint32_t pbase = 0x77F280u + slot * 0x4E0u;
+            if (MEM32(pbase + 0x4D0u) == 0u) {
+                read_guest_cstr(pbase, buf, sizeof buf);
+                int has_alpha = 0;
+                for (const char *q = buf; *q; q++)
+                    if (isalpha((unsigned char)*q)) { has_alpha = 1; break; }
+                if (has_alpha && !starts_with_ci(buf, "Time left")) {
+                    brief_push(buf);
+                }
+            }
+        }
+    }
+
+    /* Poll active mission/event timer and latch initial total + start alert */
+    {
+        joyride_timer_info_t ti;
+        if (joyride_savegame_active_timer(&ti)) {
+            if (!g_tinfo.active || ti.timer_id != g_cur_timer_id) {
+                g_cur_timer_id = ti.timer_id;
+                g_cur_timer_total = ti.total_secs > 0 ? ti.total_secs : ti.secs_left;
+                if (g_cur_timer_total < ti.secs_left) g_cur_timer_total = ti.secs_left;
+                g_timer_flash_until_ms = now + 2200u;
+                g_timer_brief[0] = 0;
+                uint64_t max_age = (ti.kind == JOYRIDE_TIMER_FRENZY) ? 3500u : 180000u;
+                if (g_nbriefs > 0 && now - g_brief_ms[0] <= max_age)
+                    snprintf(g_timer_brief, sizeof g_timer_brief, "%s", g_briefs[0]);
+                if (joyride_cfg.rumble && ti.kind != JOYRIDE_TIMER_PAGER)
+                    joyride_pad_rumble(14000, 22000, 60);
+            } else {
+                if (ti.total_secs > g_cur_timer_total) g_cur_timer_total = ti.total_secs;
+                if (ti.secs_left > g_cur_timer_total) g_cur_timer_total = ti.secs_left;
+                if (g_nbriefs > 0 && g_brief_ms[0] + 1500u >= now)
+                    snprintf(g_timer_brief, sizeof g_timer_brief, "%s", g_briefs[0]);
+            }
+            g_tinfo = ti;
+        } else {
+            g_tinfo.active = 0;
+            g_cur_timer_id = 0;
+            g_cur_timer_total = 0;
         }
     }
 
@@ -1126,6 +1187,7 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
     float radar_r = joyride_cfg.radar == 2 ? (float)h * 0.27f : (joyride_cfg.radar == 1 ? (float)h * 0.20f : 0.0f);
     float radar_lift = 0.0f;
     if (joyride_game == 2) {
+        g_tinfo.active = 0;
         uint32_t hud = MEM32(0x672F40u);
         if (valid_guest_ptr(hud) && MEM32(hud + 0xE4u + 0x6F8u) != 0) radar_lift = (float)h * 0.11f;
     } else if (MEM8(0x784740u) != 0 || MEM8(0x77E7A4u) != 0) {
@@ -1903,6 +1965,179 @@ static int wrap_card_text(const char *src, int maxc, char out[][64], int max_lin
     return n;
 }
 
+static void draw_active_timer_hud(SDL_Renderer *r, int w, int h, int src_ph) {
+    if (joyride_game != 1 || !g_tinfo.active || joyride_pager_open()) return;
+    uint64_t now = SDL_GetTicks();
+
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float pwx = 0.0f, pwy = 0.0f;
+    if (on_foot && pid < 512u) {
+        uint32_t ped = 0x7284E0u + pid * 256u;
+        pwx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        pwy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+    } else if (!on_foot && pid < 1024u) {
+        uint32_t car = 0x4BE248u + pid * 688u;
+        pwx = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        pwy = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+    }
+
+    int sl = g_tinfo.secs_left < 0 ? 0 : g_tinfo.secs_left;
+    char tbuf[16];
+    snprintf(tbuf, sizeof tbuf, "%d:%02d", sl / 60, sl % 60);
+
+    char why_hdr[56];
+    if (g_tinfo.doubled) snprintf(why_hdr, sizeof why_hdr, "%s [2X]", g_tinfo.why);
+    else snprintf(why_hdr, sizeof why_hdr, "%s", g_tinfo.why);
+
+    char what_line[96];
+    if (g_tinfo.kind == JOYRIDE_TIMER_FRENZY && g_tinfo.has_score && g_tinfo.score_goal > 0) {
+        snprintf(what_line, sizeof what_line, "SCORE $%d / $%d", (int)g_tinfo.score_cur, (int)g_tinfo.score_goal);
+    } else if (g_tinfo.has_target && (pwx > 0.0f || pwy > 0.0f)) {
+        static const char *const k_dir8[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+        float dx = (float)g_tinfo.target_wx - pwx;
+        float dy = (float)g_tinfo.target_wy - pwy;
+        float dist_m = hypotf(dx, dy) / 64.0f * 5.0f;
+        float a = atan2f(dx, -dy);
+        if (a < 0.0f) a += 6.2831853f;
+        int di = (int)lrintf(a / 0.78539816f) & 7;
+        if (dist_m < 10.0f) snprintf(what_line, sizeof what_line, "%s (HERE)", g_tinfo.what);
+        else if (dist_m >= 1000.0f) snprintf(what_line, sizeof what_line, "%s (%.1fkm %s)", g_tinfo.what, dist_m * 0.001f, k_dir8[di]);
+        else snprintf(what_line, sizeof what_line, "%s (%dm %s)", g_tinfo.what, (int)lrintf(dist_m), k_dir8[di]);
+    } else {
+        snprintf(what_line, sizeof what_line, "%s", g_tinfo.what);
+    }
+
+    float max_cw = fminf((float)w * 0.56f, 336.0f);
+    if (max_cw < 220.0f) max_cw = fminf((float)w - 16.0f, 220.0f);
+    int max_cols = (int)((max_cw - 20.0f) / 8.0f);
+    if (max_cols > 40) max_cols = 40;
+    if (max_cols < 22) max_cols = 22;
+
+    char blines[2][64];
+    int nbrief = 0;
+    if (g_timer_brief[0] && g_tinfo.kind != JOYRIDE_TIMER_BOMB && !joyride_brief_card_active()) {
+        nbrief = wrap_card_text(g_timer_brief, max_cols, blines, 2);
+        if (nbrief == 2 && (int)(strlen(blines[0]) + strlen(blines[1]) + 2) < (int)strlen(g_timer_brief)) {
+            int l2 = (int)strlen(blines[1]);
+            if (l2 + 3 > max_cols) l2 = max_cols - 3;
+            while (l2 > 0 && blines[1][l2 - 1] == ' ') l2--;
+            blines[1][l2] = '.', blines[1][l2 + 1] = '.', blines[1][l2 + 2] = '.', blines[1][l2 + 3] = 0;
+        }
+    }
+
+    float row1_w = (float)((int)strlen(why_hdr) * 8) + (float)((int)strlen(tbuf) * 10) + 34.0f;
+    float row2_w = (float)((int)strlen(what_line) * 8) + 20.0f;
+    float cw = row1_w > row2_w ? row1_w : row2_w;
+    for (int i = 0; i < nbrief; i++) {
+        float bw_i = (float)((int)strlen(blines[i]) * 8) + 20.0f;
+        if (bw_i > cw) cw = bw_i;
+    }
+    if (cw < 216.0f) cw = 216.0f;
+    if (cw > max_cw) cw = max_cw;
+    if ((int)strlen(what_line) > max_cols) {
+        what_line[max_cols - 3] = '.', what_line[max_cols - 2] = '.', what_line[max_cols - 1] = '.', what_line[max_cols] = 0;
+    }
+
+    float ch = 34.0f + (float)nbrief * 10.0f + 5.0f;
+    float bx = 8.0f;
+    float by = 8.0f;
+    if (MEM8(0x7850F4u) != 0 && src_ph > 0) {
+        uint32_t ph_raw = MEM32(0x784768u);
+        if (ph_raw < 28u || ph_raw > 96u) ph_raw = 56u;
+        int pk = 1;
+        if (joyride_cfg.hwrender) {
+            pk = src_ph >= 1350 ? 4 : src_ph >= 900 ? 3 : src_ph >= 600 ? 2 : 1;
+            if (joyride_cfg.hud > 0 && joyride_cfg.hud + 1 > pk)
+                pk = joyride_cfg.hud + 1 <= 5 ? joyride_cfg.hud + 1 : 5;
+        }
+        float pbot = (((float)ph_raw + 12.0f) * (float)pk) * ((float)h / (float)src_ph);
+        if (pbot > (float)h * 0.36f) pbot = (float)h * 0.36f;
+        by = pbot + 6.0f;
+    } else if (src_ph > 0) {
+        uint32_t pl_idx = MEM32(0x74F83Cu) & 3u;
+        if ((int16_t)MEM16(0x74F2F6u + pl_idx * 444u) > 0 || (int16_t)MEM16(0x74F2F8u + pl_idx * 444u) > 0) {
+            int fk = joyride_cfg.hwrender ? joyride_screen_hud_scale(src_ph) : 1;
+            by = (22.0f * (float)fk) * ((float)h / (float)src_ph) + 4.0f;
+        }
+    }
+
+    int start_flash = now < g_timer_flash_until_ms;
+    int urgent = (sl <= 10 || g_tinfo.kind == JOYRIDE_TIMER_BOMB);
+    int warn = (!urgent && sl <= 25);
+    int pulse = (int)((now / 150u) & 1u);
+
+    uint8_t ar, ag, ab;
+    if (urgent) {
+        ar = 255; ag = pulse ? 68 : 115; ab = 52;
+    } else if (start_flash && pulse) {
+        ar = 255; ag = 235; ab = 75;
+    } else if (warn) {
+        ar = 255; ag = 178; ab = 42;
+    } else if (g_tinfo.kind == JOYRIDE_TIMER_FRENZY) {
+        ar = 255; ag = 108; ab = 48;
+    } else if (g_tinfo.kind == JOYRIDE_TIMER_PHONE || g_tinfo.kind == JOYRIDE_TIMER_DROPOFF) {
+        ar = 158; ag = 225; ab = 55;
+    } else {
+        ar = 240; ag = 200; ab = 45;
+    }
+
+    SDL_FRect shad = { bx + 2.0f, by + 2.0f, cw, ch };
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 145);
+    SDL_RenderFillRect(r, &shad);
+
+    SDL_FRect box = { bx, by, cw, ch };
+    SDL_SetRenderDrawColor(r, urgent ? 28 : 12, urgent ? 12 : 16, urgent ? 14 : 24, 234);
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, ar, ag, ab, 245);
+    SDL_RenderRect(r, &box);
+
+    SDL_FRect stripe = { bx + 1.0f, by + 1.0f, 3.0f, ch - 2.0f };
+    SDL_SetRenderDrawColor(r, ar, ag, ab, 255);
+    SDL_RenderFillRect(r, &stripe);
+
+    /* Row 1: WHY label on left + large 1.25x countdown on right */
+    SDL_SetRenderDrawColor(r, ar, ag, ab, 255);
+    SDL_RenderDebugText(r, bx + 9.0f, by + 5.0f, why_hdr);
+
+    const float tsc = 1.25f;
+    float tw = (float)((int)strlen(tbuf) * 8) * tsc;
+    SDL_SetRenderScale(r, tsc, tsc);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 235);
+    SDL_RenderDebugText(r, (bx + cw - tw - 7.0f) / tsc + 1.0f, (by + 4.0f) / tsc + 1.0f, tbuf);
+    SDL_SetRenderDrawColor(r, urgent ? 255 : 255, urgent ? 110 : 252, urgent ? 95 : 230, 255);
+    SDL_RenderDebugText(r, (bx + cw - tw - 7.0f) / tsc, (by + 4.0f) / tsc, tbuf);
+    SDL_SetRenderScale(r, 1.0f, 1.0f);
+
+    /* Row 2: Concrete WHAT TO DO (+ live distance & compass direction, or Frenzy $ score) */
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 230);
+    SDL_RenderDebugText(r, bx + 10.0f, by + 19.0f, what_line);
+    SDL_SetRenderDrawColor(r, 252, 252, 248, 255);
+    SDL_RenderDebugText(r, bx + 9.0f, by + 18.0f, what_line);
+
+    /* Row 3: Wrapped active brief context (if available) */
+    float ty = by + 30.0f;
+    for (int i = 0; i < nbrief; i++, ty += 10.0f) {
+        SDL_SetRenderDrawColor(r, 195, 206, 188, 240);
+        SDL_RenderDebugText(r, bx + 9.0f, ty, blines[i]);
+    }
+
+    /* Bottom remaining-time progress bar */
+    int tot = g_cur_timer_total > 0 ? g_cur_timer_total : (g_tinfo.total_secs > 0 ? g_tinfo.total_secs : sl);
+    if (tot > 0) {
+        float frac = (float)sl / (float)tot;
+        if (frac > 1.0f) frac = 1.0f;
+        if (frac < 0.0f) frac = 0.0f;
+        SDL_FRect track = { bx + 5.0f, by + ch - 4.0f, cw - 10.0f, 2.5f };
+        SDL_SetRenderDrawColor(r, 34, 40, 52, 220);
+        SDL_RenderFillRect(r, &track);
+        SDL_FRect fill = { track.x, track.y, track.w * frac, track.h };
+        SDL_SetRenderDrawColor(r, ar, ag, ab, 255);
+        SDL_RenderFillRect(r, &fill);
+    }
+}
+
 static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
     uint64_t now = SDL_GetTicks();
     if (g_nbriefs <= 0 || now >= g_recall_until_ms || joyride_pager_open()) return;
@@ -2297,12 +2532,16 @@ int joyride_pager_key(int sc, int down, int repeat) {
 
 static void draw_pager(SDL_Renderer *r, int w, int h) {
     if (!g_pager_open) return;
-    float pw = (float)w - 20.0f;
-    if (pw > 460.0f) pw = 460.0f;
-    float ph = (float)h - 24.0f;
-    if (ph > 242.0f) ph = 242.0f;
-    float px = ((float)w - pw) * 0.5f;
-    float py = ((float)h - ph) * 0.5f;
+    const float psc = 1.22f;
+    float vw = (float)w / psc;
+    float vh = (float)h / psc;
+    float pw = vw - 14.0f;
+    if (pw > 444.0f) pw = 444.0f;
+    float ph = vh - 14.0f;
+    if (ph > 268.0f) ph = 268.0f;
+    float px = (vw - pw) * 0.5f;
+    float py = (vh - ph) * 0.5f;
+    SDL_SetRenderScale(r, psc, psc);
 
     /* Drop shadow + molded 1997 charcoal plastic pager body */
     SDL_FRect shad = { px + 4.0f, py + 4.0f, pw, ph };
@@ -2382,9 +2621,14 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
     if (g_pager_tab == PAGER_TAB_MSGS) {
         int row = g_pager_row[PAGER_TAB_MSGS];
         if (row >= g_nbriefs) row = 0;
-        char hdr[52];
+        char hdr[56];
         int msec = (joyride_game == 1) ? joyride_savegame_mission_secs() : -1;
-        if (msec >= 0) snprintf(hdr, sizeof hdr, "MSG %02d/%02d   CONTRACT %02d:%02d", g_nbriefs ? row + 1 : 0, g_nbriefs, msec / 60, msec % 60);
+        if (g_tinfo.active)
+            snprintf(hdr, sizeof hdr, "MSG %02d/%02d   TIMER %d:%02d%s",
+                     g_nbriefs ? row + 1 : 0, g_nbriefs,
+                     g_tinfo.secs_left / 60, g_tinfo.secs_left % 60,
+                     g_tinfo.doubled ? " [2X]" : "");
+        else if (msec >= 0) snprintf(hdr, sizeof hdr, "MSG %02d/%02d   CONTRACT %02d:%02d", g_nbriefs ? row + 1 : 0, g_nbriefs, msec / 60, msec % 60);
         else snprintf(hdr, sizeof hdr, "INBOX %02d/%02d   FREE ROAM", g_nbriefs ? row + 1 : 0, g_nbriefs);
         SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
         SDL_RenderDebugText(r, cx0, cy0, hdr);
@@ -2394,7 +2638,7 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
             SDL_RenderDebugText(r, cx0, cy0 + 36.0f, "ANSWER A RINGING PAYPHONE FOR A JOB.");
             SDL_RenderDebugText(r, cx0, cy0 + 54.0f, "OK: PULSE OBJECTIVE BEACONS");
         } else {
-            const float msc = 1.25f;
+            const float msc = 1.18f;
             int mcols = (int)((cw / msc) / 8.0f);
             if (mcols > 44) mcols = 44;
             if (mcols < 18) mcols = 18;
@@ -2403,7 +2647,7 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
             float ly = (cy0 + 16.0f) / msc;
             float mx = cx0 / msc;
             int line_i = 0;
-            SDL_SetRenderScale(r, msc, msc);
+            SDL_SetRenderScale(r, psc * msc, psc * msc);
             while (*p && line_i < 8) {
                 while (*p == ' ') p++;
                 if (!*p) break;
@@ -2423,7 +2667,7 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
                 line_i++;
                 p += take;
             }
-            SDL_SetRenderScale(r, 1.0f, 1.0f);
+            SDL_SetRenderScale(r, psc, psc);
             SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
             SDL_RenderDebugText(r, cx0, lcd.y + lcd.h - 14.0f, "UP/DN: OLDER MSGS   OK: PULSE BEACON");
         }
@@ -2571,6 +2815,7 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
     float fw = (float)((int)strlen(foot) * 8);
     SDL_SetRenderDrawColor(r, 175, 185, 200, 255);
     SDL_RenderDebugText(r, px + (pw - fw) * 0.5f, py + ph - 16.0f, foot);
+    SDL_SetRenderScale(r, 1.0f, 1.0f);
 }
 
 int joyride_hud_overlay_active(int in_play) {
@@ -2579,6 +2824,7 @@ int joyride_hud_overlay_active(int in_play) {
     if (in_play) {
         if (joyride_map_open()) return 1;
         if (g_pager_open) return 1;
+        if (g_tinfo.active) return 1;
         if (joyride_retry_prompt_active()) return 1;
         if (g_nbriefs > 0 && SDL_GetTicks() < g_recall_until_ms) return 1;
         if (joyride_cfg.guidance) {
@@ -2602,7 +2848,7 @@ int joyride_hud_overlay_active(int in_play) {
 }
 
 int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play) {
-    (void)src_pw; (void)src_ph;
+    (void)src_pw;
     if (!joyride_hud_overlay_active(in_play) || w < 160 || h < 120) return 0;
     SDL_Surface *s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, bgra, w * 4);
     if (!s) return 0;
@@ -2622,6 +2868,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);
                 draw_takedown_hud(r, w, h);
                 draw_weapon_wheel(r, w, h);
+                draw_active_timer_hud(r, w, h, src_ph);
                 draw_recall_banner(r, w, h);
                 draw_retry_banner(r, w, h);
                 draw_pager(r, w, h);
