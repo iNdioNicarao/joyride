@@ -308,6 +308,7 @@ void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed) {
         if (pressed & BTN(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) zdelta -= 0.22f;
         int recenter = !!(pressed & (BTN(SDL_GAMEPAD_BUTTON_SOUTH) | BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)));
         joyride_map_control(pan_x, pan_y, zdelta, recenter);
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_WEST)) joyride_gps_toggle_at_cursor();
         if (pressed & (BTN(SDL_GAMEPAD_BUTTON_EAST) | BTN(SDL_GAMEPAD_BUTTON_TOUCHPAD) | BTN(SDL_GAMEPAD_BUTTON_BACK)))
             joyride_map_toggle();
         if (pressed & BTN(SDL_GAMEPAD_BUTTON_START)) {

@@ -63,6 +63,8 @@
 #include <sys/stat.h>
 #include <dirent.h>
 
+#include <SDL3/SDL.h>
+
 #include "win32hle.h"
 #include "joyride_hle.h"
 
@@ -696,12 +698,104 @@ int joyride_map_dots(float player[2], float obj[][2], int max) {
     return n;
 }
 
-/* ---- live city block-column metadata (roof occlusion & wall raycast) ----- */
+/* ---- live city block-column metadata (roof occlusion, wall raycast,
+ *      drivable road grid, districts, shops & real-time A* GPS) ------------- */
+
+#define MAX_DISTRICTS 48
+#define MAX_SHOPS     64
+#define MAX_GPS_PTS   32
 
 static char g_geom_city[64];
 static uint8_t g_col_lidmask[256][256];   /* GTA1: bit L (0=top..5=bot) has opaque lid; GTA2: bit z (0..7) */
 static uint8_t g_col_wallmask[256][256];  /* bit L/z is a solid wall/building block */
+static uint8_t g_road[256][256];          /* 0 impassable, 1 pavement/connector, 2 primary drivable road */
+static uint8_t g_road_z[256][256];        /* GTA1 top-down level L (0..5) of road; GTA2 block z */
+static joyride_district_t g_districts[MAX_DISTRICTS];
+static int g_ndistricts;
+static joyride_shop_t g_shops[MAX_SHOPS];
+static int g_nshops;
+static int32_t g_shops_section = -999;
 static int g_geom_ready;
+
+static void save_shop_discovery(void) {
+    if (!g_dir[0] || !g_geom_city[0] || g_nshops <= 0) return;
+    char path[4200];
+    snprintf(path, sizeof path, "%s/%s.shops", g_dir, g_geom_city);
+    uint64_t mask = 0;
+    for (int i = 0; i < g_nshops && i < 64; i++)
+        if (g_shops[i].discovered) mask |= (1ull << i);
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%llx\n", (unsigned long long)mask); fclose(f); }
+}
+
+static void load_shop_discovery(void) {
+    if (!g_dir[0] || !g_geom_city[0] || g_nshops <= 0) return;
+    char path[4200];
+    snprintf(path, sizeof path, "%s/%s.shops", g_dir, g_geom_city);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    unsigned long long mask = 0;
+    if (fscanf(f, "%llx", &mask) == 1) {
+        for (int i = 0; i < g_nshops && i < 64; i++)
+            if (mask & (1ull << i)) g_shops[i].discovered = 1;
+    }
+    fclose(f);
+}
+
+static void load_shops_for_section(void) {
+    if (joyride_game == 2) { g_nshops = 0; return; }
+    int32_t sec = (int32_t)MEM32(0x6B3E28u);
+    if (sec <= 0 || sec == g_shops_section) return;
+    g_shops_section = sec;
+    g_nshops = 0;
+    size_t n = 0;
+    uint8_t *ini = game_file("mission.ini", &n);
+    if (!ini || n < 16) { free(ini); return; }
+    char *txt = malloc(n + 1);
+    if (!txt) { free(ini); return; }
+    memcpy(txt, ini, n);
+    txt[n] = 0;
+    free(ini);
+
+    int in_sec = 0;
+    for (char *line = strtok(txt, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') {
+            int s = 0;
+            if (sscanf(p, "[%d]", &s) == 1) in_sec = (s == sec);
+            continue;
+        }
+        if (!in_sec) continue;
+        int id0, id1, ox, oy, oz;
+        char kw[32] = "";
+        if (sscanf(p, "%d %d (%d,%d,%d) %31s", &id0, &id1, &ox, &oy, &oz, kw) == 6) {
+            int kind = -1;
+            if (!strcasecmp(kw, "SPRAY")) kind = 0;
+            else if (!strcasecmp(kw, "BOMBSHOP")) kind = 1;
+            else if (!strcasecmp(kw, "CRANE")) kind = 2;
+            if (kind < 0 || g_nshops >= MAX_SHOPS) continue;
+            float u, v;
+            if (ox >= 256 || oy >= 256) {
+                u = (float)ox / 16384.0f;
+                v = (float)oy / 16384.0f;
+            } else {
+                u = ((float)ox + 0.5f) / 256.0f;
+                v = ((float)oy + 0.5f) / 256.0f;
+            }
+            if (u <= 0.0f || u >= 1.0f || v <= 0.0f || v >= 1.0f) continue;
+            int dup = 0;
+            for (int i = 0; i < g_nshops; i++) {
+                if (g_shops[i].kind == kind && hypotf(g_shops[i].u - u, g_shops[i].v - v) < 3.5f / 256.0f) {
+                    dup = 1; break;
+                }
+            }
+            if (!dup) g_shops[g_nshops++] = (joyride_shop_t){ u, v, kind, 0 };
+        }
+    }
+    free(txt);
+    load_shop_discovery();
+}
 
 static void ensure_city_geom(void) {
     char raw_name[64] = { 0 }, key[64] = { 0 };
@@ -715,10 +809,19 @@ static void ensure_city_geom(void) {
     if (joyride_game == 2)
         for (const char *q = raw_name; *q; q++) if (*q == '\\' || *q == '/') base_name = q + 1;
     city_key(base_name, key, sizeof key);
-    if (!key[0] || (g_geom_ready && !strcmp(key, g_geom_city))) return;
+    if (!key[0]) return;
+    if (g_geom_ready && !strcmp(key, g_geom_city)) {
+        load_shops_for_section();
+        return;
+    }
 
     memset(g_col_lidmask, 0, sizeof g_col_lidmask);
     memset(g_col_wallmask, 0, sizeof g_col_wallmask);
+    memset(g_road, 0, sizeof g_road);
+    memset(g_road_z, 4, sizeof g_road_z);
+    g_ndistricts = 0;
+    g_nshops = 0;
+    g_shops_section = -999;
     snprintf(g_geom_city, sizeof g_geom_city, "%s", key);
     g_geom_ready = 1;
 
@@ -740,7 +843,7 @@ static void ensure_city_geom(void) {
                             if (o >= cw) continue;
                             uint32_t w0 = u32(cols + 4 * (size_t)o);
                             int height = w0 & 0xFF, off = (w0 >> 8) & 0xFF;
-                            uint8_t lm = 0, wm = 0;
+                            uint8_t lm = 0, wm = 0, rd = 0, rz = 2;
                             for (int z = off; z < height && z < 8; z++) {
                                 if (o + 1 + (uint32_t)(z - off) >= cw) continue;
                                 uint32_t bi = u32(cols + 4 * (size_t)(o + 1 + (uint32_t)(z - off)));
@@ -750,10 +853,14 @@ static void ensure_city_geom(void) {
                                 if ((lid & 0x3FFu) && !(lid & 0x1000u)) lm |= (uint8_t)(1u << z);
                                 int slope = (b[11] >> 2) & 0x3F;
                                 int wall_any = (u16(b) & 0x3FFu) || (u16(b + 2) & 0x3FFu) || (u16(b + 4) & 0x3FFu) || (u16(b + 6) & 0x3FFu);
-                                if (wall_any && !slope && (b[10] & 0xF) == 0) wm |= (uint8_t)(1u << z);
+                                if (b[10] & 0xFu) { rd = 2; rz = (uint8_t)z; }
+                                else if (wall_any && !slope) wm |= (uint8_t)(1u << z);
+                                else if (!rd && (lid & 0x3FFu) && z <= 3 && !wall_any) { rd = 1; rz = (uint8_t)z; }
                             }
                             g_col_lidmask[cy][cx] = lm;
                             g_col_wallmask[cy][cx] = wm;
+                            g_road[cy][cx] = rd;
+                            g_road_z[cy][cx] = rz;
                         }
                 }
             }
@@ -765,7 +872,7 @@ static void ensure_city_geom(void) {
     size_t cn = 0;
     uint8_t *cmp = game_file(raw_name, &cn);
     if (!cmp || cn < 28 + 262144) { free(cmp); return; }
-    uint32_t col_size = u32(cmp + 16), blk_size = u32(cmp + 20);
+    uint32_t col_size = u32(cmp + 16), blk_size = u32(cmp + 20), nav_size = u32(cmp + 24);
     const uint8_t *base = cmp + 28, *cols = base + 262144, *blks = cols + col_size;
     if ((size_t)(blks - cmp) + blk_size <= cn) {
         for (int cy = 0; cy < 256; cy++)
@@ -774,7 +881,7 @@ static void ensure_city_geom(void) {
                 if (off + 2 > col_size) continue;
                 const uint8_t *c = cols + off;
                 int empty = u16(c), n = 6 - empty;
-                uint8_t lm = 0, wm = 0;
+                uint8_t lm = 0, wm = 0, rd = 0, rz = 4;
                 for (int k = 0; k < n && k < 6; k++) {
                     if ((size_t)(c + 2 + 2 * k + 2 - cols) > col_size) break;
                     uint32_t bi = u16(c + 2 + 2 * k);
@@ -785,15 +892,399 @@ static void ensure_city_geom(void) {
                     uint16_t tm = u16(b);
                     int btype = (tm >> 4) & 7;
                     if (b[7] != 0) lm |= (uint8_t)(1u << L);
-                    if (btype == 5 || (b[3] || b[4] || b[5] || b[6])) {
-                        if (btype != 2 && (tm & 0xFu) == 0) wm |= (uint8_t)(1u << L);
+                    if (btype == 2 || (tm & 0xFu) != 0) {
+                        rd = 2;
+                        rz = (uint8_t)L;
+                    } else if (btype == 5 || (b[3] || b[4] || b[5] || b[6])) {
+                        wm |= (uint8_t)(1u << L);
+                    } else if (!rd && b[7] != 0 && (btype == 0 || btype == 1) && L >= 3) {
+                        rd = 1;
+                        rz = (uint8_t)L;
                     }
                 }
                 g_col_lidmask[cy][cx] = lm;
                 g_col_wallmask[cy][cx] = wm;
+                g_road[cy][cx] = rd;
+                g_road_z[cy][cx] = rz;
             }
     }
+    /* Parse 35-byte .CMP nav district records at end of file */
+    if (nav_size >= 35u && nav_size <= cn) {
+        const uint8_t *nav = cmp + (cn - nav_size);
+        uint32_t cnt = nav_size / 35u;
+        for (uint32_t i = 0; i < cnt && g_ndistricts < MAX_DISTRICTS; i++) {
+            const uint8_t *r = nav + i * 35u;
+            int dx = r[0], dy = r[1], dw = r[2], dh = r[3];
+            if (dw <= 2 || dh <= 2 || (dw >= 220 && dh >= 220)) continue;
+            char nm[32];
+            size_t j = 0;
+            for (; j < 30 && r[5 + j]; j++) nm[j] = (char)r[5 + j];
+            while (j > 0 && nm[j - 1] == ' ') j--;
+            nm[j] = 0;
+            if (j < 2) continue;
+            joyride_district_t *d = &g_districts[g_ndistricts++];
+            d->u = ((float)dx + (float)dw * 0.5f) / 256.0f;
+            d->v = ((float)dy + (float)dh * 0.5f) / 256.0f;
+            d->uw = (float)dw / 256.0f;
+            d->vh = (float)dh / 256.0f;
+            snprintf(d->name, sizeof d->name, "%s", nm);
+        }
+    }
     free(cmp);
+    load_shops_for_section();
+}
+
+int joyride_map_districts(const joyride_district_t **out) {
+    ensure_city_geom();
+    if (out) *out = g_districts;
+    return g_ndistricts;
+}
+
+int joyride_map_shops(const joyride_shop_t **out) {
+    ensure_city_geom();
+    if (out) *out = g_shops;
+    return g_nshops;
+}
+
+void joyride_map_reveal_all_shops(void) {
+    ensure_city_geom();
+    for (int i = 0; i < g_nshops; i++) g_shops[i].discovered = 1;
+    save_shop_discovery();
+    joyride_toast("All %d city shops revealed on map", g_nshops);
+}
+
+int joyride_map_nearest_shop(int kind, float *u_out, float *v_out, float *dist_m_out) {
+    ensure_city_geom();
+    float pl[2] = { 0.5f, 0.5f }, obj[1][2];
+    joyride_map_dots(pl, obj, 1);
+    float best = 1e9f;
+    int bi = -1;
+    for (int i = 0; i < g_nshops; i++) {
+        if (g_shops[i].kind != kind) continue;
+        float d = hypotf(g_shops[i].u - pl[0], g_shops[i].v - pl[1]);
+        if (d < best) best = d, bi = i;
+    }
+    if (bi < 0) return 0;
+    g_shops[bi].discovered = 1;
+    save_shop_discovery();
+    if (u_out) *u_out = g_shops[bi].u;
+    if (v_out) *v_out = g_shops[bi].v;
+    if (dist_m_out) *dist_m_out = best * 256.0f * 5.0f;
+    return 1;
+}
+
+int joyride_map_nearest_safe_curb(int bx, int by, int *wx_out, int *wy_out, int *wz_out) {
+    ensure_city_geom();
+    if (bx < 1) bx = 1; if (bx > 254) bx = 254;
+    if (by < 1) by = 1; if (by > 254) by = 254;
+    /* Prefer a drivable road or sidewalk cell 1..4 blocks away so player doesn't spawn inside a booth */
+    for (int rad = 1; rad <= 6; rad++) {
+        for (int dy = -rad; dy <= rad; dy++) {
+            for (int dx = -rad; dx <= rad; dx++) {
+                if (abs(dx) != rad && abs(dy) != rad) continue;
+                int nx = bx + dx, ny = by + dy;
+                if (nx < 1 || nx > 254 || ny < 1 || ny > 254) continue;
+                if (g_road[ny][nx] >= 1) {
+                    if (wx_out) *wx_out = nx * 64 + 32;
+                    if (wy_out) *wy_out = ny * 64 + 32;
+                    if (wz_out) {
+                        int L = g_road_z[ny][nx];
+                        *wz_out = joyride_game == 2 ? L : (L > 1 ? (L - 1) * 64 - 1 : 63);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    if (wx_out) *wx_out = bx * 64 + 32;
+    if (wy_out) *wy_out = by * 64 + 32;
+    if (wz_out) *wz_out = joyride_game == 2 ? 2 : 255;
+    return 1;
+}
+
+/* ---- Real-time A* road GPS routing & custom map waypoint ----------------- */
+
+static float g_wp_u, g_wp_v;
+static int g_wp_active;
+static char g_wp_label[48];
+static float g_route[MAX_GPS_PTS][2];
+static int g_nroute;
+static joyride_turn_t g_turns[4];
+static int g_nturns;
+static int g_gps_last_sx = -1, g_gps_last_sy = -1, g_gps_last_gx = -1, g_gps_last_gy = -1;
+static uint64_t g_gps_last_ms;
+static int g_gps_dirty = 1;
+
+void joyride_gps_set_waypoint(float u, float v, const char *label) {
+    g_wp_u = clampf_map(u, 0.005f, 0.995f);
+    g_wp_v = clampf_map(v, 0.005f, 0.995f);
+    g_wp_active = 1;
+    snprintf(g_wp_label, sizeof g_wp_label, "%s", (label && *label) ? label : "Custom Pin");
+    g_gps_dirty = 1;
+}
+
+void joyride_gps_clear_waypoint(void) {
+    g_wp_active = 0;
+    g_wp_label[0] = 0;
+    g_gps_dirty = 1;
+}
+
+void joyride_gps_toggle_at_cursor(void) {
+    if (g_wp_active && hypotf(g_wp_u - g_map_cx, g_wp_v - g_map_cy) < 0.025f) {
+        joyride_gps_clear_waypoint();
+        joyride_toast("GPS waypoint cleared");
+    } else {
+        joyride_gps_set_waypoint(g_map_cx, g_map_cy, "Map Pin");
+        joyride_toast("GPS route set to pin");
+    }
+}
+
+int joyride_gps_waypoint(float *u_out, float *v_out, char *label_out, size_t cap) {
+    if (!g_wp_active) return 0;
+    if (u_out) *u_out = g_wp_u;
+    if (v_out) *v_out = g_wp_v;
+    if (label_out && cap > 0) snprintf(label_out, cap, "%s", g_wp_label);
+    return 1;
+}
+
+int joyride_gps_route(float pts[][2], int max_pts) {
+    int n = g_nroute < max_pts ? g_nroute : max_pts;
+    for (int i = 0; i < n; i++) pts[i][0] = g_route[i][0], pts[i][1] = g_route[i][1];
+    return n;
+}
+
+int joyride_gps_turns(joyride_turn_t *out, int max_turns) {
+    int n = g_nturns < max_turns ? g_nturns : max_turns;
+    for (int i = 0; i < n; i++) out[i] = g_turns[i];
+    return n;
+}
+
+static int snap_to_road(int bx, int by, int *ox, int *oy) {
+    if (bx < 0) bx = 0; if (bx > 255) bx = 255;
+    if (by < 0) by = 0; if (by > 255) by = 255;
+    if (g_road[by][bx] == 2) { *ox = bx; *oy = by; return 1; }
+    int best_r = -1, best_x = bx, best_y = by;
+    for (int rad = 1; rad <= 12; rad++) {
+        for (int dy = -rad; dy <= rad; dy++) {
+            for (int dx = -rad; dx <= rad; dx++) {
+                if (abs(dx) != rad && abs(dy) != rad) continue;
+                int nx = bx + dx, ny = by + dy;
+                if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
+                int r = g_road[ny][nx];
+                if (r == 2) { *ox = nx; *oy = ny; return 1; }
+                if (r == 1 && best_r < 1) { best_r = 1; best_x = nx; best_y = ny; }
+            }
+        }
+        if (best_r == 1 && rad >= 3) break;
+    }
+    *ox = best_x; *oy = best_y;
+    return best_r >= 1 || g_road[by][bx] >= 1;
+}
+
+/* Generation-stamped 256x256 A* workspace (zero memset per run) */
+static uint32_t g_ast_seen[65536];
+static uint32_t g_ast_closed[65536];
+static uint32_t g_ast_g[65536];
+static uint16_t g_ast_par[65536];
+static uint8_t  g_ast_dir[65536];
+static uint32_t g_ast_gen = 1;
+typedef struct { uint32_t f; uint16_t idx; } heap_node_t;
+static heap_node_t g_heap[65536];
+
+static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, float tgt_u, float tgt_v) {
+    g_nroute = 0;
+    g_nturns = 0;
+    int rsx, rsy, rgx, rgy;
+    if (!snap_to_road(sx, sy, &rsx, &rsy) || !snap_to_road(gx, gy, &rgx, &rgy)) return;
+    if (rsx == rgx && rsy == rgy) return;
+
+    if (++g_ast_gen == 0u) {
+        memset(g_ast_seen, 0, sizeof g_ast_seen);
+        memset(g_ast_closed, 0, sizeof g_ast_closed);
+        g_ast_gen = 1u;
+    }
+    uint32_t gen = g_ast_gen;
+    uint16_t start = (uint16_t)(rsy * 256 + rsx);
+    uint16_t goal  = (uint16_t)(rgy * 256 + rgx);
+
+    int hsz = 0;
+    g_ast_seen[start] = gen;
+    g_ast_g[start] = 0;
+    g_ast_par[start] = start;
+    g_ast_dir[start] = 4;
+    g_heap[hsz++] = (heap_node_t){ (uint32_t)(10 * (abs(rgx - rsx) + abs(rgy - rsy))), start };
+
+    static const int kdx[4] = { 0, 1, 0, -1 };
+    static const int kdy[4] = { -1, 0, 1, 0 };
+    int found = 0, expanded = 0;
+    uint16_t best_node = start;
+    int best_h = abs(rgx - rsx) + abs(rgy - rsy);
+
+    while (hsz > 0 && expanded < 28000) {
+        heap_node_t top = g_heap[0];
+        g_heap[0] = g_heap[--hsz];
+        int i = 0;
+        for (;;) {
+            int l = 2 * i + 1, r = l + 1, sm = i;
+            if (l < hsz && g_heap[l].f < g_heap[sm].f) sm = l;
+            if (r < hsz && g_heap[r].f < g_heap[sm].f) sm = r;
+            if (sm == i) break;
+            heap_node_t tmp = g_heap[i]; g_heap[i] = g_heap[sm]; g_heap[sm] = tmp;
+            i = sm;
+        }
+        uint16_t u = top.idx;
+        if (g_ast_closed[u] == gen) continue;
+        g_ast_closed[u] = gen;
+        expanded++;
+        if (u == goal) { found = 1; best_node = u; break; }
+        int ux = u & 255, uy = u >> 8;
+        int hu = abs(rgx - ux) + abs(rgy - uy);
+        if (hu < best_h) { best_h = hu; best_node = u; }
+        uint32_t gu = g_ast_g[u];
+        uint8_t pdir = g_ast_dir[u];
+        for (int d = 0; d < 4; d++) {
+            int nx = ux + kdx[d], ny = uy + kdy[d];
+            if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
+            uint8_t rd = g_road[ny][nx];
+            if (rd == 0) continue;
+            uint16_t v = (uint16_t)(ny * 256 + nx);
+            if (g_ast_closed[v] == gen) continue;
+            uint32_t step = (rd == 2 ? 10u : 34u) + ((pdir < 4 && pdir != (uint8_t)d) ? 3u : 0u);
+            uint32_t ng = gu + step;
+            if (g_ast_seen[v] != gen || ng < g_ast_g[v]) {
+                g_ast_seen[v] = gen;
+                g_ast_g[v] = ng;
+                g_ast_par[v] = u;
+                g_ast_dir[v] = (uint8_t)d;
+                uint32_t f = ng + (uint32_t)(10 * (abs(rgx - nx) + abs(rgy - ny)));
+                if (hsz < 65535) {
+                    int c = hsz++;
+                    g_heap[c] = (heap_node_t){ f, v };
+                    while (c > 0) {
+                        int p = (c - 1) >> 1;
+                        if (g_heap[p].f <= g_heap[c].f) break;
+                        heap_node_t tmp = g_heap[p]; g_heap[p] = g_heap[c]; g_heap[c] = tmp;
+                        c = p;
+                    }
+                }
+            }
+        }
+    }
+    uint16_t end_node = found ? goal : best_node;
+    if (end_node == start) return;
+
+    /* Backtrack raw cell path (reversed) */
+    static uint16_t raw[1024];
+    int nraw = 0;
+    uint16_t cur = end_node;
+    while (nraw < 1024) {
+        raw[nraw++] = cur;
+        if (cur == start) break;
+        cur = g_ast_par[cur];
+    }
+    if (nraw < 2) return;
+
+    /* Extract corner vertices from start -> goal */
+    static float corners[256][2];
+    int ncorn = 0;
+    corners[ncorn][0] = pl_u;
+    corners[ncorn][1] = pl_v;
+    ncorn++;
+    int prev_dx = 0, prev_dy = 0;
+    float accum_dist = 0.0f;
+    for (int i = nraw - 2; i >= 0 && ncorn < 254; i--) {
+        int px0 = raw[i + 1] & 255, py0 = raw[i + 1] >> 8;
+        int cx = raw[i] & 255, cy = raw[i] >> 8;
+        int dx = cx - px0, dy = cy - py0;
+        accum_dist += 1.0f;
+        if ((prev_dx || prev_dy) && (dx != prev_dx || dy != prev_dy)) {
+            corners[ncorn][0] = ((float)px0 + 0.5f) / 256.0f;
+            corners[ncorn][1] = ((float)py0 + 0.5f) / 256.0f;
+            ncorn++;
+            if (g_nturns < 3 && accum_dist >= 1.5f && accum_dist <= 26.0f) {
+                g_turns[g_nturns++] = (joyride_turn_t){
+                    (float)px0 + 0.5f, (float)py0 + 0.5f,
+                    (float)prev_dx, (float)prev_dy,
+                    (float)dx, (float)dy, accum_dist
+                };
+            }
+        }
+        prev_dx = dx;
+        prev_dy = dy;
+    }
+    corners[ncorn][0] = tgt_u;
+    corners[ncorn][1] = tgt_v;
+    ncorn++;
+
+    /* Fit into MAX_GPS_PTS (32) keeping start, turns near player, and goal */
+    if (ncorn <= MAX_GPS_PTS) {
+        for (int i = 0; i < ncorn; i++) g_route[i][0] = corners[i][0], g_route[i][1] = corners[i][1];
+        g_nroute = ncorn;
+    } else {
+        g_route[0][0] = corners[0][0], g_route[0][1] = corners[0][1];
+        int out_n = 1;
+        for (int i = 1; i < MAX_GPS_PTS - 1; i++) {
+            int idx = (i * (ncorn - 1)) / (MAX_GPS_PTS - 1);
+            g_route[out_n][0] = corners[idx][0], g_route[out_n][1] = corners[idx][1];
+            out_n++;
+        }
+        g_route[out_n][0] = corners[ncorn - 1][0], g_route[out_n][1] = corners[ncorn - 1][1];
+        g_nroute = out_n + 1;
+    }
+}
+
+void joyride_gps_step(void) {
+    ensure_city_geom();
+    if (!g_geom_ready) return;
+    float pl[2] = { 0.5f, 0.5f }, obj[4][2];
+    int nobj = joyride_map_dots(pl, obj, 4);
+
+    /* Auto-discover nearby shops (within 16 blocks) */
+    int newly_found = 0;
+    for (int i = 0; i < g_nshops; i++) {
+        if (g_shops[i].discovered) continue;
+        float dblk = hypotf(g_shops[i].u - pl[0], g_shops[i].v - pl[1]) * 256.0f;
+        if (dblk < 16.0f) {
+            g_shops[i].discovered = 1;
+            newly_found = 1;
+            static const char *const k_sn[3] = { "Pay 'n' Spray", "Bomb Shop", "Export Crane" };
+            joyride_toast("Map updated: %s discovered!", k_sn[g_shops[i].kind % 3]);
+        }
+    }
+    if (newly_found) save_shop_discovery();
+
+    /* Auto-clear custom waypoint when player arrives within 4 blocks */
+    if (g_wp_active && hypotf(g_wp_u - pl[0], g_wp_v - pl[1]) * 256.0f < 4.0f) {
+        joyride_gps_clear_waypoint();
+        joyride_toast("Arrived at GPS destination");
+    }
+
+    float tgt_u = 0.0f, tgt_v = 0.0f;
+    int has_tgt = 0;
+    if (g_wp_active) {
+        tgt_u = g_wp_u, tgt_v = g_wp_v, has_tgt = 1;
+    } else if (nobj > 0) {
+        tgt_u = obj[0][0], tgt_v = obj[0][1], has_tgt = 1;
+    }
+    if (!has_tgt) {
+        g_nroute = 0;
+        g_nturns = 0;
+        return;
+    }
+    int sx = (int)(pl[0] * 256.0f), sy = (int)(pl[1] * 256.0f);
+    int gx = (int)(tgt_u * 256.0f), gy = (int)(tgt_v * 256.0f);
+    uint64_t now = SDL_GetTicks();
+    if (!g_gps_dirty && now - g_gps_last_ms < 320u &&
+        abs(sx - g_gps_last_sx) < 2 && abs(sy - g_gps_last_sy) < 2 &&
+        abs(gx - g_gps_last_gx) < 2 && abs(gy - g_gps_last_gy) < 2) {
+        if (g_nroute > 0) { g_route[0][0] = pl[0]; g_route[0][1] = pl[1]; }
+        return;
+    }
+    g_gps_dirty = 0;
+    g_gps_last_ms = now;
+    g_gps_last_sx = sx; g_gps_last_sy = sy;
+    g_gps_last_gx = gx; g_gps_last_gy = gy;
+    run_astar(sx, sy, gx, gy, pl[0], pl[1], tgt_u, tgt_v);
 }
 
 int joyride_map_has_roof_above(int bx, int by, int player_z_px) {

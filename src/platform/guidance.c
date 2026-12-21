@@ -261,6 +261,7 @@ void joyride_guidance_step(void) {
         if (step != prev_step2) {
             uint32_t dsteps = step - prev_step2;
             prev_step2 = step;
+            joyride_gps_step();
             uint32_t pl = joyride_gta2_player();
             uint32_t ped = valid_guest_ptr(pl) ? MEM32(pl + 0x168u) : 0;
             uint32_t spr = valid_guest_ptr(ped) ? MEM32(ped + 0x80u) : 0;
@@ -337,6 +338,7 @@ void joyride_guidance_step(void) {
         prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
     }
     takedown_step_gta1(now);
+    joyride_gps_step();
 }
 
 /* ---- shared quick-save trigger (F5, Share hold, Options+R1) -------------- */
@@ -1424,6 +1426,50 @@ static void draw_weapon_wheel(SDL_Renderer *r, int w, int h) {
     }
 }
 
+static void draw_street_turn_arrows(SDL_Renderer *r, int w, int h) {
+    if (!joyride_cfg.guidance) return;
+    joyride_turn_t turns[2];
+    int nt = joyride_gps_turns(turns, 2);
+    if (nt <= 0) return;
+    float pulse = 0.5f + 0.5f * sinf((float)SDL_GetTicks() * 0.008f);
+    float scale_u = (joyride_game == 2) ? 1.0f : 64.0f;
+    for (int i = 0; i < nt; i++) {
+        float wx = turns[i].bx * scale_u;
+        float wy = turns[i].by * scale_u;
+        float fx = turns[i].out_x, fy = turns[i].out_y;
+        float fl = hypotf(fx, fy);
+        if (fl < 1e-3f) continue;
+        fx /= fl; fy /= fl;
+        float rx = -fy, ry = fx;
+        float step_len = 0.42f * scale_u;
+        float half_w   = 0.34f * scale_u;
+        /* Draw two staggered translucent neon-gold chevrons painted onto the intersection */
+        for (int c = 0; c < 2; c++) {
+            float off = ((float)c - 0.35f) * (0.42f * scale_u);
+            float cx = wx + fx * off, cy = wy + fy * off;
+            float tip_x, tip_y, l_x, l_y, r_x, r_y, mid_x, mid_y;
+            if (!project_world(cx + fx * step_len, cy + fy * step_len, 0.0f, w, h, &tip_x, &tip_y)) continue;
+            if (tip_x < 18.0f || tip_x > (float)w - 18.0f || tip_y < 18.0f || tip_y > (float)h - 18.0f) continue;
+            if (!project_world(cx - fx * (step_len * 0.45f) + rx * half_w, cy - fy * (step_len * 0.45f) + ry * half_w, 0.0f, w, h, &l_x, &l_y)) continue;
+            if (!project_world(cx - fx * (step_len * 0.45f) - rx * half_w, cy - fy * (step_len * 0.45f) - ry * half_w, 0.0f, w, h, &r_x, &r_y)) continue;
+            if (!project_world(cx + fx * (step_len * 0.08f), cy + fy * (step_len * 0.08f), 0.0f, w, h, &mid_x, &mid_y)) continue;
+            float al = (c == 1 ? 0.58f : 0.42f) + pulse * 0.22f;
+            SDL_Vertex v1[3] = {
+                { { tip_x, tip_y }, { 1.0f, 0.86f, 0.22f, al }, { 0, 0 } },
+                { { l_x,   l_y   }, { 1.0f, 0.62f, 0.12f, al * 0.85f }, { 0, 0 } },
+                { { mid_x, mid_y }, { 1.0f, 0.86f, 0.22f, al }, { 0, 0 } },
+            };
+            SDL_Vertex v2[3] = {
+                { { tip_x, tip_y }, { 1.0f, 0.86f, 0.22f, al }, { 0, 0 } },
+                { { mid_x, mid_y }, { 1.0f, 0.86f, 0.22f, al }, { 0, 0 } },
+                { { r_x,   r_y   }, { 1.0f, 0.62f, 0.12f, al * 0.85f }, { 0, 0 } },
+            };
+            SDL_RenderGeometry(r, NULL, v1, 3, NULL, 0);
+            SDL_RenderGeometry(r, NULL, v2, 3, NULL, 0);
+        }
+    }
+}
+
 static void draw_map_hud(SDL_Renderer *r, int w, int h) {
     float view[3], zoom = 1.0f;
     int follow = 1;
@@ -1431,8 +1477,78 @@ static void draw_map_hud(SDL_Renderer *r, int w, int h) {
     float pl[2] = { 0.5f, 0.5f }, obj[8][2];
     int n = joyride_map_dots(pl, obj, 8);
 
-    char top[160];
-    if (n > 0) {
+    /* Map square in virtual HUD coordinates (matches screen_sdl3.c map_pass) */
+    float side = (float)(w < h ? w : h) * 0.88f;
+    float mx0 = ((float)w - side) * 0.5f;
+    float my0 = ((float)h - side) * 0.5f;
+
+    /* 1. Neighborhood / District Name Labels (from .CMP nav records, non-overlapping) */
+    const joyride_district_t *dists = NULL;
+    int nd = joyride_map_districts(&dists);
+    SDL_FRect dplaced[48];
+    int ndp = 0;
+    for (int i = 0; i < nd; i++) {
+        float sx = mx0 + (dists[i].u - view[0]) / view[2] * side;
+        float sy = my0 + (dists[i].v - view[1]) / view[2] * side;
+        float sw_px = dists[i].uw / view[2] * side;
+        int len = (int)strlen(dists[i].name);
+        float tw = (float)(len * 8);
+        if (zoom < 1.3f && sw_px < tw * 0.65f) continue;
+        if (sx - tw * 0.5f < mx0 + 6.0f || sx + tw * 0.5f > mx0 + side - 6.0f) continue;
+        if (sy < my0 + 18.0f || sy > my0 + side - 18.0f) continue;
+        SDL_FRect bg = { sx - tw * 0.5f - 3.0f, sy - 5.0f, tw + 6.0f, 11.0f };
+        int clash = 0;
+        for (int k = 0; k < ndp; k++) {
+            if (bg.x < dplaced[k].x + dplaced[k].w + 2.0f && bg.x + bg.w + 2.0f > dplaced[k].x &&
+                bg.y < dplaced[k].y + dplaced[k].h + 2.0f && bg.y + bg.h + 2.0f > dplaced[k].y) {
+                clash = 1;
+                break;
+            }
+        }
+        if (clash) continue;
+        if (ndp < 48) dplaced[ndp++] = bg;
+        SDL_SetRenderDrawColor(r, 10, 12, 18, 155);
+        SDL_RenderFillRect(r, &bg);
+        SDL_SetRenderDrawColor(r, 245, 224, 155, 225);
+        SDL_RenderDebugText(r, sx - tw * 0.5f, sy - 3.5f, dists[i].name);
+    }
+
+    /* 2. Discovered Pay 'n' Spray (S), Bomb Shop (B) & Crane (C) icons */
+    const joyride_shop_t *shops = NULL;
+    int ns = joyride_map_shops(&shops);
+    for (int i = 0; i < ns; i++) {
+        if (!shops[i].discovered) continue;
+        float sx = mx0 + (shops[i].u - view[0]) / view[2] * side;
+        float sy = my0 + (shops[i].v - view[1]) / view[2] * side;
+        if (sx < mx0 + 8.0f || sx > mx0 + side - 8.0f || sy < my0 + 8.0f || sy > my0 + side - 8.0f) continue;
+        SDL_FRect ic = { sx - 6.0f, sy - 6.0f, 12.0f, 12.0f };
+        if (shops[i].kind == 0) SDL_SetRenderDrawColor(r, 20, 165, 85, 245);
+        else if (shops[i].kind == 1) SDL_SetRenderDrawColor(r, 215, 45, 45, 245);
+        else SDL_SetRenderDrawColor(r, 225, 165, 30, 245);
+        SDL_RenderFillRect(r, &ic);
+        SDL_SetRenderDrawColor(r, 12, 12, 16, 255);
+        SDL_RenderRect(r, &ic);
+        SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+        SDL_RenderDebugText(r, sx - 3.5f, sy - 4.0f, shops[i].kind == 0 ? "S" : shops[i].kind == 1 ? "B" : "C");
+    }
+
+    /* 3. Panning Cursor Crosshair (for dropping custom GPS pin with Square / W) */
+    if (!follow) {
+        float cx = mx0 + side * 0.5f, cy = my0 + side * 0.5f;
+        SDL_SetRenderDrawColor(r, 240, 110, 255, 235);
+        SDL_RenderLine(r, cx - 8.0f, cy, cx - 2.0f, cy);
+        SDL_RenderLine(r, cx + 2.0f, cy, cx + 8.0f, cy);
+        SDL_RenderLine(r, cx, cy - 8.0f, cx, cy - 2.0f);
+        SDL_RenderLine(r, cx, cy + 2.0f, cx, cy + 8.0f);
+    }
+
+    char top[180], wplbl[48] = "";
+    float wpu = 0.0f, wpv = 0.0f;
+    if (joyride_gps_waypoint(&wpu, &wpv, wplbl, sizeof wplbl)) {
+        float dist_m = hypotf(wpu - pl[0], wpv - pl[1]) * 256.0f * 5.0f;
+        snprintf(top, sizeof top, "%s  |  Zoom %.1fx  |  GPS: %s (%dm)",
+                 joyride_map_city_label(), zoom, wplbl, (int)lrintf(dist_m));
+    } else if (n > 0) {
         float dist_m = hypotf(obj[0][0] - pl[0], obj[0][1] - pl[1]) * 256.0f * 5.0f;
         snprintf(top, sizeof top, "%s  |  Zoom %.1fx (%s)  |  Target: %dm",
                  joyride_map_city_label(), zoom, follow ? "Follow" : "Free", (int)lrintf(dist_m));
@@ -1452,8 +1568,8 @@ static void draw_map_hud(SDL_Renderer *r, int w, int h) {
     SDL_RenderDebugText(r, tbox.x + 10.0f, tbox.y + 4.0f, top);
 
     const char *legend = joyride_pad_is_playstation()
-        ? "L2/R2: Zoom  Stick: Pan  Cross/R3: Center  Circle/Touchpad: Close"
-        : "+/-/Wheel: Zoom  Arrows: Pan  Space: Center  M/Esc: Close";
+        ? "L2/R2:Zoom Stick:Pan Square:GPS Pin Cross:Center Circle:Close"
+        : "+/-:Zoom Arrows:Pan W:GPS Pin Space:Center M/Esc:Close";
     const char *brief = joyride_guidance_brief(0);
     int has_brief = brief && *brief;
     int maxc = (w - 28) / 8;
@@ -1631,6 +1747,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
             if (joyride_map_open()) {
                 draw_map_hud(r, w, h);
             } else {
+                draw_street_turn_arrows(r, w, h);
                 draw_underpass_xray(r, w, h);
                 draw_combat_hud(r, w, h);
                 draw_threat_cues(r, w, h);
@@ -1650,7 +1767,8 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
         int len = (int)strlen(toast);
         float pw = (float)(len * 8 + 20);
         if (pw > (float)(w - 16)) pw = (float)(w - 16);
-        SDL_FRect box = { ((float)w - pw) * 0.5f, 8.0f, pw, 20.0f };
+        float ty = (in_play && joyride_map_open()) ? 24.0f : 8.0f;
+        SDL_FRect box = { ((float)w - pw) * 0.5f, ty, pw, 20.0f };
         SDL_SetRenderDrawColor(r, 14, 14, 22, (Uint8)((228u * ta) / 255u));
         SDL_RenderFillRect(r, &box);
         SDL_SetRenderDrawColor(r, 235, 200, 45, ta);

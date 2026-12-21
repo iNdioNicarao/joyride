@@ -982,7 +982,10 @@ static void radar_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, i
     float span = 0.085f + (1.0f - az) * 0.15f;
     if (span < 0.075f) span = 0.075f;
     if (span > 0.15f) span = 0.15f;
-    struct { float rect[4], view[4], player[4], obj[8][4], count[4]; } u = { 0 };
+    struct {
+        float rect[4], view[4], player[4], obj[8][4], count[4];
+        float rinfo[4], route[16][4];
+    } u = { 0 };
     u.rect[0] = rx, u.rect[1] = ry, u.rect[2] = d;
     u.rect[3] = d / 40.0f < 3.5f ? 3.5f : d / 40.0f;
     u.view[0] = pl[0] - span * 0.5f, u.view[1] = pl[1] - span * 0.5f, u.view[2] = span, u.view[3] = 1.0f;
@@ -992,6 +995,19 @@ static void radar_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, i
     u.count[1] = (float)SDL_GetTicks() * 0.001f;
     u.count[2] = joyride_guidance_pulse_boost();
     u.count[3] = 1.0f / span;
+    {
+        float rpts[32][2];
+        int nr = joyride_gps_route(rpts, 32);
+        u.rinfo[0] = (float)nr;
+        for (int i = 0; i < nr; i++) {
+            u.route[i >> 1][(i & 1) ? 2 : 0] = rpts[i][0];
+            u.route[i >> 1][(i & 1) ? 3 : 1] = rpts[i][1];
+        }
+        float wpu = 0.0f, wpv = 0.0f;
+        if (joyride_gps_waypoint(&wpu, &wpv, NULL, 0)) {
+            u.rinfo[1] = wpu; u.rinfo[2] = wpv; u.rinfo[3] = 1.0f;
+        }
+    }
     SDL_GPUColorTargetInfo ct = { .texture = pic, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
     if (!rp) return;
@@ -1007,7 +1023,10 @@ static void radar_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, i
 static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
     if (!joyride_map_open() || joyride_overlay_open() || !filter_init() || !g_mappipe || !g_linear) return;
     if (!ensure_map_tex(cmd)) return;
-    struct { float rect[4], view[4], player[4], obj[8][4], count[4]; } u = { 0 };
+    struct {
+        float rect[4], view[4], player[4], obj[8][4], count[4];
+        float rinfo[4], route[16][4];
+    } u = { 0 };
     float side = (float)(pw < ph ? pw : ph) * 0.88f;
     u.rect[0] = ((float)pw - side) / 2, u.rect[1] = ((float)ph - side) / 2, u.rect[2] = side;
     u.rect[3] = side / 150.0f < 3.5f ? 3.5f : side / 150.0f;
@@ -1023,6 +1042,19 @@ static void map_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int
     u.count[1] = (float)SDL_GetTicks() * 0.001f;
     u.count[2] = joyride_guidance_pulse_boost();
     u.count[3] = zoom;
+    {
+        float rpts[32][2];
+        int nr = joyride_gps_route(rpts, 32);
+        u.rinfo[0] = (float)nr;
+        for (int i = 0; i < nr; i++) {
+            u.route[i >> 1][(i & 1) ? 2 : 0] = rpts[i][0];
+            u.route[i >> 1][(i & 1) ? 3 : 1] = rpts[i][1];
+        }
+        float wpu = 0.0f, wpv = 0.0f;
+        if (joyride_gps_waypoint(&wpu, &wpv, NULL, 0)) {
+            u.rinfo[1] = wpu; u.rinfo[2] = wpv; u.rinfo[3] = 1.0f;
+        }
+    }
     SDL_GPUColorTargetInfo ct = { .texture = pic, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
     if (!rp) return;
@@ -1725,6 +1757,10 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         }
         if (sc == SDL_SCANCODE_SPACE || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_R) {
             if (down && !repeat) { joyride_map_control(0.0f, 0.0f, 0.0f, 1); joyride_screen_refresh(); }
+            return;
+        }
+        if (sc == SDL_SCANCODE_W) {
+            if (down && !repeat) { joyride_gps_toggle_at_cursor(); joyride_screen_refresh(); }
             return;
         }
     }
