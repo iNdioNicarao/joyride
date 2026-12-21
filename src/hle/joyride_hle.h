@@ -249,6 +249,8 @@ typedef struct {
     int lookahead;          /* dynamic high-speed velocity camera look-ahead */
     int steer_mode;         /* car steering: 0 hood-relative (classic), 1 screen-relative (stick-point) */
     int steer_assist;       /* road-grid cardinal auto-centering steering assist */
+    int takedowns;          /* Burnout-style police cruiser takedowns reduce wanted heads */
+    int audio_cues;         /* directional off-screen police siren & gunfire threat indicators */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */

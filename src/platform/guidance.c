@@ -115,6 +115,123 @@ float joyride_guidance_pulse_boost(void) {
     return left < 600u ? (float)left / 600.0f : 1.0f;
 }
 
+/* ---- Burnout-style police cruiser takedowns & off-screen threat cues ----- */
+
+#define TD_NCARS 400
+typedef struct {
+    uint8_t was_cop;
+    uint8_t was_alive;
+    uint8_t counted;
+    int16_t prev_dmg;
+    float prev_x, prev_y;
+    uint64_t near_until_ms;
+} cop_track_t;
+
+static cop_track_t g_cops[TD_NCARS];
+static int g_td_pips;
+static uint64_t g_td_fired_ms;
+static uint8_t g_td_prev_ammo[4];
+static int g_td_ammo_init;
+static char g_td_banner[80];
+static uint64_t g_td_banner_until_ms;
+
+static uint32_t gta1_wanted_heads(uint32_t rec) {
+    uint32_t h = MEM32(rec + 0x13Cu);
+    if (h == 0u && MEM16(rec + 0x138u) >= 0x66u) h = 1u;
+    if (h > 6u) h = 6u;
+    return h;
+}
+
+static void takedown_step_gta1(uint64_t now) {
+    if (joyride_game != 1 || joyride_net_driveby() >= 0) {
+        g_td_pips = 0;
+        return;
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float px = 0.0f, py = 0.0f;
+    if (on_foot) {
+        uint32_t ped = 0x7284E0u + pid * 256u;
+        px = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        py = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+    } else {
+        uint32_t car = 0x4BE248u + pid * 688u;
+        px = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        py = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+    }
+    for (int w = 0; w < 4; w++) {
+        uint8_t a = MEM8(rec + 0x140u + (uint32_t)w);
+        if (g_td_ammo_init && a < g_td_prev_ammo[w]) g_td_fired_ms = now;
+        g_td_prev_ammo[w] = a;
+    }
+    g_td_ammo_init = 1;
+
+    uint32_t heads = gta1_wanted_heads(rec);
+    if (heads == 0u || !joyride_cfg.takedowns) g_td_pips = 0;
+
+    for (uint32_t i = 0; i < TD_NCARS; i++) {
+        cop_track_t *t = &g_cops[i];
+        uint32_t c = 0x4BE248u + i * 688u;
+        int is_player_car = (!on_foot && i == pid);
+        int is_cop = !is_player_car && (MEM16(c + 0xEEu) == 1u || MEM16(c + 0x22u) == 0x13u);
+        int alive = (int16_t)MEM16(c + 8u) != -1 && (int16_t)MEM16(c + 0xFCu) < 100;
+        int16_t dmg = (int16_t)MEM16(c + 0xFCu);
+        float cx = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
+        float cy = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+        float dist = hypotf(cx - px, cy - py);
+
+        if (!is_cop) {
+            t->was_cop = 0;
+            t->counted = 0;
+            t->was_alive = 0;
+            continue;
+        }
+        if (!t->was_cop || hypotf(cx - t->prev_x, cy - t->prev_y) > 256.0f || (dmg < 15 && t->prev_dmg >= 60)) {
+            t->counted = 0;
+            t->was_alive = (uint8_t)alive;
+            t->prev_dmg = dmg;
+            t->near_until_ms = 0;
+        }
+        if (dist < 420.0f || (now < g_td_fired_ms + 3000u && dist < 680.0f)) {
+            t->near_until_ms = now + 4500u;
+        }
+        if (heads > 0u && joyride_cfg.takedowns && t->was_cop && !t->counted && now <= t->near_until_ms) {
+            int wrecked = (t->was_alive && !alive);
+            int heavy_ram = alive && dmg >= 75 && ((dmg - t->prev_dmg) >= 28 || (!on_foot && dist < 145.0f && (dmg - t->prev_dmg) >= 14));
+            if (wrecked || heavy_ram) {
+                t->counted = 1;
+                g_td_pips++;
+                int need = heads >= 3u ? 2 : 1;
+                if (g_td_pips >= need) {
+                    g_td_pips = 0;
+                    uint32_t nh = heads > 0u ? heads - 1u : 0u;
+                    static const uint16_t k_head_pts[5] = { 0u, 110u, 320u, 620u, 1220u };
+                    MEM32(rec + 0x13Cu) = nh;
+                    MEM16(rec + 0x138u) = nh < 5u ? k_head_pts[nh] : 1220u;
+                    heads = nh;
+                    uint32_t pi = MEM32(0x74F83Cu) & 3u;
+                    uint32_t sc_args[5] = { pi, 2500u, 0u, 0u, 0u };
+                    hle_call_guest(0x461F20u, 5, sc_args);
+                    uint32_t mult = MEM16(rec + 0xE0u) ? (uint32_t)MEM16(rec + 0xE0u) : 1u;
+                    joyride_pad_rumble(58000, 48000, 240);
+                    snprintf(g_td_banner, sizeof g_td_banner, "COP TAKEDOWN! -1 HEAD  +$%u", 2500u * mult);
+                    g_td_banner_until_ms = now + 2600u;
+                } else {
+                    joyride_pad_rumble(44000, 36000, 160);
+                    snprintf(g_td_banner, sizeof g_td_banner, "CRUISER DISABLED! (%d/%d)", g_td_pips, need);
+                    g_td_banner_until_ms = now + 2000u;
+                }
+            }
+        }
+        t->was_cop = 1;
+        t->was_alive = (uint8_t)alive;
+        t->prev_dmg = dmg;
+        t->prev_x = cx;
+        t->prev_y = cy;
+    }
+}
+
 /* ---- per-step guidance polling (briefings + speed auto-zoom) ------------- */
 
 void joyride_guidance_step(void) {
@@ -219,6 +336,7 @@ void joyride_guidance_step(void) {
         }
         prev_car_id = cid, prev_cx1 = cx, prev_cy1 = cy;
     }
+    takedown_step_gta1(now);
 }
 
 /* ---- shared quick-save trigger (F5, Share hold, Options+R1) -------------- */
@@ -742,6 +860,154 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
     }
 }
 
+static void draw_takedown_hud(SDL_Renderer *r, int w, int h) {
+    (void)h;
+    if (joyride_game != 1 || joyride_net_driveby() >= 0) return;
+    uint64_t now = SDL_GetTicks();
+    if (joyride_cfg.takedowns) {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        uint32_t heads = gta1_wanted_heads(rec);
+        if (heads > 0u) {
+            int need = heads >= 3u ? 2 : 1;
+            int done = g_td_pips > need ? need : g_td_pips;
+            float icon_w = 18.0f, gap = 5.0f;
+            float icons_tot = (float)need * icon_w + (float)(need - 1) * gap;
+            float pw = icons_tot + 82.0f;
+            float ph = 18.0f;
+            SDL_FRect box = { (float)w - pw - 8.0f, 34.0f, pw, ph };
+            SDL_SetRenderDrawColor(r, 12, 14, 22, 222);
+            SDL_RenderFillRect(r, &box);
+            int phase = (int)((now / 140u) & 1u);
+            SDL_SetRenderDrawColor(r, phase ? 235 : 55, 70, phase ? 55 : 245, 240);
+            SDL_RenderRect(r, &box);
+            SDL_SetRenderDrawColor(r, 235, 210, 85, 255);
+            SDL_RenderDebugText(r, box.x + 6.0f, box.y + 5.0f, "TAKEDOWN");
+            float ix0 = box.x + 76.0f;
+            for (int k = 0; k < need; k++) {
+                float ix = ix0 + (float)k * (icon_w + gap);
+                float iy = box.y + 4.0f;
+                int wrecked = k < done;
+                SDL_FRect body = { ix, iy, icon_w, 10.0f };
+                if (wrecked) {
+                    SDL_SetRenderDrawColor(r, 235, 195, 45, 230);
+                    SDL_RenderFillRect(r, &body);
+                    SDL_SetRenderDrawColor(r, 20, 20, 20, 255);
+                    SDL_RenderLine(r, ix + 2, iy + 2, ix + icon_w - 2, iy + 8);
+                    SDL_RenderLine(r, ix + icon_w - 2, iy + 2, ix + 2, iy + 8);
+                } else {
+                    SDL_SetRenderDrawColor(r, 36, 42, 58, 255);
+                    SDL_RenderFillRect(r, &body);
+                    SDL_SetRenderDrawColor(r, 220, 230, 245, 255);
+                    SDL_RenderRect(r, &body);
+                    SDL_FRect roof_l = { ix + 3.0f, iy + 3.0f, 5.0f, 4.0f };
+                    SDL_FRect roof_r = { ix + 10.0f, iy + 3.0f, 5.0f, 4.0f };
+                    SDL_SetRenderDrawColor(r, phase ? 255 : 30, 45, phase ? 45 : 255, 255);
+                    SDL_RenderFillRect(r, &roof_l);
+                    SDL_SetRenderDrawColor(r, phase ? 30 : 255, 45, phase ? 255 : 45, 255);
+                    SDL_RenderFillRect(r, &roof_r);
+                }
+            }
+        }
+    }
+    if (g_td_banner[0] && now < g_td_banner_until_ms) {
+        uint64_t left = g_td_banner_until_ms - now;
+        uint8_t a = left < 400u ? (uint8_t)(left * 255u / 400u) : 255u;
+        float pw = (float)((int)strlen(g_td_banner) * 8 + 22);
+        SDL_FRect bx = { ((float)w - pw) * 0.5f, 38.0f, pw, 20.0f };
+        SDL_SetRenderDrawColor(r, 26, 10, 12, (Uint8)((232u * a) / 255u));
+        SDL_RenderFillRect(r, &bx);
+        SDL_SetRenderDrawColor(r, 255, 205, 45, a);
+        SDL_RenderRect(r, &bx);
+        SDL_SetRenderDrawColor(r, 255, 245, 175, a);
+        SDL_RenderDebugText(r, bx.x + 11.0f, bx.y + 6.0f, g_td_banner);
+    }
+}
+
+static void draw_threat_cues(SDL_Renderer *r, int w, int h) {
+    if (!joyride_cfg.audio_cues || joyride_game != 1) return;
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = MEM32(rec + 0xA4u) == 2u;
+    uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float px = 0.0f, py = 0.0f;
+    if (on_foot) {
+        uint32_t ped = 0x7284E0u + pid * 256u;
+        px = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        py = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+    } else {
+        uint32_t car = 0x4BE248u + pid * 688u;
+        px = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
+        py = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+    }
+    uint32_t heads = gta1_wanted_heads(rec);
+    uint64_t now = SDL_GetTicks();
+    int strobe = (int)((now / 110u) & 1u);
+    float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
+    float mx = cx - 10.0f, my = cy - 10.0f;
+
+    /* 1. Approaching off-screen police cruisers (red/blue siren arcs at screen border) */
+    int drawn_cops = 0;
+    for (uint32_t i = 0; i < TD_NCARS && drawn_cops < 4; i++) {
+        if (!on_foot && i == pid) continue;
+        uint32_t c = 0x4BE248u + i * 688u;
+        if (MEM16(c + 0xEEu) != 1u) continue;
+        if ((int16_t)MEM16(c + 8u) == -1 || (int16_t)MEM16(c + 0xFCu) >= 100) continue;
+        float tx = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
+        float ty = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+        float dist = hypotf(tx - px, ty - py);
+        if (dist < 48.0f || dist > (heads > 0u ? 860.0f : 520.0f)) continue;
+        float vx, vy;
+        if (!project_world(tx, ty, 0.0f, w, h, &vx, &vy)) continue;
+        if (vx >= 10.0f && vx <= (float)w - 10.0f && vy >= 10.0f && vy <= (float)h - 10.0f) continue;
+        float dx = vx - cx, dy = vy - cy, len = hypotf(dx, dy);
+        if (len < 1e-3f) continue;
+        float ux = dx / len, uy = dy / len;
+        float t = fminf(fabsf(ux) > 1e-4f ? mx / fabsf(ux) : 1e9f, fabsf(uy) > 1e-4f ? my / fabsf(uy) : 1e9f);
+        float ex = cx + ux * t, ey = cy + uy * t;
+        float perpx = -uy, perpy = ux;
+        float prox = 1.0f - dist / (heads > 0u ? 860.0f : 520.0f);
+        if (prox < 0.25f) prox = 0.25f;
+        uint8_t a = (uint8_t)(prox * 235.0f);
+        float half_bar = 10.0f + prox * 7.0f;
+        SDL_SetRenderDrawColor(r, strobe ? 255 : 40, 55, strobe ? 45 : 255, a);
+        draw_thick_line(r, ex - perpx * half_bar, ey - perpy * half_bar, ex, ey);
+        SDL_SetRenderDrawColor(r, strobe ? 40 : 255, 55, strobe ? 255 : 45, a);
+        draw_thick_line(r, ex, ey, ex + perpx * half_bar, ey + perpy * half_bar);
+        drawn_cops++;
+    }
+
+    /* 2. Off-screen active gunfire indicators (sharp crimson/amber edge chevrons) */
+    int drawn_shots = 0;
+    for (uint32_t id = 0; id < 200u && drawn_shots < 4; id++) {
+        if (on_foot && id == pid) continue;
+        uint32_t ped = 0x7284E0u + id * 256u;
+        if (MEM8(ped + 0x1Cu) != 1u || MEM8(ped + 0x49u) == 0u) continue;
+        uint32_t pst = MEM32(ped + 0x70u);
+        if (pst == 0xCu || pst == 0x17u) continue;
+        if (MEM32(ped + 0x60u) == 0u) continue;
+        if (MEM8(ped + 0x46u) == 0u && MEM16(ped + 0x64u) == 0u) continue;
+        float tx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        float ty = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        float dist = hypotf(tx - px, ty - py);
+        if (dist < 40.0f || dist > 680.0f) continue;
+        float vx, vy;
+        if (!project_world(tx, ty, 0.0f, w, h, &vx, &vy)) continue;
+        if (vx >= 10.0f && vx <= (float)w - 10.0f && vy >= 10.0f && vy <= (float)h - 10.0f) continue;
+        float dx = vx - cx, dy = vy - cy, len = hypotf(dx, dy);
+        if (len < 1e-3f) continue;
+        float ux = dx / len, uy = dy / len;
+        float t = fminf(fabsf(ux) > 1e-4f ? (mx - 6.0f) / fabsf(ux) : 1e9f, fabsf(uy) > 1e-4f ? (my - 6.0f) / fabsf(uy) : 1e9f);
+        float ex = cx + ux * t, ey = cy + uy * t;
+        float perpx = -uy, perpy = ux;
+        SDL_Vertex tri[3] = {
+            { { ex + ux * 7.0f, ey + uy * 7.0f }, { 1.0f, 0.20f, 0.14f, 0.92f }, { 0, 0 } },
+            { { ex - ux * 4.0f + perpx * 5.0f, ey - uy * 4.0f + perpy * 5.0f }, { 1.0f, 0.65f, 0.15f, 0.92f }, { 0, 0 } },
+            { { ex - ux * 4.0f - perpx * 5.0f, ey - uy * 4.0f - perpy * 5.0f }, { 1.0f, 0.65f, 0.15f, 0.92f }, { 0, 0 } },
+        };
+        SDL_RenderGeometry(r, NULL, tri, 3, NULL, 0);
+        drawn_shots++;
+    }
+}
+
 static void draw_map_hud(SDL_Renderer *r, int w, int h) {
     float view[3], zoom = 1.0f;
     int follow = 1;
@@ -920,6 +1186,12 @@ int joyride_hud_overlay_active(int in_play) {
             if (joyride_map_dots(pl, obj, 2) > 0) return 1;
         }
         if (player_is_under_roof(NULL, NULL, NULL, NULL, NULL)) return 1;
+        if (joyride_game == 1 && joyride_net_driveby() < 0) {
+            if (g_td_banner[0] && SDL_GetTicks() < g_td_banner_until_ms) return 1;
+            uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+            if (joyride_cfg.takedowns && gta1_wanted_heads(rec) > 0u) return 1;
+            if (joyride_cfg.audio_cues) return 1;
+        }
         return 0;
     }
     if (g_osk_open) return 1;
@@ -942,7 +1214,9 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
                 draw_map_hud(r, w, h);
             } else {
                 draw_underpass_xray(r, w, h);
+                draw_threat_cues(r, w, h);
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);
+                draw_takedown_hud(r, w, h);
                 draw_recall_banner(r, w, h);
             }
         } else {

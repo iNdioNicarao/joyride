@@ -71,6 +71,8 @@ joyride_settings joyride_cfg = {
     .lookahead = 1,
     .steer_mode = 0,
     .steer_assist = 1,
+    .takedowns = 1,
+    .audio_cues = 1,
 };
 static char g_path[4096];
 
@@ -278,6 +280,8 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "lookahead")) joyride_cfg.lookahead = atoi(val) != 0;
         else if (!strcmp(key, "steering")) joyride_cfg.steer_mode = (!strcmp(val, "screen") || !strcmp(val, "camera") || atoi(val) == 1) ? 1 : 0;
         else if (!strcmp(key, "steer_assist")) joyride_cfg.steer_assist = atoi(val) != 0;
+        else if (!strcmp(key, "takedowns")) joyride_cfg.takedowns = atoi(val) != 0;
+        else if (!strcmp(key, "audio_cues")) joyride_cfg.audio_cues = atoi(val) != 0;
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -314,6 +318,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_LOOKAHEAD")) && *e) joyride_cfg.lookahead = *e != '0';
     if ((e = getenv("JOYRIDE_STEERING")) && *e) joyride_cfg.steer_mode = (!strcmp(e, "screen") || !strcmp(e, "camera") || *e == '1') ? 1 : 0;
     if ((e = getenv("JOYRIDE_STEER_ASSIST")) && *e) joyride_cfg.steer_assist = *e != '0';
+    if ((e = getenv("JOYRIDE_TAKEDOWNS")) && *e) joyride_cfg.takedowns = *e != '0';
+    if ((e = getenv("JOYRIDE_AUDIO_CUES")) && *e) joyride_cfg.audio_cues = *e != '0';
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -359,6 +365,8 @@ void joyride_config_save(void) {
     fprintf(f, "lookahead=%d\n", joyride_cfg.lookahead);
     fprintf(f, "steering=%s\n", joyride_cfg.steer_mode ? "screen" : "hood");
     fprintf(f, "steer_assist=%d\n", joyride_cfg.steer_assist);
+    fprintf(f, "takedowns=%d\n", joyride_cfg.takedowns);
+    fprintf(f, "audio_cues=%d\n", joyride_cfg.audio_cues);
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
@@ -377,7 +385,7 @@ void joyride_config_save(void) {
 
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_MODS,
+       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
@@ -410,7 +418,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_PITCH);
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -633,6 +641,14 @@ static void change(int dir) {
         break;
     case ITEM_AIMASSIST:
         joyride_cfg.aimassist = !joyride_cfg.aimassist;
+        joyride_config_save();
+        break;
+    case ITEM_TAKEDOWNS:
+        joyride_cfg.takedowns = !joyride_cfg.takedowns;
+        joyride_config_save();
+        break;
+    case ITEM_AUDIO_CUES:
+        joyride_cfg.audio_cues = !joyride_cfg.audio_cues;
         joyride_config_save();
         break;
     case ITEM_MODS:
@@ -928,6 +944,14 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_AIMASSIST:
             snprintf(label, 32, "Aim-assist");
             snprintf(val, 64, "%s", joyride_cfg.aimassist ? "on (soft)" : "off");
+            break;
+        case ITEM_TAKEDOWNS:
+            snprintf(label, 32, "Cop takedowns");
+            snprintf(val, 64, "%s", joyride_cfg.takedowns ? "on" : "off");
+            break;
+        case ITEM_AUDIO_CUES:
+            snprintf(label, 32, "Threat cues");
+            snprintf(val, 64, "%s", joyride_cfg.audio_cues ? "on" : "off");
             break;
         case ITEM_MODS: {
             snprintf(label, 32, "Mods folder");
