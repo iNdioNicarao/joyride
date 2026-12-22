@@ -85,6 +85,7 @@ typedef struct {
     uint32_t pcm_frames;
     int      custom_idx;
     int      custom_advance;        /* set by mixer when Custom FM song finishes; handled on main thread */
+    int      muted;                 /* Rockstar Classics on-foot "ambience": a looping siren, silenced (tame_alarms) */
 } stream_t;
 
 typedef struct {
@@ -373,6 +374,16 @@ static void mix_stream(stream_t *s, int32_t *out, int frames) {
     }
     if (!s->f) return;
     uint64_t step = ((uint64_t)s->rate << 32) / OUT_RATE;
+    if (s->muted && joyride_cfg.tame_alarms) {          /* keep its place, make no sound */
+        s->pos += step * (uint64_t)frames;
+        uint32_t total = stream_frames(s);
+        if (total && (uint32_t)(s->pos >> 32) >= total) {
+            if (s->loops == 1) { s->status = SMP_DONE; return; }
+            if (s->loops > 1) s->loops--;
+            s->pos = 0;
+        }
+        return;
+    }
     uint32_t fb = (uint32_t)(s->channels * s->bits / 8);
     int gl, gr;
     pan_gains(s->volume, 64, &gl, &gr);
@@ -428,8 +439,41 @@ static void mix_out(Uint8 *stream, int len) {
             if (g_voice[i].handle && g_voice[i].status == SMP_PLAYING) mix_voice(&g_voice[i], acc, n);
         for (int i = 0; i < MAX_STREAMS; i++)
             if (g_stream[i].handle && g_stream[i].status == SMP_PLAYING) mix_stream(&g_stream[i], acc, n);
+        {   /* JOYRIDE_AUDIO_LOG: once a second, what is sounding */
+            static int on = -1;
+            static uint64_t last;
+            if (on < 0) on = getenv("JOYRIDE_AUDIO_LOG") != NULL;
+            uint64_t now = SDL_GetTicks();
+            if (on && now - last >= 1000) {
+                last = now;
+                for (int i = 0; i < MAX_SAMPLES; i++) {
+                    voice_t *v = &g_voice[i];
+                    if (!v->handle || v->status != SMP_PLAYING) continue;
+                    int sid = -1;
+                    uint32_t base = joyride_game == 1 ? MEM32(0x770FECu) : 0;
+                    if (base >= 0x10000u && base < 0x7F000000u && v->addr >= base)
+                        for (uint32_t s = 0; s < 0x83u; s++)
+                            if (MEM32(0x7709C8u + s * 12u) == v->addr - base) { sid = (int)s; break; }
+                    fprintf(stderr, "[mss] t=%u playing voice=%d sid=0x%02X len=%u rate=%d loops=%d vol=%d seq=%u\n",
+                            (unsigned)now, i, sid < 0 ? 0xFF : sid, v->len, v->rate, v->loops, v->volume, v->loop_seq);
+                }
+                for (int i = 0; i < MAX_STREAMS; i++) {
+                    stream_t *s = &g_stream[i];
+                    if (!s->handle || s->status != SMP_PLAYING) continue;
+                    fprintf(stderr, "[mss] t=%u playing stream=%d track=%d car=%d vol=%d loops=%d muted=%d pos=%.1fs\n",
+                            (unsigned)now, i, s->track, s->is_car_radio, s->volume, s->loops, s->muted,
+                            s->rate > 0 ? (double)(s->pos >> 32) / s->rate : 0.0);
+                }
+            }
+        }
         pthread_mutex_unlock(&g_mix);
         for (int i = 0; i < 2 * n; i++) o[i] = (int16_t)clamp16(acc[i]);
+        {   /* JOYRIDE_AUDIO_DUMP=<file>: the mix as raw 48 kHz stereo s16 (debugging) */
+            static FILE *df;
+            static int dtried;
+            if (!dtried) { dtried = 1; const char *p = getenv("JOYRIDE_AUDIO_DUMP"); if (p) df = fopen(p, "wb"); }
+            if (df) fwrite(o, 4, (size_t)n, df);
+        }
         o += 2 * n;
         frames -= n;
     }
@@ -586,7 +630,23 @@ VOICE_SET(a_set_sample_playback_rate, 2, v->rate = (int)A32(1))
 VOICE_SET(a_set_sample_volume,        2, v->volume = clamp127((int32_t)A32(1)))
 VOICE_SET(a_set_sample_pan,           2, v->pan = clamp127((int32_t)A32(1)))
 VOICE_SET(a_set_sample_loop_count,    2, v->loops = (int)A32(1))
-VOICE_SET(a_start_sample,             1, v->pos = 0; v->loop_seq = 0; v->status = SMP_PLAYING)
+/* JOYRIDE_AUDIO_LOG=1: each sample started, with its GTA 1 sound-table index (for tracking down loops) */
+static void audio_log_start(const voice_t *v) {
+    static int on = -1;
+    if (on < 0) on = getenv("JOYRIDE_AUDIO_LOG") != NULL;
+    if (!on) return;
+    int sid = -1;
+    uint32_t base = joyride_game == 1 ? MEM32(0x770FECu) : 0;
+    if (base >= 0x10000u && base < 0x7F000000u && v->addr >= base) {
+        uint32_t off = v->addr - base;
+        for (uint32_t s = 0; s < 0x83u; s++)
+            if (MEM32(0x7709C8u + s * 12u) == off) { sid = (int)s; break; }
+    }
+    fprintf(stderr, "[mss] t=%u start voice=%d sid=0x%02X len=%u rate=%d loops=%d vol=%d pan=%d caller=0x%08X\n",
+            (unsigned)SDL_GetTicks(), (int)(v - g_voice), sid < 0 ? 0xFF : sid, v->len, v->rate, v->loops,
+            v->volume, v->pan, g_cur_func);
+}
+VOICE_SET(a_start_sample,             1, v->pos = 0; v->loop_seq = 0; v->status = SMP_PLAYING; audio_log_start(v))
 VOICE_SET(a_end_sample,               1, v->status = SMP_DONE)
 VOICE_SET(a_set_sample_loop_block,    3, v->loop_start = A32(1); v->loop_end = (int32_t)A32(2) < 0 ? 0 : A32(2))
 
@@ -1190,6 +1250,7 @@ static void a_open_stream(void) {
     int guest_trk = track_of(name);
     int logical_station = 0;
     int is_car_radio = 0;
+    int mute_stream = 0;
 
     if (joyride_game == 1 && guest_trk > 0 && g_cur_func != 0x0040C300u) {
         int in_play = (MEM8(0x502F34u) != 0);
@@ -1200,11 +1261,16 @@ static void a_open_stream(void) {
                 logical_station = 0;
                 is_car_radio = 0;
             } else if (guest_trk == 9) {
-                /* On-foot street ambience: game requests track9.wav, Rockstar Classics put it in Track10.wav */
+                /* On-foot stream: the game asks for track9.wav. On the Rockstar Classics
+                 * rip both Track9.wav and Track10.wav are the same looping two-tone police
+                 * siren (580/880 Hz, 0.59 s cycle), not street ambience, so on foot it wailed
+                 * forever. Opened as before (the game keeps its handle) but silenced while
+                 * "Tame alarms" is on. */
                 snprintf(remap_guest, sizeof remap_guest, "..//music//track10.wav");
                 open_name = remap_guest;
                 logical_station = 0;
                 is_car_radio = 0;
+                mute_stream = 1;
             } else if (guest_trk == 8) {
                 /* Emergency / Police car radio scanner: game requests track8.wav -> Track9.wav */
                 snprintf(remap_guest, sizeof remap_guest, "..//music//track9.wav");
@@ -1259,6 +1325,7 @@ static void a_open_stream(void) {
         s->handle = new_handle(64);
         s->status = SMP_STOPPED; s->volume = 127; s->loops = 1;
         s->is_car_radio = is_car_radio;
+        s->muted = mute_stream;
         if (getenv("JOYRIDE_GTA2_LOG") || getenv("JOYRIDE_AUDIO_LOG"))
             fprintf(stderr, "[mss] t=%u stream %s -> %s (station=%d car=%d from 0x%08X)\n",
                     (unsigned)SDL_GetTicks(), name, open_name, logical_station, is_car_radio, g_cur_func);
