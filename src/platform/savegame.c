@@ -168,8 +168,19 @@ static counter_t g_base[MAXCOUNT];
 static uint8_t g_bgone[MAXPHONE];
 
 /* ---- retrying: the city before the mission ---- */
-#define TRIGS 0x771620u          /* the trigger table */
-#define TRIGBYTES (210u * 32u)
+#define TRIGS 0x771620u          /* 8-byte header + 210 x 32-byte triggers + 25 x 8-byte car-trig links */
+#define TRIG_BASE 0x771628u      /* trigger 0..209 (32 bytes each, ends at 0x773068) */
+#define NTRIG 210u
+#define TRIG_CARLINKS 0x773068u  /* 25 x 8-byte {trig_id, car_id} entries (ends at 0x773130) */
+#define TRIGBYTES (8u + NTRIG * 32u + 25u * 8u)
+static uint8_t g_ctrig[NTRIG];
+static int g_have_ctrig;
+static counter_t g_pend_count[MAXCOUNT];
+static uint32_t g_pend_ncount;
+static int32_t g_pend_gone[MAXPHONE];
+static uint32_t g_pend_ngone;
+static uint8_t g_pend_trig[NTRIG];
+static int g_pend_have_trig;
 #define CARS 0x4BE248u           /* the cars, 0x2B0 bytes each (0x408200) */
 #define CARSIZE 0x2B0u
 #define PEDS 0x7284E0u           /* the people, 0x100 bytes each (0x44F500) */
@@ -206,8 +217,11 @@ enum {
     OP_ANSWER            = 2,
     OP_STEAL             = 3,
     OP_SURVIVE           = 4,
+    OP_MPHONE            = 16,
     OP_DISABLE           = 18,
+    OP_ENABLE            = 19,
     OP_GOTO              = 21,
+    OP_ARROW             = 26,
     OP_ARROW_OFF         = 36,
     OP_GOTO_DROPOFF      = 57,
     OP_P_BRIEF_TIMED     = 68,
@@ -1093,6 +1107,10 @@ static uint64_t g_cp_t;              /* when (ms) */
 #define REFRESH_MS 30000             /* the script's opening, or a pass's tidying up, over by then */
 static int g_failed;                 /* a mission failed since: the checkpoint is the one before it */
 
+static void take_trigs(uint8_t *out) {
+    for (uint32_t i = 0; i < NTRIG; i++) out[i] = (uint8_t)MEM32(TRIG_BASE + i * 32u);
+}
+
 static void checkpoint(int settle) {
     g_snap_sig = proc_sig(), g_failed = 0, g_cp_t = SDL_GetTicks();
     for (int i = 0; i < g_n; i++) {
@@ -1101,6 +1119,7 @@ static void checkpoint(int settle) {
     }
     for (int i = 0; i < g_np; i++) g_pgone[i] = g_pprev[i] = (uint8_t)phone_gone(i);
     if (g_ccmd) take_script(g_cproc, g_ccmd);
+    take_trigs(g_ctrig), g_have_ctrig = 1;
     memcpy(g_base, g_check, sizeof g_base), memcpy(g_bgone, g_pgone, sizeof g_bgone);
     if (joyride_cfg.retry) city_take(&g_ccity);
     g_started = 0;
@@ -1123,6 +1142,7 @@ static void checkpoint(int settle) {
  * triggers, as a frenzy starting does, and a frenzy changes no counter */
 static void refresh(void) {
     if (g_ccmd) take_script(g_cproc, g_ccmd);
+    take_trigs(g_ctrig), g_have_ctrig = 1;
     if (joyride_cfg.retry) city_take(&g_ccity);
     g_snap_sig = proc_sig();
 }
@@ -1187,6 +1207,15 @@ static int write_save(char *msg, size_t n, const char *what) {
             0
         };
         if (fwrite(ext, 1, sizeof ext, f) != sizeof ext) ok = 0;
+    }
+    if (ok && ncmd && g_have_ctrig) {
+        uint8_t tr_hdr[8] = {
+            'J', 'R', 'T', 'R', 1, 0,
+            (uint8_t)(NTRIG & 0xFFu), (uint8_t)(NTRIG >> 8)
+        };
+        if (fwrite(tr_hdr, 1, sizeof tr_hdr, f) != sizeof tr_hdr ||
+            fwrite(g_ctrig, 1, NTRIG, f) != NTRIG)
+            ok = 0;
     }
     if (f && fclose(f)) ok = 0;
     if (!ok || rename(tmp, path)) {
@@ -1442,10 +1471,261 @@ int joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy) {
 
 /* ---- loading ----------------------------------------------------------------- */
 
+static int apply_saved_counters(const counter_t *cnt, uint32_t ncnt) {
+    int put = 0;
+    for (uint32_t k = 0; k < ncnt; k++) {
+        counter_t c = cnt[k];
+        if (c.line < 0 || (uint32_t)c.line >= NLINES) continue;
+        int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)c.line);
+        if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
+        uint32_t a = OBJS + (uint32_t)o * 32u;
+        if (!is_counter((int32_t)MEM32(a))) continue;        /* the script changed: not this counter */
+        MEM32(a + 4u) = (uint32_t)c.a;
+        MEM32(a + 8u) = (uint32_t)c.b;
+        put++;
+    }
+    return put;
+}
+
+static int apply_saved_phones(const int32_t *gone, uint32_t ngone) {
+    int taken = 0;
+    for (uint32_t k = 0; k < ngone; k++) {
+        int32_t line = gone[k];
+        if (line < 0 || (uint32_t)line >= NLINES) continue;
+        int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)line);
+        if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
+        uint32_t a = OBJS + (uint32_t)o * 32u;
+        if ((int32_t)MEM32(a) != T_TELEPHONE) continue;
+        MEM32(a + 4u) = 0xFFFFFFFFu;                          /* as the game does: the booth stays in the city */
+        taken++;
+    }
+    return taken;
+}
+
+static int is_door_enable_type(int32_t t) {
+    return t == 9 || t == 17 || t == 31 || t == 33 || t == 35 || t == 40 || t == 52;
+}
+
+static void enable_obj_line(int32_t line) {
+    if (line < 0 || (uint32_t)line >= NLINES) return;
+    int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)line);
+    if (o < 0 || (uint32_t)o >= MAXOBJ) return;
+    uint32_t obj_va = OBJS + (uint32_t)o * 32u;
+    int32_t t = (int32_t)MEM32(obj_va);
+    hle_call_guest(0x43E4F0u, 1, &obj_va);
+    if (!is_door_enable_type(t)) {
+        int32_t tid = (int32_t)MEM32(obj_va + 4u);
+        if (tid >= 0 && (uint32_t)tid < NTRIG) {
+            uint32_t u = (uint32_t)tid;
+            hle_call_guest(0x474D10u, 1, &u);
+        }
+    }
+}
+
+static void build_trig_lines(int32_t trig_line[NTRIG]) {
+    for (uint32_t i = 0; i < NTRIG; i++) trig_line[i] = -1;
+    for (uint32_t c = 0; c < g_ncmd && c < MAXCMD; c++) {
+        uint16_t op = MEM16(CMDS + c * 24u);
+        if (op != OP_ENABLE && op != OP_DISABLE) continue;
+        int32_t line = (int32_t)MEM32(CMDS + c * 24u + 4u);
+        if (line < 0 || (uint32_t)line >= NLINES) continue;
+        int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)line);
+        if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
+        uint32_t obj_va = OBJS + (uint32_t)o * 32u;
+        int32_t t = (int32_t)MEM32(obj_va);
+        if (is_door_enable_type(t)) continue;
+        int32_t tid = (int32_t)MEM32(obj_va + 4u);
+        if (tid >= 0 && (uint32_t)tid < NTRIG && trig_line[tid] < 0)
+            trig_line[tid] = line;
+    }
+    for (uint32_t line = 0; line < NLINES; line++) {
+        int32_t o = (int16_t)MEM16(LINES + 2u * line);
+        if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
+        uint32_t obj_va = OBJS + (uint32_t)o * 32u;
+        int32_t t = (int32_t)MEM32(obj_va);
+        if (t != 8 && t != 32 && t != 34 && t != 39) continue;
+        int32_t tid = (int32_t)MEM32(obj_va + 4u);
+        if (tid >= 0 && (uint32_t)tid < NTRIG && trig_line[tid] < 0)
+            trig_line[tid] = (int32_t)line;
+    }
+}
+
+static void scan_active_proc_arrows(int *any_arrow_out, int32_t arrow_phones[64], int *nphones_out) {
+    int any_arrow = 0;
+    int nphones = 0;
+    for (uint32_t p = 0; p < 32u; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0) continue;
+        uint32_t c0 = MEM16(0x676620u + p * 2u);
+        if (c0 >= g_ncmd) continue;
+        uint32_t q[64], vis[64];
+        int qh = 0, qt = 0, nvis = 0, steps = 0;
+        q[qt++] = c0;
+        vis[nvis++] = c0;
+        while (qh < qt && steps < 48) {
+            uint32_t u = q[qh++];
+            steps++;
+            uint16_t op = MEM16(CMDS + u * 24u);
+            if (op == 17u) continue;                          /* DONOWT: idle sentinel */
+            int32_t a1 = (int32_t)MEM32(CMDS + u * 24u + 4u);
+            int32_t a2 = (int32_t)MEM32(CMDS + u * 24u + 8u);
+            int32_t a3 = (int32_t)MEM32(CMDS + u * 24u + 12u);
+
+            if (op >= OP_ARROW && op <= 30u) {
+                any_arrow = 1;
+                if (op == OP_ARROW && a1 >= 0 && (uint32_t)a1 < NLINES) {
+                    int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)a1);
+                    if (o >= 0 && (uint32_t)o < MAXOBJ &&
+                        (int32_t)MEM32(OBJS + (uint32_t)o * 32u) == T_TELEPHONE) {
+                        int dup = 0;
+                        for (int k = 0; k < nphones; k++)
+                            if (arrow_phones[k] == a1) { dup = 1; break; }
+                        if (!dup && nphones < 64) arrow_phones[nphones++] = a1;
+                    }
+                }
+            }
+
+            int32_t edges[2] = { -1, -1 };
+            int ne = 0;
+            if (a2 == 0 && u + 1u < g_ncmd) edges[ne++] = (int32_t)(u + 1u);
+            else if (a2 > 0) edges[ne++] = cmd_of_line(a2);
+
+            if (op == OP_COMPARE || op == OP_CHECK_CAR || op == OP_IS_PED_IN_CAR ||
+                op == OP_IS_GOAL_DEAD || op == OP_GENERAL_ONSCREEN || op == OP_FRENZY_CHECK ||
+                op == OP_IS_POWERUP_DONE) {
+                if (a3 == 0 && u + 1u < g_ncmd) edges[ne++] = (int32_t)(u + 1u);
+                else if (a3 > 0) edges[ne++] = cmd_of_line(a3);
+            }
+
+            for (int e = 0; e < ne; e++) {
+                int32_t v = edges[e];
+                if (v < 0 || (uint32_t)v >= g_ncmd) continue;
+                int seen = 0;
+                for (int k = 0; k < nvis; k++)
+                    if (vis[k] == (uint32_t)v) { seen = 1; break; }
+                if (!seen && qt < 64 && nvis < 64) {
+                    vis[nvis++] = (uint32_t)v;
+                    q[qt++] = (uint32_t)v;
+                }
+            }
+        }
+    }
+    *any_arrow_out = any_arrow;
+    *nphones_out = nphones;
+}
+
+static void restore_or_heal_triggers(void) {
+    int32_t trig_line[NTRIG];
+    build_trig_lines(trig_line);
+
+    int any_arrow = 0, nphones = 0;
+    int32_t arrow_phones[64];
+    scan_active_proc_arrows(&any_arrow, arrow_phones, &nphones);
+
+    if (g_pend_have_trig) {
+        int changed = 0;
+        for (uint32_t tid = 0; tid < NTRIG; tid++) {
+            uint32_t tva = TRIG_BASE + tid * 32u;
+            uint32_t cur = MEM32(tva);
+            uint32_t ttype = MEM32(tva + 4u);
+            if (cur == 0u && ttype == 0u && MEM32(tva + 8u) == 0u && MEM32(tva + 0x10u) == 0u)
+                continue;
+            uint8_t want = g_pend_trig[tid];
+            if (want == 4u) {
+                if (cur != 4u) {
+                    uint32_t u = tid;
+                    hle_call_guest(0x474D70u, 1, &u);
+                    changed++;
+                }
+            } else if (want == 3u && ttype != 12u) {
+                if (cur != 3u) {
+                    MEM32(tva) = 3u;
+                    changed++;
+                }
+            } else {
+                if (cur == 3u || cur == 4u) {
+                    if (trig_line[tid] >= 0) enable_obj_line(trig_line[tid]);
+                    else {
+                        uint32_t u = tid;
+                        hle_call_guest(0x474D10u, 1, &u);
+                    }
+                    changed++;
+                }
+            }
+        }
+        slog("restored %d trigger states from save\n", changed);
+    } else {
+        for (uint32_t tid = 0; tid < NTRIG; tid++) {
+            uint32_t tva = TRIG_BASE + tid * 32u;
+            if (MEM32(tva + 4u) != 12u) continue;             /* MPHONES */
+            int matched = 0;
+            int32_t mphone_ln = (int32_t)MEM32(tva + 8u);
+            int32_t mc = cmd_of_line(mphone_ln);
+            int32_t first_ln = -1, first_obj = -1, cnt = 0;
+            if (mc >= 0 && MEM16(CMDS + (uint32_t)mc * 24u) == OP_MPHONE) {
+                first_ln = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 4u);
+                cnt = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 12u);
+                if (first_ln >= 0 && (uint32_t)first_ln < NLINES)
+                    first_obj = (int16_t)MEM16(LINES + 2u * (uint32_t)first_ln);
+            }
+            int32_t tx = (int32_t)MEM8(tva + 0x10u);
+            int32_t ty = (int32_t)MEM8(tva + 0x11u);
+            int32_t rad = (int32_t)MEM32(tva + 0x14u);
+            int32_t lim = (rad + 2 > 5) ? (rad + 2) : 5;
+
+            for (int k = 0; k < nphones && !matched; k++) {
+                int32_t pl = arrow_phones[k];
+                if (cnt >= 1 && cnt <= 16) {
+                    if (pl >= first_ln && pl < first_ln + cnt) { matched = 1; break; }
+                    int32_t po = (int16_t)MEM16(LINES + 2u * (uint32_t)pl);
+                    if (first_obj >= 0 && po >= first_obj && po < first_obj + cnt) { matched = 1; break; }
+                }
+                int32_t pwx = 0, pwy = 0;
+                if (obj_where_ro(pl, &pwx, &pwy)) {
+                    if (abs((pwx >> 6) - tx) <= lim && abs((pwy >> 6) - ty) <= lim)
+                        matched = 1;
+                }
+            }
+            if (!matched) continue;
+
+            int healed = 0;
+            uint32_t cur = MEM32(tva);
+            if (cur == 3u || cur == 4u) {
+                if (trig_line[tid] >= 0) enable_obj_line(trig_line[tid]);
+                else {
+                    uint32_t u = tid;
+                    hle_call_guest(0x474D10u, 1, &u);
+                }
+                healed = 1;
+            }
+            for (uint32_t togg = 0; togg < NTRIG; togg++) {
+                uint32_t gva = TRIG_BASE + togg * 32u;
+                if (MEM32(gva + 4u) != 13u) continue;         /* PHONE_TOGG */
+                if (MEM32(gva + 8u) != tid) continue;
+                uint32_t gcur = MEM32(gva);
+                if (gcur == 3u || gcur == 4u) {
+                    if (trig_line[togg] >= 0) enable_obj_line(trig_line[togg]);
+                    else {
+                        uint32_t u = togg;
+                        hle_call_guest(0x474D10u, 1, &u);
+                    }
+                    healed = 1;
+                }
+            }
+            if (healed) slog("healed payphone hub trigger %u (line %d)\n", tid, trig_line[tid]);
+        }
+    }
+
+    if (!any_arrow && MEM32(0x784234u) != 0u)
+        hle_call_guest(0x481A00u, 0, NULL);
+}
+
 /* the save for this character and level, put back over the level just
  * started */
 static void load(void) {
     if (joyride_net_driveby() >= 0 || (int32_t)MEM32(0x6B3E28) <= 0) return;
+    g_pend_ncount = 0;
+    g_pend_ngone = 0;
+    g_pend_have_trig = 0;
     char path[4200];
     path_of(path, sizeof path);
     FILE *f = fopen(path, "rb");
@@ -1473,31 +1753,23 @@ static void load(void) {
      * counters and phones without the processes left the script waiting on
      * a job already taken, and no job came */
     if (s.version >= 4) {
-        for (uint32_t k = 0; k < s.ncount && k < MAXCOUNT; k++) {
+        for (uint32_t k = 0; k < s.ncount; k++) {
             counter_t c;
             if (fread(&c, sizeof c, 1, f) != 1) break;
-            if (c.line < 0 || (uint32_t)c.line >= NLINES) continue;
-            int32_t o = (int16_t)MEM16(LINES + 2 * (uint32_t)c.line);
-            if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
-            uint32_t a = OBJS + (uint32_t)o * 32u;
-            if (!is_counter((int32_t)MEM32(a))) continue;    /* the script changed: not this counter */
-            MEM32(a + 4) = (uint32_t)c.a, MEM32(a + 8) = (uint32_t)c.b;
-            put++;
+            if (g_pend_ncount < MAXCOUNT) g_pend_count[g_pend_ncount++] = c;
         }
+        put = apply_saved_counters(g_pend_count, g_pend_ncount);
     }
     int taken = 0;
     uint32_t ngone = 0;
     if (s.version >= 4 && fread(&ngone, 4, 1, f) == 1) {  /* the phones whose jobs were taken: out of the city */
-        for (uint32_t k = 0; k < ngone && k < MAXPHONE; k++) {
+        for (uint32_t k = 0; k < ngone; k++) {
             int32_t line;
-            if (fread(&line, 4, 1, f) != 1 || line < 0 || (uint32_t)line >= NLINES) break;
-            int32_t o = (int16_t)MEM16(LINES + 2 * (uint32_t)line);
-            if (o < 0 || (uint32_t)o >= MAXOBJ) continue;
-            uint32_t a = OBJS + (uint32_t)o * 32u;
-            if ((int32_t)MEM32(a) != T_TELEPHONE || (int32_t)MEM32(a + 4) < 0) continue;
-            MEM32(a + 4) = 0xFFFFFFFFu;                       /* as the game does: the booth stays in the city */
-            taken++;
+            if (fread(&line, 4, 1, f) != 1) break;
+            if (line >= 0 && (uint32_t)line < NLINES && g_pend_ngone < MAXPHONE)
+                g_pend_gone[g_pend_ngone++] = line;
         }
+        taken = apply_saved_phones(g_pend_gone, g_pend_ngone);
     }
     int procs = 0;
     uint32_t ncmd = 0;
@@ -1514,12 +1786,24 @@ static void load(void) {
     }
     {
         uint8_t ext[8];
-        if (fread(ext, 1, sizeof ext, f) == sizeof ext && !memcmp(ext, "JRFB", 4) && ext[4] == 1)
-            joyride_gta1_set_firebomb(-1, ext[5], ext[6]);
+        while (fread(ext, 1, sizeof ext, f) == sizeof ext) {
+            if (!memcmp(ext, "JRFB", 4) && ext[4] == 1) {
+                joyride_gta1_set_firebomb(-1, ext[5], ext[6]);
+            } else if (!memcmp(ext, "JRTR", 4) && ext[4] == 1) {
+                uint32_t len = (uint32_t)ext[6] | ((uint32_t)ext[7] << 8);
+                if (len == NTRIG && fread(g_pend_trig, 1, NTRIG, f) == NTRIG)
+                    g_pend_have_trig = 1;
+                else if (len > 0)
+                    fseek(f, (long)len, SEEK_CUR);
+            } else {
+                break;
+            }
+        }
     }
     fclose(f);
-    slog("loaded %s: %d points x%d, %d counters, %d phones taken, processes %s\n", path, s.score,
-            s.multiplier, put, taken, procs ? "to put back after the start-up" : "not in the save");
+    slog("loaded %s: %d points x%d, %d counters, %d phones taken, processes %s%s\n", path, s.score,
+            s.multiplier, put, taken, procs ? "to put back after the start-up" : "not in the save",
+            g_pend_have_trig ? ", triggers saved" : "");
 }
 
 /* ---- each step ---------------------------------------------------------------- */
@@ -1535,6 +1819,10 @@ void joyride_savegame_step(void) {
         g_ccmd = g_ncmd ? malloc(CMDBYTES) : NULL;
         free(g_pend_proc), free(g_pend_cmd);
         g_pend_proc = g_pend_cmd = NULL;
+        g_have_ctrig = 0;
+        g_pend_ncount = 0;
+        g_pend_ngone = 0;
+        g_pend_have_trig = 0;
         g_level_t0 = g_stable_t0 = SDL_GetTicks(), g_stable_sig = 0;
         g_nobj = 0;
         for (uint32_t line = 0; line < NLINES; line++) {
@@ -1580,6 +1868,12 @@ void joyride_savegame_step(void) {
                 for (uint32_t i = 0; i < 32; i++) g_pend_cmd[g_ncmd * 24u + k * 32u + i] = a ? MEM8(a + i) : 0xFF;
             }
         put_script(g_pend_proc, g_pend_cmd);
+        apply_saved_counters(g_pend_count, g_pend_ncount);
+        apply_saved_phones(g_pend_gone, g_pend_ngone);
+        restore_or_heal_triggers();
+        g_pend_ncount = 0;
+        g_pend_ngone = 0;
+        g_pend_have_trig = 0;
         free(g_pend_proc), free(g_pend_cmd);
         g_pend_proc = g_pend_cmd = NULL;
         apply_timer_scale(-1, (joyride_cfg.timer_2x && joyride_net_driveby() < 0) ? 1 : 0);
