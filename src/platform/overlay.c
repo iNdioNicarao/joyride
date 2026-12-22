@@ -76,8 +76,9 @@ joyride_settings joyride_cfg = {
     .mods = 1,
     .pitch = 2,
     .lookahead = 1,
-    .steer_mode = 0,
+    .steer_mode = 1,
     .steer_assist = 1,
+    .handling = 1,
     .takedowns = 1,
     .audio_cues = 1,
     .combat_hud = 1,
@@ -465,7 +466,8 @@ void joyride_config_load(const char *path) {
     snprintf(g_path, sizeof g_path, "%s", path);
     FILE *f = fopen(path, "r");
     char line[256];
-    int saw_res_mode = 0, legacy_game = 0, saw_voodoo = 0, mig_voodoo = 0;
+    int had_file = (f != NULL);
+    int saw_res_mode = 0, legacy_game = 0, saw_voodoo = 0, mig_voodoo = 0, saw_handling = 0;
     joyride_cfg.res_mode = JOYRIDE_RES_AUTO;
     while (f && fgets(line, sizeof line, f)) {
         char key[64], val[128];
@@ -507,6 +509,10 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "mods")) joyride_cfg.mods = atoi(val) != 0;
         else if (!strcmp(key, "pitch")) joyride_cfg.pitch = parse_pitch(val);
         else if (!strcmp(key, "lookahead")) joyride_cfg.lookahead = atoi(val) != 0;
+        else if (!strcmp(key, "handling")) {
+            joyride_cfg.handling = (strcmp(val, "classic") != 0 && strcmp(val, "0") != 0 && strcmp(val, "off") != 0);
+            saw_handling = 1;
+        }
         else if (!strcmp(key, "steering")) joyride_cfg.steer_mode = (!strcmp(val, "screen") || !strcmp(val, "camera") || atoi(val) == 1) ? 1 : 0;
         else if (!strcmp(key, "steer_assist")) joyride_cfg.steer_assist = atoi(val) != 0;
         else if (!strcmp(key, "takedowns")) joyride_cfg.takedowns = atoi(val) != 0;
@@ -525,6 +531,13 @@ void joyride_config_load(const char *path) {
     if (!saw_voodoo && mig_voodoo) {
         joyride_cfg.voodoo = 1;
         fprintf(stderr, "[joyride] migrated legacy crt=voodoo -> voodoo=1, crt=off\n");
+    }
+    if (had_file && !saw_handling) {
+        joyride_cfg.handling = 1;
+        joyride_cfg.steer_mode = 1;
+        resolve_res_mode(joyride_cfg.res_mode, g_custom_w, g_custom_h, &joyride_cfg.res_w, &joyride_cfg.res_h);
+        if (!getenv("JOYRIDE_HEADLESS")) joyride_config_save();
+        fprintf(stderr, "[joyride] migrated config -> handling=modern, steering=screen\n");
     }
 
     /* one-run overrides */
@@ -571,6 +584,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_MODS")) && *e) joyride_cfg.mods = *e != '0';
     if ((e = getenv("JOYRIDE_PITCH")) && *e) joyride_cfg.pitch = parse_pitch(e);
     if ((e = getenv("JOYRIDE_LOOKAHEAD")) && *e) joyride_cfg.lookahead = *e != '0';
+    if ((e = getenv("JOYRIDE_HANDLING")) && *e)
+        joyride_cfg.handling = (strcmp(e, "classic") != 0 && *e != '0' && strcmp(e, "off") != 0);
     if ((e = getenv("JOYRIDE_STEERING")) && *e) joyride_cfg.steer_mode = (!strcmp(e, "screen") || !strcmp(e, "camera") || *e == '1') ? 1 : 0;
     if ((e = getenv("JOYRIDE_STEER_ASSIST")) && *e) joyride_cfg.steer_assist = *e != '0';
     if ((e = getenv("JOYRIDE_TAKEDOWNS")) && *e) joyride_cfg.takedowns = *e != '0';
@@ -629,6 +644,7 @@ void joyride_config_save(void) {
     fprintf(f, "mods=%d\n", joyride_cfg.mods);
     fprintf(f, "pitch=%s\n", joyride_pitch_key(joyride_cfg.pitch));
     fprintf(f, "lookahead=%d\n", joyride_cfg.lookahead);
+    fprintf(f, "handling=%s\n", joyride_cfg.handling ? "modern" : "classic");
     fprintf(f, "steering=%s\n", joyride_cfg.steer_mode ? "screen" : "hood");
     fprintf(f, "steer_assist=%d\n", joyride_cfg.steer_assist);
     fprintf(f, "takedowns=%d\n", joyride_cfg.takedowns);
@@ -655,7 +671,7 @@ void joyride_config_save(void) {
 
 /* in the order shown: the picture first, then the play */
 enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
+       ITEM_CONTROLS, ITEM_HANDLING, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TRAMS,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
        ITEM_CAR_SWAP,
@@ -911,6 +927,10 @@ static void change(int dir) {
     case ITEM_CONTROLS:
         joyride_cfg.controls_modern = !joyride_cfg.controls_modern;
         joyride_controls_modern = joyride_cfg.controls_modern;
+        joyride_config_save();
+        break;
+    case ITEM_HANDLING:
+        joyride_cfg.handling = !joyride_cfg.handling;
         joyride_config_save();
         break;
     case ITEM_STEER_MODE:
@@ -1322,6 +1342,11 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_CONTROLS:
             snprintf(label, 32, "Controller");
             snprintf(val, 64, "%s", joyride_cfg.controls_modern ? "modern (twin stick)" : "classic (tank)");
+            break;
+        case ITEM_HANDLING:
+            snprintf(label, 32, "Car handling");
+            if (joyride_game != 2 && joyride_net_driveby() >= 0) snprintf(val, 64, "classic (online)");
+            else snprintf(val, 64, "%s", joyride_cfg.handling ? "modern (analog + grip)" : "classic (1997)");
             break;
         case ITEM_STEER_MODE:
             snprintf(label, 32, "Car steering");

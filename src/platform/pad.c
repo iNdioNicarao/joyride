@@ -240,7 +240,8 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
     uint32_t ped = 0x7284E0 + id * 256;
     int diff = 0, s = 0;
     int snap_hold = !aiming && ((p->lt > 0.35f) || !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
-    if (!joyride_wheel_open()) {
+    int entering_car = !moving && !aiming && !snap_hold && (MEM32(ped + 0x70u) == 7u);
+    if (!joyride_wheel_open() && !entering_car) {
         if (g_aim_set) {
             float ang = atan2f(g_aim_x, g_aim_y);
             if (aiming) ang = joyride_lockon_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94), ang, 0);
@@ -300,21 +301,192 @@ static int turret(const pad_t *p, uint32_t car) {
     return 1;
 }
 
+static int valid_va(uint32_t va) { return va >= 0x10000u && va < 0x7F000000u; }
+
 /* how far the triggers are pressed, for the car being driven (0: none) */
 static float g_share_fwd = 1, g_share_back = 1;
 static uint32_t g_share_car;
 
+/* Modern handling state (single-player GTA 1 / London; bypassed in classic or online) */
+enum { L2_IDLE = 0, L2_BRAKING = 1, L2_HOLD_STOP = 2, L2_REVERSE = 3 };
+static uint32_t g_mod_car;                 /* car driven by pad in modern handling mode */
+static float    g_mod_want_rel;            /* desired front wheel offset (rad) from pad */
+static int      g_mod_pad_steer;           /* 1 if pad stick or steer_assist supplies steering */
+static float    g_mod_brake;               /* 0..1 active 4-wheel straight-line brake damping */
+static int      g_mod_hold_stop;           /* 1 during 220ms full-stop hold before reverse */
+static int      g_mod_handbrake;           /* Cross held */
+static int      g_l2_state;
+static uint32_t g_l2_car;
+static uint64_t g_l2_hold_until;
+static int      g_uturn_sign;              /* +-1 latch preventing +-pi U-turn chatter */
+static uint32_t g_wheel_car = 0xFFFFFFFFu;
+static float    g_wheel_rel;
+
+static float wrap_pi(float a) {
+    while (a > (float)M_PI) a -= 2.0f * (float)M_PI;
+    while (a <= -(float)M_PI) a += 2.0f * (float)M_PI;
+    return a;
+}
+
+static float car_straight_rad(uint32_t car) {
+    float bx = *(float *)hle_ptr(car + 0x190u);
+    float by = *(float *)hle_ptr(car + 0x194u);
+    float body_rad = (bx == 0.0f && by == 0.0f)
+        ? -(float)(int16_t)MEM16(car + 0x268u) * (2.0f * (float)M_PI / 1024.0f)
+        : *(float *)hle_ptr(car + 0x198u);
+    return body_rad + (float)M_PI_2;
+}
+
 /* Spliced at 0x40A418, in each car's controls (0x40A2E0, the car at
  * `car`): its engine force for this step, +0x188, is set; positive pushes
  * forward. The player's car, driven with the modern scheme, gets the share
- * its trigger asks for. */
+ * its trigger asks for, plus optional modern analog steering, full-time
+ * wheel self-centering, L2 smart brake-then-reverse, and traction/spin
+ * stabilization when joyride_cfg.handling is enabled in single-player. */
 void joyride_pad_throttle(uint32_t car) {
     joyride_debug_tank_fire(car);                           /* debug.c: the swap's tank */
     joyride_driveby(car);                                   /* driveby.c: London 1961's */
-    if (car != g_share_car) return;
-    float *force = (float *)hle_ptr(car + 0x188);
-    float k = *force > 0 ? g_share_fwd : g_share_back;
-    if (k > 0 && k < 1) *force *= k;
+    float *force = (float *)hle_ptr(car + 0x188u);
+    if (car == g_share_car) {
+        float k = *force > 0 ? g_share_fwd : g_share_back;
+        if (k > 0 && k < 1) *force *= k;
+    }
+
+    uint32_t pl_idx = MEM32(0x74F83Cu) & 3u;
+    uint32_t rec = 0x74F160u + pl_idx * 444u;
+    int is_local_car = joyride_cfg.handling && (joyride_net_driveby() < 0) &&
+                       (MEM32(rec + 0xA4u) == 0u) &&
+                       ((MEM32(rec + 0xA8u) & 0xFFFFu) < 400u) &&
+                       (car == 0x4BE248u + (MEM32(rec + 0xA8u) & 0xFFFFu) * 688u) &&
+                       (MEM16(car + 0x4u) == 1u);
+    if (!is_local_car) return;
+
+    float straight = car_straight_rad(car);
+    float hx = cosf(straight), hy = sinf(straight);
+    float nx = -hy, ny = hx;
+    float *p_wheel = (float *)hle_ptr(car + 0x18Cu);
+    float *p_vx    = (float *)hle_ptr(car + 0x19Cu);
+    float *p_vy    = (float *)hle_ptr(car + 0x1A0u);
+    float *p_omega = (float *)hle_ptr(car + 0x1A4u);
+    int airborne = (MEM16(car + 0x110u) != 0);
+    int handbrake = (MEM8(car + 0x146u) != 0) || (car == g_mod_car && g_mod_handbrake);
+    int tank_turret = (MEM16(car + 0x22u) == 0x25u) && (MEM8(car + 0x145u) != 0 || g_held[C_SPECIAL]);
+
+    /* A. True proportional analog steering & full-time wheel self-centering */
+    if (!airborne && !tank_turret) {
+        if (g_wheel_car != car) {
+            g_wheel_car = car;
+            g_wheel_rel = 0.0f;
+            *p_wheel = straight;
+        }
+        float v_mag = hypotf(*p_vx, *p_vy);
+        float speed_t = (v_mag <= 3.0f) ? 0.0f : (v_mag >= 22.0f ? 1.0f : (v_mag - 3.0f) / 19.0f);
+        float eff_lock = handbrake ? 0.85f : (0.85f * (1.0f - 0.46f * speed_t));
+        uint32_t info = MEM32(car + 0x2ACu);
+        int raw_deg = valid_va(info) ? (int)(int16_t)MEM16(info + 0x98u) : 8;
+        double native_step = (double)raw_deg * 0.017453292519944444;
+        int deg_rate = raw_deg < 5 ? 5 : (raw_deg > 16 ? 16 : raw_deg);
+        float base_slew = (float)deg_rate * ((float)M_PI / 180.0f);
+        int cur_s = (int)(int8_t)MEM8(rec + 0x17Cu);
+        if (g_steer == 0 && cur_s != 0 && !(car == g_mod_car && g_mod_pad_steer)) {
+            /* Keyboard arrow steering: 0x40A535 will add +-native_step right after us */
+            float step = (float)((cur_s < 0) ? -native_step : native_step);
+            float pre = g_wheel_rel;
+            if (pre + step >  eff_lock) pre =  eff_lock - step;
+            if (pre + step < -eff_lock) pre = -eff_lock - step;
+            *p_wheel = straight + pre;
+            g_wheel_rel = pre + step;
+            if (g_wheel_rel >  eff_lock) g_wheel_rel =  eff_lock;
+            if (g_wheel_rel < -eff_lock) g_wheel_rel = -eff_lock;
+        } else {
+            float want_rel = (car == g_mod_car && g_mod_pad_steer) ? g_mod_want_rel : 0.0f;
+            float slew = (want_rel == 0.0f || (g_wheel_rel * want_rel < 0.0f))
+                ? fmaxf(base_slew * 1.45f, 0.15f)
+                : base_slew * (joyride_cfg.steer_mode ? 1.65f : 1.35f);
+            float d = want_rel - g_wheel_rel;
+            if (fabsf(d) <= slew) g_wheel_rel = want_rel;
+            else g_wheel_rel += copysignf(slew, d);
+            if (fabsf(g_wheel_rel) < 0.001f && want_rel == 0.0f) g_wheel_rel = 0.0f;
+            if (g_wheel_rel < -eff_lock) g_wheel_rel = -eff_lock;
+            if (g_wheel_rel >  eff_lock) g_wheel_rel =  eff_lock;
+            /* Pre-compensate for 0x40A535 which adds +-native_step when cur_s != 0 */
+            double out_wheel = (double)straight + (double)g_wheel_rel;
+            if (cur_s < 0) out_wheel += native_step;
+            else if (cur_s > 0) out_wheel -= native_step;
+            *p_wheel = (float)out_wheel;
+        }
+    }
+
+    if (airborne) return;
+
+    /* B. Modern L2 progressive 4-wheel straight-line braking & full-stop hold */
+    if (car == g_mod_car && g_mod_brake > 0.0f) {
+        *force = 0.0f;
+        float vx = *p_vx, vy = *p_vy;
+        float vm = hypotf(vx, vy);
+        if (g_mod_hold_stop && vm < 0.55f) {
+            *p_vx = 0.0f;
+            *p_vy = 0.0f;
+            *p_omega = 0.0f;
+        } else if (vm > 0.001f) {
+            float decel = 0.55f + 0.95f * g_mod_brake;
+            float vm_new = vm * (1.0f - 0.14f * g_mod_brake) - decel;
+            if (vm_new <= 0.05f) {
+                *p_vx = 0.0f;
+                *p_vy = 0.0f;
+                if (!handbrake) *p_omega *= 0.4f;
+            } else {
+                float s = vm_new / vm;
+                *p_vx = vx * s;
+                *p_vy = vy * s;
+                if (!handbrake) *p_omega *= (1.0f - 0.25f * g_mod_brake);
+            }
+        }
+    }
+
+    /* C. Collision spinout damping, arcade lateral grip & low-end launch pull */
+    if (MEM8(car + 0x240u) == 2u) {
+        float com_x = *(float *)hle_ptr(car + 0x190u);
+        float com_y = *(float *)hle_ptr(car + 0x194u);
+        if (com_x != 0.0f || com_y != 0.0f) {
+            float *pt_x = (float *)hle_ptr(car + 0x238u);
+            float *pt_y = (float *)hle_ptr(car + 0x23Cu);
+            *pt_x = com_x + (*pt_x - com_x) * 0.55f;
+            *pt_y = com_y + (*pt_y - com_y) * 0.55f;
+        }
+    }
+    *(float *)hle_ptr(car + 0x1D4u) *= 0.55f;
+
+    if (!handbrake) {
+        float om = *p_omega;
+        if (fabsf(om) > 0.12f) om = copysignf(0.12f + (fabsf(om) - 0.12f) * 0.45f, om);
+        if (om >  0.22f) om =  0.22f;
+        if (om < -0.22f) om = -0.22f;
+        if (fabsf(g_wheel_rel) < 0.03f && g_steer == 0 && (int8_t)MEM8(rec + 0x17Cu) == 0) om *= 0.80f;
+        *p_omega = om;
+    }
+
+    {
+        float vx = *p_vx, vy = *p_vy;
+        float v_fwd = vx * hx + vy * hy;
+        float v_lat = vx * nx + vy * ny;
+        if (!handbrake && fabsf(v_lat) > 0.02f) {
+            float lat_keep = (*force > 0.0f) ? 0.76f : 0.82f;
+            float v_lat_new = v_lat * lat_keep;
+            if (*force > 0.0f && v_fwd > 1.0f && fabsf(v_lat) < v_fwd)
+                v_fwd = sqrtf(v_fwd * v_fwd + 0.30f * (v_lat * v_lat - v_lat_new * v_lat_new));
+            *p_vx = v_fwd * hx + v_lat_new * nx;
+            *p_vy = v_fwd * hy + v_lat_new * ny;
+        }
+    }
+
+    {
+        float v_fwd_now = (*p_vx) * hx + (*p_vy) * hy;
+        if (*force > 0.0f && v_fwd_now >= -0.2f && v_fwd_now < 5.5f) {
+            float vf_clamped = v_fwd_now > 0.0f ? v_fwd_now : 0.0f;
+            *force *= (1.0f + 0.30f * (1.0f - vf_clamped / 5.5f));
+        }
+    }
 }
 
 static void driving_modern(const pad_t *p, uint32_t rec) {
@@ -340,41 +512,146 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     if (tf > 0.95f) tf = 1;
     if (tb > 0.95f) tb = 1;
     if (tf > 0) tb = 0;                                      /* both: accelerate wins */
-    int reversing = tb > 0.08f && tf <= 0.0f;
-    if (!aiming) {
-        int car_h = MEM16(car + 0x268u) & 0x3FF;
-        int s = 0;
-        if (joyride_cfg.steer_mode && !reversing) {
-            float sm = hypotf(p->lx, p->ly);
-            if (sm > 0.24f) {
-                int want = (int)lrintf(atan2f(p->lx, p->ly) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
-                int diff = ((want - car_h + 512) & 0x3FF) - 512;
-                if (diff > 6 || diff < -6) {
-                    s = (int)lrintf(-(float)diff / 16.0f);
-                    if (s == 0) s = diff > 0 ? -1 : 1;
-                    if (s < -7) s = -7;
-                    if (s > 7) s = 7;
+    int handbrake = !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH));
+    int modern_phys = joyride_cfg.handling && (joyride_net_driveby() < 0);
+    int fwd = 0, back = 0;
+
+    if (modern_phys) {
+        float straight = car_straight_rad(car);
+        float hx = cosf(straight), hy = sinf(straight);
+        float vx = *(float *)hle_ptr(car + 0x19Cu);
+        float vy = *(float *)hle_ptr(car + 0x1A0u);
+        float omega = *(float *)hle_ptr(car + 0x1A4u);
+        float v_fwd = vx * hx + vy * hy;
+        float v_mag = hypotf(vx, vy);
+
+        /* L2 Smart Brake-Then-Reverse state machine */
+        if (car != g_l2_car) { g_l2_car = car; g_l2_state = L2_IDLE; }
+        if (tb <= 0.0f) {
+            g_l2_state = L2_IDLE;
+        } else {
+            if (g_l2_state == L2_IDLE)
+                g_l2_state = (v_fwd > 0.55f) ? L2_BRAKING : L2_REVERSE;
+            if (g_l2_state == L2_BRAKING && v_fwd <= 0.35f) {
+                g_l2_state = L2_HOLD_STOP;
+                g_l2_hold_until = SDL_GetTicks() + 220u;
+            }
+            if (g_l2_state == L2_HOLD_STOP && SDL_GetTicks() >= g_l2_hold_until)
+                g_l2_state = L2_REVERSE;
+        }
+        fwd = (tf > 0.0f) ? 3 : 0;
+        back = (g_l2_state == L2_REVERSE && tb > 0.0f) ? 3 : 0;
+        g_mod_brake = (g_l2_state == L2_BRAKING) ? tb : (g_l2_state == L2_HOLD_STOP ? 1.0f : 0.0f);
+        g_mod_hold_stop = (g_l2_state == L2_HOLD_STOP);
+        g_mod_handbrake = handbrake;
+
+        /* Continuous proportional analog steering & smooth 360-deg PD point-and-drive */
+        if (!aiming) {
+            float speed_t = (v_mag <= 3.0f) ? 0.0f : (v_mag >= 22.0f ? 1.0f : (v_mag - 3.0f) / 19.0f);
+            float eff_lock = handbrake ? 0.85f : (0.85f * (1.0f - 0.46f * speed_t));
+            float want_rel = 0.0f;
+            int pad_steer = 0;
+            int rev_steer = (v_fwd < -0.40f) || (g_l2_state == L2_REVERSE && v_fwd <= 0.25f);
+
+            if (joyride_cfg.steer_mode) {
+                float sm = hypotf(p->lx, p->ly);
+                float sm_eff = (sm <= 0.18f) ? 0.0f : (sm >= 1.0f ? 1.0f : (sm - 0.18f) / 0.82f);
+                if (sm_eff > 0.0f) {
+                    pad_steer = 1;
+                    float stick_ang = atan2f(p->ly, p->lx);
+                    float ref_ang = rev_steer ? wrap_pi(straight + (float)M_PI) : straight;
+                    float err = wrap_pi(stick_ang - ref_ang);
+                    if (fabsf(err) > 2.45f) {
+                        if (g_uturn_sign == 0) g_uturn_sign = (err >= 0.0f) ? 1 : -1;
+                        err = copysignf(fabsf(err), (float)g_uturn_sign);
+                    } else if (fabsf(err) < 1.80f) {
+                        g_uturn_sign = 0;
+                    }
+                    float raw_turn = rev_steer ? -err : err;
+                    float yaw_rate = rev_steer ? -omega : omega;
+                    float cmd = raw_turn * 1.15f - yaw_rate * 2.20f;
+                    if (fabsf(raw_turn) < 0.012f && fabsf(yaw_rate) < 0.006f) cmd = 0.0f;
+                    cmd *= (0.35f + 0.65f * sm_eff);
+                    want_rel = cmd < -eff_lock ? -eff_lock : (cmd > eff_lock ? eff_lock : cmd);
+                } else {
+                    g_uturn_sign = 0;
+                }
+            } else {
+                g_uturn_sign = 0;
+                float sx = dead(p->lx, 0.09f);
+                if (sx != 0.0f) {
+                    pad_steer = 1;
+                    float shaped = sx * (0.55f + 0.45f * sx * sx);
+                    want_rel = shaped * eff_lock;
                 }
             }
-        } else {
-            s = (int)lrintf(dead(p->lx, 0.10f) * 7.0f);
+
+            if (joyride_cfg.steer_assist && !pad_steer && !rev_steer && !handbrake && (tf > 0.10f || v_fwd > 1.8f)) {
+                float card_ang = roundf(straight / (float)M_PI_2) * (float)M_PI_2;
+                float card_err = wrap_pi(card_ang - straight);
+                if (fabsf(card_err) > 0.010f && fabsf(card_err) < 0.24f) {
+                    float assist = card_err * 0.42f - omega * 1.40f;
+                    if (assist < -0.11f) assist = -0.11f;
+                    if (assist >  0.11f) assist =  0.11f;
+                    want_rel = assist;
+                    pad_steer = 1;
+                }
+            }
+            int guard_s = 0;
+            if (pad_steer || fabsf(g_wheel_rel) > 0.002f) {
+                float ref = pad_steer ? want_rel : g_wheel_rel;
+                guard_s = (ref < 0.0f) ? -1 : 1;
+            }
+            steer(guard_s);
+            g_mod_car = car;
+            g_mod_want_rel = want_rel;
+            g_mod_pad_steer = pad_steer;
         }
-        /* Road-grid cardinal auto-centering assist (N/S/E/W: 0, 256, 512, 768) */
-        int handbrake = !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH));
-        if (joyride_cfg.steer_assist && s == 0 && !reversing && !handbrake && (tf > 0.10f || spd > 3.0f)) {
-            int rem = ((car_h + 128) & 0xFF) - 128;
-            if (rem >= 4 && rem <= 38) s = rem > 16 ? 2 : 1;
-            else if (rem <= -4 && rem >= -38) s = rem < -16 ? -2 : -1;
+    } else {
+        int reversing = tb > 0.08f && tf <= 0.0f;
+        if (!aiming) {
+            int car_h = MEM16(car + 0x268u) & 0x3FF;
+            int s = 0;
+            if (joyride_cfg.steer_mode && !reversing) {
+                float sm = hypotf(p->lx, p->ly);
+                if (sm > 0.24f) {
+                    int want = (int)lrintf(atan2f(p->lx, p->ly) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                    int diff = ((want - car_h + 512) & 0x3FF) - 512;
+                    if (diff > 6 || diff < -6) {
+                        s = (int)lrintf(-(float)diff / 16.0f);
+                        if (s == 0) s = diff > 0 ? -1 : 1;
+                        if (s < -7) s = -7;
+                        if (s > 7) s = 7;
+                    }
+                }
+            } else {
+                s = (int)lrintf(dead(p->lx, 0.10f) * 7.0f);
+            }
+            /* Road-grid cardinal auto-centering assist (N/S/E/W: 0, 256, 512, 768) */
+            if (joyride_cfg.steer_assist && s == 0 && !reversing && !handbrake && (tf > 0.10f || spd > 3.0f)) {
+                int rem = ((car_h + 128) & 0xFF) - 128;
+                if (rem >= 4 && rem <= 38) s = rem > 16 ? 2 : 1;
+                else if (rem <= -4 && rem >= -38) s = rem < -16 ? -2 : -1;
+            }
+            steer(s);
         }
-        steer(s);
+        fwd = tf > 0 ? 3 : 0;
+        back = tb > 0 ? 3 : 0;
     }
-    int fwd = tf > 0 ? 3 : 0, back = tb > 0 ? 3 : 0;
+
     g_share_fwd = tf, g_share_back = tb, g_share_car = car;
     throttle(fwd, back);
     static int log = -1;
     if (log < 0) log = getenv("JOYRIDE_PAD_LOG") != NULL;
-    if (log) fprintf(stderr, "[pad] driving: steer %d fwd %d back %d model %d heading %d turret %d\n", g_steer, g_fwd,
-                     g_back, MEM16(car + 0x22), MEM16(car + 0x268), MEM16(car + 0xF0));
+    if (log) {
+        float vx = *(float *)hle_ptr(car + 0x19Cu), vy = *(float *)hle_ptr(car + 0x1A0u);
+        float st = car_straight_rad(car);
+        float vf = vx * cosf(st) + vy * sinf(st);
+        float wr = wrap_pi(*(float *)hle_ptr(car + 0x18Cu) - st);
+        fprintf(stderr, "[pad] driving: steer %d fwd %d back %d model %d heading %d turret %d l2 %d vf %.2f wr %.3f want %.3f pos %.1f,%.1f\n",
+                g_steer, g_fwd, g_back, MEM16(car + 0x22), MEM16(car + 0x268), MEM16(car + 0xF0),
+                g_l2_state, vf, wr, g_mod_want_rel, cx, cy);
+    }
     hold(C_FIRE, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));     /* handbrake */
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
@@ -487,8 +764,6 @@ static void ds4_step_feedback(uint32_t rec, int in_car) {
         prev_speed = 0;
     }
 }
-
-static int valid_va(uint32_t va) { return va >= 0x10000u && va < 0x7F000000u; }
 
 static void ds4_gta2_step_feedback(void) {
     static uint32_t prev_step;
@@ -695,6 +970,11 @@ void joyride_pad_input(uint32_t word) {
     pad_t p;
     read_pad(&p);
     g_share_car = 0;                                        /* set again below while driving */
+    g_mod_car = 0;
+    g_mod_brake = 0.0f;
+    g_mod_hold_stop = 0;
+    g_mod_pad_steer = 0;
+    g_mod_handbrake = 0;
     g_last_pad = p;
     if (!p.present) {
         joyride_gta1_plus_post_input(word);
@@ -714,6 +994,7 @@ void joyride_pad_input(uint32_t word) {
     uint32_t pstate = MEM32(rec + 0xA4u);
     int on_foot = (pstate == 2u);
     int in_car = (pstate == 0u);
+    if (!in_car) { g_l2_state = L2_IDLE; g_uturn_sign = 0; }
     uint32_t pressed = p.buttons & ~prev;
     uint32_t released = prev & ~p.buttons;
     uint64_t now = SDL_GetTicks();

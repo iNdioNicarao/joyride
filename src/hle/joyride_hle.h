@@ -387,8 +387,9 @@ typedef struct {
     int mods;               /* non-destructive mods/<profile>/ folder overlay */
     int pitch;              /* angled 3D oblique camera pitch (0 classic, 1 subtle 12°, 2 Chinatown 18°) */
     int lookahead;          /* dynamic high-speed velocity camera look-ahead */
-    int steer_mode;         /* car steering: 0 hood-relative (classic), 1 screen-relative (stick-point) */
+    int steer_mode;         /* car steering: 0 hood-relative (classic), 1 screen-relative (stick-point, default) */
     int steer_assist;       /* road-grid cardinal auto-centering steering assist */
+    int handling;           /* car handling: 1 modern (analog steer, L2 brake-hold, traction/spin damp), 0 classic 1997 */
     int takedowns;          /* Burnout-style police cruiser takedowns reduce wanted heads */
     int audio_cues;         /* directional off-screen police siren & gunfire threat indicators */
     int combat_hud;         /* laser sight, rocket blast ring, ammo/armor HUD & L1 weapon wheel */
