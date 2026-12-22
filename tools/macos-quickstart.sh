@@ -22,6 +22,10 @@ Options:
                         (requires GTA 1 installed first)
   --london1961 <path>   Path to GTAL1961.EXE (requires London 1969)
   --gta2 <path>         Path to a GTA 2 install folder containing gta2.exe
+  --gta1-cd <path>      Optional: your ORIGINAL 1997 GTA 1 CD image (.zip of the
+                        BIN/CUE, a .cue, or a folder of its tracks). Restores the
+                        on-foot city sounds that the Rockstar Classics version
+                        ships broken (see README: "Missing city sounds?")
   --skip-brew           Skip checking/installing Homebrew dependencies
   -h, --help            Show this help message
 
@@ -44,6 +48,7 @@ GTA1_SRC=""
 LONDON1969_SRC=""
 LONDON1961_SRC=""
 GTA2_SRC=""
+GTA1_CD_SRC=""
 SKIP_BREW=0
 
 while [[ $# -gt 0 ]]; do
@@ -66,6 +71,11 @@ while [[ $# -gt 0 ]]; do
         --gta2)
             [[ $# -ge 2 ]] || { echo "Error: --gta2 requires a path" >&2; exit 1; }
             GTA2_SRC="$2"
+            shift 2
+            ;;
+        --gta1-cd)
+            [[ $# -ge 2 ]] || { echo "Error: --gta1-cd requires a path" >&2; exit 1; }
+            GTA1_CD_SRC="$2"
             shift 2
             ;;
         --skip-brew)
@@ -213,6 +223,13 @@ if [[ -n "$GTA2_SRC" ]]; then
     "$SETUP_BIN" install gta2 "$GTA2_SRC"
 fi
 
+# 6b. Optional: restore GTA 1's on-foot city sounds from an original CD image
+if [[ -n "$GTA1_CD_SRC" ]]; then
+    echo "==> Restoring GTA 1 street ambience from your original CD: $GTA1_CD_SRC"
+    python3 "$ROOT/tools/restore-gta1-ambience.py" "$GTA1_CD_SRC" || \
+        echo "Warning: could not restore the city sounds (the game still works; on foot it is just quiet)." >&2
+fi
+
 JOBS="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 8)"
 BUILT_ANY=0
 
@@ -272,6 +289,14 @@ if [[ "$BUILT_ANY" -eq 1 ]]; then
     fi
     echo ""
     echo "In-game: press F1 (or L3+R3 / PS button) for settings & cheats, F7 for a debug report."
+    AMB="${XDG_DATA_HOME:-$HOME/.local/share}/joyride/mods/gta1/Music/Track10.wav"
+    if [[ -x "$ROOT/build/joyride" && ! -f "$AMB" ]]; then
+        echo ""
+        echo "Tip: the Rockstar Classics GTA 1 is missing its on-foot city sounds (it ships a"
+        echo "looping siren instead, which joyride mutes). If you own the original 1997 CD, run:"
+        echo "  python3 tools/restore-gta1-ambience.py \"/path/to/your GTA CD image.zip\""
+        echo "Details: README.md, section \"Missing city sounds?\""
+    fi
 else
     echo "Toolchain and joyride-setup are ready, but no game files are installed yet."
     echo ""

@@ -223,6 +223,26 @@ The core game data is identical across the original 1997 CD, Steam, and the 2002
 | Original CD (1997) | Data only (uses the 2002 executable target) | CD audio tracks 2–11 |
 | GTA 2 (2004 Rockstar Classics / Steam) | **`gta2.exe`**, `d3ddll.dll`, `Dmavideo.dll` | `data/Audio` |
 
+### Missing City Sounds? (Rockstar Classics / Steam GTA 1)
+
+**What's the problem?** In GTA 1, when you're on foot the game plays a minute-long loop of city background noise (traffic, crowds, distant sirens). In the free **Rockstar Classics** and **Steam** versions, that recording was ripped wrong: `Music/Track9.wav` and `Music/Track10.wav` are both the *same* half-second police siren repeating over and over. Played straight, you hear an endless "nee-naw" every time you get out of a car. Fans have known about this for years (the "cop sounds instead of atmo" bug).
+
+**What does joyride do about it?** joyride listens to the file when the game opens it. If it's the broken siren loop, joyride **mutes it** (as long as **F1 → Tame alarms** is On, the default). So by default you get *silence* on foot instead of a siren. That's better, but it isn't what the game is supposed to sound like.
+
+**How do I get the real city sounds back?** You need the **original 1997 PC CD** of Grand Theft Auto (any BIN/CUE image of it works, e.g. `Grand Theft Auto (USA) (Rev 1).zip`). The correct recordings are on that disc as CD audio tracks 10 and 11. Run this once from the joyride folder:
+
+```bash
+python3 tools/restore-gta1-ambience.py "$HOME/Downloads/Grand Theft Auto (USA) (Rev 1).zip"
+```
+
+You can also hand it a `.cue` file, a folder containing the `.cue` and `.bin` files, or a folder of already-ripped tracks. If you're doing a fresh install, the quick-start script can do it for you: add `--gta1-cd "/path/to/the CD image.zip"`.
+
+**Where do the files go?** Into joyride's mods folder: `~/.local/share/joyride/mods/gta1/Music/Track9.wav` (police scanner) and `Track10.wav` (street ambience). Your game install is **never modified**; the mods folder simply takes priority over it. To undo, delete those two files.
+
+**When does it take effect?** The next time you start the game. Nothing else needs changing as long as **F1 → Mods folder** is On (the default). As a bonus, the radio's **Police Scanner** station plays the real scanner chatter instead of the siren.
+
+**I don't have the CD. Am I missing anything important?** No. The game plays exactly the same; walking around is just quieter. All music stations, car sounds, gunfire and voices are unaffected.
+
 ### Network Play (Common)
 
 Up to 4 players can connect via Joyride's built-in DirectPlay over TCP/UDP (**port `47624`**, configurable with `JOYRIDE_NET_PORT`).

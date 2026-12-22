@@ -1367,6 +1367,14 @@ static void a_open_stream(void) {
         if (mute_stream)
             fprintf(stderr, "[mss] on-foot ambience %s: %s\n", open_name,
                     s->muted ? "a looping police siren (Rockstar Classics rip), silenced" : "street ambience, playing");
+        if (s->muted && joyride_cfg.tame_alarms) {     /* once a run: tell the player why it is quiet */
+            static int told;
+            if (!told) {
+                told = 1;
+                fprintf(stderr, "[mss] City sounds missing: this GTA 1 copy ships a siren instead. With your original CD run\n"
+                                "      python3 tools/restore-gta1-ambience.py \"<CD image>\"   (README: \"Missing city sounds?\")\n");
+            }
+        }
         if (getenv("JOYRIDE_GTA2_LOG") || getenv("JOYRIDE_AUDIO_LOG"))
             fprintf(stderr, "[mss] t=%u stream %s -> %s (station=%d car=%d from 0x%08X)\n",
                     (unsigned)SDL_GetTicks(), name, open_name, logical_station, is_car_radio, g_cur_func);
