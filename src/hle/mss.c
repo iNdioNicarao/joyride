@@ -1242,6 +1242,43 @@ int joyride_radio_select(int track) {
 }
 
 /* (drv, char *filename, s32 stream_mem) -> HSTREAM */
+/* The Rockstar Classics rip's Track9/Track10.wav are one two-tone police siren
+ * (a 0.59 s cycle the whole way through) where the retail CD has a police
+ * scanner and the street ambience. Tell them apart by that cycle: the loudness
+ * envelope of 8 s of it repeating itself at 0.56..0.62 s. */
+static int is_siren_loop(stream_t *s) {
+    if (s->adpcm || s->bits != 16 || !s->rate || !s->channels) return 0;
+    uint32_t fb = (uint32_t)s->channels * 2u, hop = (uint32_t)s->rate / 100u;
+    uint32_t want = (uint32_t)s->rate * 8u, start = (uint32_t)s->rate * 5u;
+    if ((uint64_t)(start + want) * fb > s->data_len || hop == 0) return 0;
+    int16_t *pcm = malloc((size_t)want * fb);
+    if (!pcm) return 0;
+    long back = ftell(s->f);
+    fseek(s->f, (long)(s->data_off + start * fb), SEEK_SET);
+    size_t got = fread(pcm, fb, want, s->f);
+    fseek(s->f, back, SEEK_SET);
+    int n = (int)(got / hop);
+    double env[800], mean = 0;
+    if (n > 800) n = 800;
+    for (int i = 0; i < n; i++) {
+        double acc = 0;
+        for (uint32_t k = 0; k < hop; k++) { double v = pcm[(i * hop + k) * s->channels]; acc += v * v; }
+        env[i] = acc / hop, mean += env[i];
+    }
+    free(pcm);
+    if (n < 200) return 0;
+    mean /= n;
+    double var = 0, best = 0;
+    for (int i = 0; i < n; i++) env[i] -= mean, var += env[i] * env[i];
+    if (var <= 0) return 0;
+    for (int lag = 56; lag <= 62; lag++) {
+        double c = 0;
+        for (int i = 0; i + lag < n; i++) c += env[i] * env[i + lag];
+        if (c / var > best) best = c / var;
+    }
+    return best > 0.75;
+}
+
 static void a_open_stream(void) {
     const char *name = ASTR(1);
     char host[1024];
@@ -1261,11 +1298,12 @@ static void a_open_stream(void) {
                 logical_station = 0;
                 is_car_radio = 0;
             } else if (guest_trk == 9) {
-                /* On-foot stream: the game asks for track9.wav. On the Rockstar Classics
-                 * rip both Track9.wav and Track10.wav are the same looping two-tone police
-                 * siren (580/880 Hz, 0.59 s cycle), not street ambience, so on foot it wailed
-                 * forever. Opened as before (the game keeps its handle) but silenced while
-                 * "Tame alarms" is on. */
+                /* On-foot stream: the game asks for track9.wav, the street ambience
+                 * (retail CD track 11), which Rockstar Classics put in Track10.wav. Their
+                 * rip of it is broken though: Track9.wav and Track10.wav are both the
+                 * same looping two-tone police siren, so on foot it wailed forever.
+                 * That rip is detected and silenced ("Tame alarms"); the real ambience,
+                 * from a retail CD in mods/gta1/Music/Track10.wav, plays. */
                 snprintf(remap_guest, sizeof remap_guest, "..//music//track10.wav");
                 open_name = remap_guest;
                 logical_station = 0;
@@ -1325,7 +1363,10 @@ static void a_open_stream(void) {
         s->handle = new_handle(64);
         s->status = SMP_STOPPED; s->volume = 127; s->loops = 1;
         s->is_car_radio = is_car_radio;
-        s->muted = mute_stream;
+        s->muted = mute_stream && is_siren_loop(s);
+        if (mute_stream)
+            fprintf(stderr, "[mss] on-foot ambience %s: %s\n", open_name,
+                    s->muted ? "a looping police siren (Rockstar Classics rip), silenced" : "street ambience, playing");
         if (getenv("JOYRIDE_GTA2_LOG") || getenv("JOYRIDE_AUDIO_LOG"))
             fprintf(stderr, "[mss] t=%u stream %s -> %s (station=%d car=%d from 0x%08X)\n",
                     (unsigned)SDL_GetTicks(), name, open_name, logical_station, is_car_radio, g_cur_func);
