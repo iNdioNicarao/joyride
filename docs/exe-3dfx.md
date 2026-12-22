@@ -105,24 +105,23 @@ records, for the pixel about to be written, where the texel came from:
 
 The presenter (`src/platform/screen_sdl3.c`) uploads that record, the pages
 and shading tables that changed (each compared by hash; a table is 256
-colours 256 bytes apart in the game's memory), and runs
-`shaders/texfilter.frag` over the frame: each recorded pixel is re-sampled
-from the four texels around its point, through its table. World textures
-clamp to their 64×64 tile, sprites to their page; in transparent loops
-colour 0 gets no weight, so cut-outs keep their shape. A pixel whose colour
-no longer matches its check was drawn over afterwards (HUD, text, effects)
-or is left from an earlier frame, and stays as the game drew it, so the
-record is never cleared.
+colours 256 bytes apart in the game's memory), and runs the Metal texture
+filter shader (`k_msl_texfilter_fs` in `src/platform/shaders_msl.h`) over the
+frame: each recorded pixel is re-sampled from the four texels around its point,
+through its table. World textures clamp to their 64×64 tile, sprites to their
+page; in transparent loops colour 0 gets no weight, so cut-outs keep their
+shape. A pixel whose colour no longer matches its check was drawn over
+afterwards (HUD, text, effects) or is left from an earlier frame, and stays as
+the game drew it, so the record is never cleared.
 
 The game rewrites part of its memory mid-frame: a cache of converted
 (rotated) tiles whose slots it reuses (`0x49B044`). A splice there copies the
 page aside for the pixels already recorded from it before it changes.
 
-Shaders are GLSL, compiled to SPIR-V by the build (`glslc`), so the GPU path
-runs where SDL_GPU takes SPIR-V (Vulkan). Elsewhere, or without `glslc`,
-`joyride_bilerp32` filters on the CPU instead: it blends at the fetch and
-the loop writes the blend. Same picture; the CPU path costs about twice the
-draw time.
+On Apple Silicon macOS, all GPU shaders are embedded directly as native Metal
+Shading Language (`src/platform/shaders_msl.h`) for `SDL_GPU`'s Metal backend.
+When the `Renderer` setting is switched to software, `joyride_bilerp32` can
+filter on the CPU instead: it blends at the fetch and the loop writes the blend.
 
 Measured with smooth motion (`src/hle/smooth.c`), the game holding 23.3
 steps a second: a filtered draw at 1024×768 takes 6.4 ms with the GPU path,
@@ -155,20 +154,22 @@ up to ~50 vertical, ~10 sprites, one blended sprite, rarely a free lid.
 
 Each becomes a quad: four corners, four page coordinates, the texture page
 and shading table slots (shared with the texture filter, including its
-frozen copies of the tile cache), and a mode. `shaders/hwquad.frag` maps
+frozen copies of the tile cache), and a mode. The Metal quad shader
+(`k_msl_hwquad_fs` in `src/platform/shaders_msl.h`) maps
 the texture as the software does, not as two triangles would: each
 scanline (or column, for vertical spans) crosses two of the quad's edges,
 the texture is interpolated along them, then across the span, so there is
-no diagonal seam. Then the texel, bilinear or nearest, through the shading
-table; colour 0 see-through (with filtering, kept where most of the weight
-is not see-through, the 3dfx card's alpha test); blended quads at half
+no diagonal seam. Then the texel, nearest / bilinear / Sharp-HD / xBR, through
+the shading table; colour 0 see-through (with filtering, kept where most of the
+weight is not see-through, the 3dfx card's alpha test); blended quads at half
 alpha, because the game's blend table at `[0x78C108]` is an exact average
 (`T[src][dst] = (src + dst) / 2`, checked against a dump of it).
 
 Each draw starts with the surface all key colour (`0xA5FF00FF`, a top byte
 no game colour has). What the CPU still draws (HUD, text, the HUD's scaled
-blits) lands on it, and `shaders/composite.frag` lays it over the GPU's
-world. That layer is a few corners of the screen, so it is handled in
+blits) lands on it, and `k_msl_composite_fs` lays it over the GPU's
+world (after optional Dusk/Night lighting and roof-cutaway shading). That layer
+is a few corners of the screen, so it is handled in
 bands of 64 rows: the presenter scans each frame (pairs of pixels at a
 time) for each band's extent of non-key pixels, converts and uploads only
 those onto a frame texture the GPU clears to transparent, and tells
