@@ -54,6 +54,18 @@ Every modernization option below can be toggled live in the **`F1` (`L3+R3` / `P
 
 ## Building on macOS (Apple Silicon)
 
+### Quick Start (Automated Script)
+
+Clone with submodules (or extract the `*-source-full.tar.gz` archive from the [Releases](https://github.com/iNdioNicarao/joyride/releases) page, which already includes `external/pcrecomp`), then run the automated setup, lift, and Metal build script pointing at your own game installer or folder:
+
+```bash
+git clone --recursive https://github.com/iNdioNicarao/joyride.git
+cd joyride
+./tools/macos-quickstart.sh --gta1 "/path/to/GTAINSTALLER.exe"
+```
+
+Optional flags `--london1969`, `--london1961`, `--gta2`, and `--skip-brew` are also supported (`./tools/macos-quickstart.sh --help`). Prefer running each step yourself? Follow the manual build steps below.
+
 ### 1. Prerequisites
 
 Install Xcode Command Line Tools (`xcode-select --install`) and Homebrew packages:
