@@ -456,6 +456,7 @@ static SDL_GPUSampler *g_near;
 static SDL_GPUTexture *g_gtex, *g_pages, *g_pals, *g_filt;
 static SDL_GPUTexture *g_toast_tex;
 static SDL_GPUTransferBuffer *g_toast_up;
+static uint32_t *g_toast_buf;
 static int g_toast_w, g_toast_h;
 static int g_gtw, g_gth, g_fw, g_fh;
 static SDL_GPUTransferBuffer *g_fup;
@@ -709,21 +710,25 @@ static void hud_overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int
     if (scale < 1) scale = 1;
     int tw = (pw + scale - 1) / scale, th = (ph + scale - 1) / scale;
     if (tw < 160 || th < 120 || tw > 2048 || th > 2048) return;
-    if (!g_toast_tex || g_toast_w != tw || g_toast_h != th) {
+    if (!g_toast_tex || !g_toast_up || !g_toast_buf || g_toast_w != tw || g_toast_h != th) {
         if (g_toast_tex) SDL_ReleaseGPUTexture(g_gpu, g_toast_tex);
         if (g_toast_up) SDL_ReleaseGPUTransferBuffer(g_gpu, g_toast_up);
+        free(g_toast_buf);
         g_toast_tex = make_tex(tw, th, SDL_GPU_TEXTUREUSAGE_SAMPLER);
         SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)((size_t)tw * (size_t)th * 4) };
         g_toast_up = SDL_CreateGPUTransferBuffer(g_gpu, &bi);
+        g_toast_buf = malloc((size_t)tw * (size_t)th * 4);
         g_toast_w = tw, g_toast_h = th;
     }
-    if (!g_toast_tex || !g_toast_up) return;
+    if (!g_toast_tex || !g_toast_up || !g_toast_buf) return;
+    size_t bytes = (size_t)tw * (size_t)th * 4;
+    memset(g_toast_buf, 0, bytes);
+    int drew = joyride_hud_overlay_draw(g_toast_buf, tw, th, pw, ph, in_play);
+    if (!drew) return;
     uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_toast_up, true);
     if (!map) return;
-    memset(map, 0, (size_t)tw * (size_t)th * 4);
-    int drew = joyride_hud_overlay_draw(map, tw, th, pw, ph, in_play);
+    memcpy(map, g_toast_buf, bytes);
     SDL_UnmapGPUTransferBuffer(g_gpu, g_toast_up);
-    if (!drew) return;
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
     SDL_GPUTextureTransferInfo src = { .transfer_buffer = g_toast_up, .pixels_per_row = (Uint32)tw, .rows_per_layer = (Uint32)th };
     SDL_GPUTextureRegion dst = { .texture = g_toast_tex, .w = (Uint32)tw, .h = (Uint32)th, .d = 1 };
@@ -965,6 +970,7 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
  * (keeping the frozen 3D city intact in g_world/d3dpic while paused). */
 static SDL_GPUTexture *g_ovl, *g_ovl_src;
 static SDL_GPUTransferBuffer *g_ovl_up;
+static uint32_t *g_ovl_buf;
 static int g_ovw, g_ovh, g_ovl_sw, g_ovl_sh;
 static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph) {
     if (!joyride_overlay_open() || !filter_init() || !g_ovlpipe) return pic;
@@ -972,28 +978,32 @@ static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *p
     if (scale < 1) scale = 1;
     int tw = (pw + scale - 1) / scale, th = (ph + scale - 1) / scale;
     if (tw < 320 || th < 200 || tw > 2048 || th > 2048) { scale = 1; tw = pw; th = ph; }
-    if (!g_ovl_src || g_ovl_sw != tw || g_ovl_sh != th) {
+    if (!g_ovl_src || !g_ovl_up || !g_ovl_buf || g_ovl_sw != tw || g_ovl_sh != th) {
         if (g_ovl_src) SDL_ReleaseGPUTexture(g_gpu, g_ovl_src);
         if (g_ovl_up) SDL_ReleaseGPUTransferBuffer(g_gpu, g_ovl_up);
+        free(g_ovl_buf);
         g_ovl_src = make_tex(tw, th, SDL_GPU_TEXTUREUSAGE_SAMPLER);
         SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)((size_t)tw * (size_t)th * 4) };
         g_ovl_up = SDL_CreateGPUTransferBuffer(g_gpu, &bi);
+        g_ovl_buf = malloc((size_t)tw * (size_t)th * 4);
         g_ovl_sw = tw, g_ovl_sh = th;
     }
-    if (!g_ovl_src || !g_ovl_up) return pic;
-    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_ovl_up, true);
-    if (!map) return pic;
-    memset(map, 0, (size_t)tw * (size_t)th * 4);
-    joyride_overlay_draw(map, tw, th);
+    if (!g_ovl_src || !g_ovl_up || !g_ovl_buf) return pic;
+    size_t bytes = (size_t)tw * (size_t)th * 4;
+    memset(g_ovl_buf, 0, bytes);
+    joyride_overlay_draw(g_ovl_buf, tw, th);
     int n = tw * th;
     for (int i = 0; i < n; i++) {
-        uint32_t p = map[i];
+        uint32_t p = g_ovl_buf[i];
         uint32_t a = p >> 24;
         if (a == 0 || a == 255) continue;
         uint32_t rb = (((p & 0x00FF00FFu) * a) >> 8) & 0x00FF00FFu;
         uint32_t g  = (((p & 0x0000FF00u) * a) >> 8) & 0x0000FF00u;
-        map[i] = (a << 24) | rb | g;
+        g_ovl_buf[i] = (a << 24) | rb | g;
     }
+    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_ovl_up, true);
+    if (!map) return pic;
+    memcpy(map, g_ovl_buf, bytes);
     SDL_UnmapGPUTransferBuffer(g_gpu, g_ovl_up);
     if (!g_ovl || g_ovw != pw || g_ovh != ph) {
         if (g_ovl) SDL_ReleaseGPUTexture(g_gpu, g_ovl);
@@ -1518,17 +1528,28 @@ static int hw_upload(SDL_GPUCommandBuffer *cmd, const uint8_t *px, int w, int h,
         uint8_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
         if (!map) return 0;
         size_t off = 0;
+        static uint32_t line[8192];
         for (int i = 0; i < nbox; i++) {
             const hudbox_t *b = &box[i];
             int dw = b->w * b->k;
             for (int y = 0; y < b->h; y++) {
                 const uint32_t *row = (const uint32_t *)(px + (size_t)(b->y + y) * (size_t)pitch) + b->x;
                 uint32_t *o = (uint32_t *)(map + off);
-                for (int x = 0; x < b->w; x++) {
-                    uint32_t v = row[x] == JOYRIDE_KEY ? 0 : row[x] | 0xFF000000u;
-                    for (int r = 0; r < b->k; r++) o[x * b->k + r] = v;
+                if (dw <= (int)(sizeof line / sizeof *line)) {
+                    for (int x = 0; x < b->w; x++) {
+                        uint32_t v = row[x] == JOYRIDE_KEY ? 0 : row[x] | 0xFF000000u;
+                        for (int r = 0; r < b->k; r++) line[x * b->k + r] = v;
+                    }
+                    for (int r = 0; r < b->k; r++) memcpy(o + (size_t)r * dw, line, (size_t)dw * 4);
+                } else {
+                    for (int r = 0; r < b->k; r++) {
+                        uint32_t *dst = o + (size_t)r * dw;
+                        for (int x = 0; x < b->w; x++) {
+                            uint32_t v = row[x] == JOYRIDE_KEY ? 0 : row[x] | 0xFF000000u;
+                            for (int c = 0; c < b->k; c++) dst[x * b->k + c] = v;
+                        }
+                    }
                 }
-                for (int r = 1; r < b->k; r++) memcpy(o + (size_t)r * dw, o, (size_t)dw * 4);
                 off += (size_t)dw * b->k * 4;
             }
         }
@@ -1641,12 +1662,32 @@ static void present(int flip) {
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
         if (!hw_upload(cmd, px, w, h, pitch)) { SDL_SubmitGPUCommandBuffer(cmd); return; }
     } else {
-        /* converted straight into the upload buffer; overlay composited on GPU when available */
-        uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
-        if (!map) return;
-        int ok = convert_to(map, px, w, h, pitch, bpp, pal);
-        if (ok && !use_gpu_ovl) joyride_overlay_draw(map, w, h);
-        SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
+        /* converted straight into the upload buffer; stage in cached RAM only when software-blending the overlay */
+        int ok = 0;
+        if (!use_gpu_ovl && joyride_overlay_open()) {
+            static uint32_t *sw_ovl_buf;
+            static size_t sw_ovl_cap;
+            size_t need = (size_t)w * (size_t)h * 4;
+            if (need > sw_ovl_cap) {
+                free(sw_ovl_buf);
+                sw_ovl_buf = malloc(need);
+                sw_ovl_cap = sw_ovl_buf ? need : 0;
+            }
+            if (!sw_ovl_buf) return;
+            ok = convert_to(sw_ovl_buf, px, w, h, pitch, bpp, pal);
+            if (ok) {
+                joyride_overlay_draw(sw_ovl_buf, w, h);
+                uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
+                if (!map) return;
+                memcpy(map, sw_ovl_buf, need);
+                SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
+            }
+        } else {
+            uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
+            if (!map) return;
+            ok = convert_to(map, px, w, h, pitch, bpp, pal);
+            SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
+        }
         if (!ok) return;
         if (joyride_hw_active() && bpp == 32) hw_scan(px, w, h, pitch, NULL);
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
@@ -1833,32 +1874,38 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
         }
         return;
     }
-    if (sc == SDL_SCANCODE_F4 && down && !repeat) {
-        if (mod & SDL_KMOD_SHIFT)
-            joyride_cfg.voodoo = !joyride_cfg.voodoo;
-        else
-            joyride_cfg.crt = (joyride_cfg.crt + 1) % JOYRIDE_CRT_COUNT;
-        joyride_config_save();
-        if (joyride_cfg.voodoo && joyride_cfg.crt > JOYRIDE_CRT_OFF)
-            joyride_toast("Display: %s + 3dfx Voodoo", joyride_crt_label(joyride_cfg.crt));
-        else if (joyride_cfg.voodoo)
-            joyride_toast("Display: 3dfx Voodoo");
-        else
-            joyride_toast("Display: %s", joyride_crt_label(joyride_cfg.crt));
-        joyride_screen_refresh();
-        return;
-    }
-    if (sc == SDL_SCANCODE_F5 && down && !repeat && !joyride_overlay_open()) {
-        joyride_quicksave_trigger();
-        joyride_screen_refresh();
-        return;
-    }
-    if (sc == SDL_SCANCODE_F9 && down && !repeat && !joyride_overlay_open()) {
-        if (!joyride_pager_open() && joyride_brief_dismiss()) {
+    if (sc == SDL_SCANCODE_F4) {
+        if (down && !repeat) {
+            if (mod & SDL_KMOD_SHIFT)
+                joyride_cfg.voodoo = !joyride_cfg.voodoo;
+            else
+                joyride_cfg.crt = (joyride_cfg.crt + 1) % JOYRIDE_CRT_COUNT;
+            joyride_config_save();
+            if (joyride_cfg.voodoo && joyride_cfg.crt > JOYRIDE_CRT_OFF)
+                joyride_toast("Display: %s + 3dfx Voodoo", joyride_crt_label(joyride_cfg.crt));
+            else if (joyride_cfg.voodoo)
+                joyride_toast("Display: 3dfx Voodoo");
+            else
+                joyride_toast("Display: %s", joyride_crt_label(joyride_cfg.crt));
             joyride_screen_refresh();
-            return;
         }
-        joyride_pager_toggle();
+        return;
+    }
+    if (sc == SDL_SCANCODE_F5 && !joyride_overlay_open()) {
+        if (down && !repeat) {
+            joyride_quicksave_trigger();
+            joyride_screen_refresh();
+        }
+        return;
+    }
+    if (sc == SDL_SCANCODE_F9 && !joyride_overlay_open()) {
+        if (down && !repeat) {
+            if (!joyride_pager_open() && joyride_brief_dismiss()) {
+                joyride_screen_refresh();
+                return;
+            }
+            joyride_pager_toggle();
+        }
         return;
     }
     if (sc == SDL_SCANCODE_BACKSPACE && down && !repeat && !joyride_overlay_open() &&

@@ -3521,10 +3521,22 @@ int joyride_hud_overlay_active(int in_play) {
 int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play) {
     (void)src_pw;
     if (!joyride_hud_overlay_active(in_play) || w < 160 || h < 120) return 0;
-    SDL_Surface *s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, bgra, w * 4);
-    if (!s) return 0;
-    SDL_Renderer *r = SDL_CreateSoftwareRenderer(s);
-    if (!r) { SDL_DestroySurface(s); return 0; }
+    static SDL_Surface *s_surf;
+    static SDL_Renderer *s_rend;
+    static uint32_t *s_bgra;
+    static int s_w, s_h;
+    if (!s_rend || s_bgra != bgra || s_w != w || s_h != h) {
+        if (s_rend) { SDL_DestroyRenderer(s_rend); s_rend = NULL; }
+        if (s_surf) { SDL_DestroySurface(s_surf); s_surf = NULL; }
+        s_surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, bgra, w * 4);
+        if (!s_surf) return 0;
+        s_rend = SDL_CreateSoftwareRenderer(s_surf);
+        if (!s_rend) { SDL_DestroySurface(s_surf); s_surf = NULL; return 0; }
+        s_bgra = bgra, s_w = w, s_h = h;
+    }
+    SDL_Renderer *r = s_rend;
+    SDL_SetRenderScale(r, 1.0f, 1.0f);
+    SDL_SetRenderClipRect(r, NULL);
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
 
     if (!joyride_overlay_open()) {
@@ -3568,8 +3580,6 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
     }
 
     SDL_RenderPresent(r);
-    SDL_DestroyRenderer(r);
-    SDL_DestroySurface(s);
 
     /* Premultiply BGRA for g_ovlpipe (ONE, ONE_MINUS_SRC_ALPHA) */
     int n = w * h;
