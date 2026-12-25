@@ -1,0 +1,534 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Enhanced Joyride for Mac",
+  "repo": "iNdioNicarao/joyride",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Grand Theft Auto (2002 GTAINSTALLER.exe or Steam folder)",
+      "help": "Select Rockstar Classics freeware GTAINSTALLER.exe (SHA-1: 762e03126a226e92e2f6827ca0750489595b52b2) or an unpacked Steam Grand Theft Auto folder containing WINO/Grand Theft Auto.exe (SHA-1: d36976d66599cd649bf24f8ccd45bda84c0ee3f8) and GTADATA/.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "exe"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "WINO/Grand Theft Auto.exe"
+      },
+      "dumps": [
+        {
+          "name": "Rockstar Classics Freeware Installer (GTAINSTALLER.exe, SHA-1 762e03126a226e92e2f6827ca0750489595b52b2)",
+          "size": 344338033,
+          "crc32": "bdc824cf"
+        }
+      ]
+    },
+    {
+      "id": "dlc1",
+      "role": "dlc",
+      "optional": true,
+      "label": "GTA: London 1969 (.cue, .iso, or disc folder)",
+      "help": "Optional Mission Pack #1 (1999). Pick the .cue sheet (with .bin tracks beside it) to rip full CD music, an .iso image, or an unpacked disc folder.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "cue",
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ]
+    },
+    {
+      "id": "dlc2",
+      "role": "dlc",
+      "optional": true,
+      "label": "GTA: London 1961 (GTAL1961.EXE)",
+      "help": "Optional Mission Pack #2 freeware installer (requires GTA: London 1969).",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "exe"
+          ]
+        }
+      ],
+      "dumps": [
+        {
+          "name": "Rockstar Freeware GTA: London 1961 Installer (GTAL1961.EXE)",
+          "size": 7172055,
+          "crc32": "eba09f47"
+        }
+      ]
+    },
+    {
+      "id": "ambience",
+      "role": "other",
+      "optional": true,
+      "label": "1997 GTA 1 PC CD (.cue or .zip) for street ambience",
+      "help": "Optional original 1997 GTA 1 PC CD image to restore Track 11 on-foot city ambience in place of Rockstar Classics' muted siren track.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "cue",
+            "zip"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "label": "Unpacking game data and building local Enhanced Joyride engine",
+    "program": [
+      "Enhanced Joyride.app/Contents/MacOS/enhanced-joyride-setup"
+    ],
+    "args": [
+      "prepare",
+      "--data-dir={data}",
+      "--source={input:game}",
+      "--london1969={input:dlc1}",
+      "--london1961={input:dlc2}",
+      "--ambience={input:ambience}"
+    ],
+    "done": [
+      "{data}/games/gta1/ready.stamp"
+    ],
+    "env": {
+      "JOYRIDE_DATA_DIR": "{data}",
+      "RECOMPLAUNCHER": "1"
+    }
+  },
+  "start": {
+    "program": [
+      "Enhanced Joyride.app/Contents/MacOS/enhanced-joyride"
+    ],
+    "args": [
+      "--data-dir={data}"
+    ],
+    "env": {
+      "JOYRIDE_DATA_DIR": "{data}",
+      "RECOMPLAUNCHER": "1"
+    }
+  },
+  "games": [
+    {
+      "id": "gta1",
+      "name": "Grand Theft Auto",
+      "args": [
+        "--game=gta1"
+      ],
+      "inputs": [
+        "game"
+      ],
+      "saves": [
+        "{data}/saves",
+        "{data}/overlay"
+      ]
+    },
+    {
+      "id": "london1969",
+      "name": "GTA: London 1969",
+      "args": [
+        "--game=london1969"
+      ],
+      "inputs": [
+        "game",
+        "dlc1"
+      ],
+      "saves": [
+        "{data}/saves-london1969",
+        "{data}/overlay-london1969"
+      ]
+    },
+    {
+      "id": "london1961",
+      "name": "GTA: London 1961",
+      "args": [
+        "--game=london1961"
+      ],
+      "inputs": [
+        "game",
+        "dlc1",
+        "dlc2"
+      ],
+      "saves": [
+        "{data}/saves-london1961",
+        "{data}/overlay-london1961"
+      ]
+    }
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/enhanced-joyride.cfg"
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "Graphics & Display"
+    },
+    {
+      "id": "Camera"
+    },
+    {
+      "id": "Controls & Driving"
+    },
+    {
+      "id": "Gameplay & QOL"
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Display Mode",
+      "group": "Graphics & Display",
+      "in": "main",
+      "defaults": {
+        "fullscreen": "1"
+      },
+      "choices": [
+        {
+          "label": "Fullscreen",
+          "set": {
+            "fullscreen": "1"
+          }
+        },
+        {
+          "label": "Windowed",
+          "set": {
+            "fullscreen": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "res_mode",
+      "label": "Viewport Resolution",
+      "group": "Graphics & Display",
+      "in": "main",
+      "defaults": {
+        "res_mode": "auto"
+      },
+      "choices": [
+        {
+          "label": "Auto (Desktop Native)",
+          "set": {
+            "res_mode": "auto",
+            "resolution": "auto"
+          }
+        },
+        {
+          "label": "MacBook Display",
+          "set": {
+            "res_mode": "laptop",
+            "resolution": "1120x700"
+          }
+        },
+        {
+          "label": "1080p TV / HDMI",
+          "set": {
+            "res_mode": "tv1080p",
+            "resolution": "1920x1080"
+          }
+        },
+        {
+          "label": "3x Integer Scale",
+          "set": {
+            "res_mode": "3x"
+          }
+        },
+        {
+          "label": "2x Integer Scale",
+          "set": {
+            "res_mode": "2x"
+          }
+        },
+        {
+          "label": "Classic (640x480)",
+          "set": {
+            "res_mode": "classic",
+            "resolution": "game"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lighting",
+      "label": "Time of Day / Lighting",
+      "group": "Graphics & Display",
+      "in": "main",
+      "defaults": {
+        "lighting": "day"
+      },
+      "choices": [
+        {
+          "label": "Day",
+          "set": {
+            "lighting": "day"
+          }
+        },
+        {
+          "label": "Auto (24h Dynamic Cycle)",
+          "set": {
+            "lighting": "auto"
+          }
+        },
+        {
+          "label": "Dusk",
+          "set": {
+            "lighting": "dusk"
+          }
+        },
+        {
+          "label": "Night",
+          "set": {
+            "lighting": "night"
+          }
+        }
+      ]
+    },
+    {
+      "id": "crt",
+      "label": "CRT / Scanline Shader",
+      "group": "Graphics & Display",
+      "in": "main",
+      "defaults": {
+        "crt": "trinitron"
+      },
+      "choices": [
+        {
+          "label": "Sony Trinitron (Default)",
+          "set": {
+            "crt": "trinitron"
+          }
+        },
+        {
+          "label": "Off (Clean Sharp)",
+          "set": {
+            "crt": "off"
+          }
+        },
+        {
+          "label": "Scanlines",
+          "set": {
+            "crt": "scanlines"
+          }
+        },
+        {
+          "label": "Arcade CRT (Curved)",
+          "set": {
+            "crt": "crt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "pitch",
+      "label": "3D Camera Tilt",
+      "group": "Camera",
+      "in": "main",
+      "defaults": {
+        "pitch": "chinatown"
+      },
+      "choices": [
+        {
+          "label": "Chinatown Tilt (18 deg)",
+          "set": {
+            "pitch": "chinatown"
+          }
+        },
+        {
+          "label": "Subtle Tilt (12 deg)",
+          "set": {
+            "pitch": "subtle"
+          }
+        },
+        {
+          "label": "Classic Vertical (0 deg)",
+          "set": {
+            "pitch": "off"
+          }
+        }
+      ]
+    },
+    {
+      "id": "autozoom",
+      "label": "High-Speed Camera Zoom",
+      "group": "Camera",
+      "in": "main",
+      "defaults": {
+        "autozoom": "steady"
+      },
+      "choices": [
+        {
+          "label": "Steady (Smooth Asymmetric)",
+          "set": {
+            "autozoom": "steady"
+          }
+        },
+        {
+          "label": "Subtle",
+          "set": {
+            "autozoom": "subtle"
+          }
+        },
+        {
+          "label": "Classic",
+          "set": {
+            "autozoom": "classic"
+          }
+        }
+      ]
+    },
+    {
+      "id": "controller",
+      "label": "Controller Layout",
+      "group": "Controls & Driving",
+      "in": "main",
+      "defaults": {
+        "controller": "modern"
+      },
+      "choices": [
+        {
+          "label": "Modern (Twin-Stick & Analog Triggers)",
+          "set": {
+            "controller": "modern"
+          }
+        },
+        {
+          "label": "Classic (1997 Tank Controls)",
+          "set": {
+            "controller": "classic"
+          }
+        }
+      ]
+    },
+    {
+      "id": "handling",
+      "label": "Vehicle Handling",
+      "group": "Controls & Driving",
+      "in": "main",
+      "defaults": {
+        "handling": "modern"
+      },
+      "choices": [
+        {
+          "label": "Modernized (Screen-Relative + Assist)",
+          "set": {
+            "handling": "modern"
+          }
+        },
+        {
+          "label": "Classic (Original 1997 Handling)",
+          "set": {
+            "handling": "classic"
+          }
+        }
+      ]
+    },
+    {
+      "id": "takedowns",
+      "label": "Police Takedown Evasion",
+      "group": "Gameplay & QOL",
+      "in": "main",
+      "defaults": {
+        "takedowns": "1"
+      },
+      "choices": [
+        {
+          "label": "On (Wreck Cruisers to Drop Wanted)",
+          "set": {
+            "takedowns": "1"
+          }
+        },
+        {
+          "label": "Off (Classic Cop Bribes / Spray Only)",
+          "set": {
+            "takedowns": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "forgiving",
+      "label": "Rebalanced Wasted / Busted Penalties",
+      "group": "Gameplay & QOL",
+      "in": "main",
+      "defaults": {
+        "forgiving": "1"
+      },
+      "choices": [
+        {
+          "label": "On (Keep Weapons & Multiplier)",
+          "set": {
+            "forgiving": "1"
+          }
+        },
+        {
+          "label": "Off (Original Arcade Penalties)",
+          "set": {
+            "forgiving": "0"
+          }
+        }
+      ]
+    }
+  ],
+  "saves": [
+    "{data}/saves",
+    "{data}/saves-london1969",
+    "{data}/saves-london1961",
+    "{data}/overlay",
+    "{data}/overlay-london1969",
+    "{data}/overlay-london1961",
+    "{data}/enhanced-joyride.cfg"
+  ],
+  "folders": {
+    "mods": [
+      {
+        "path": "{data}/mods"
+      }
+    ]
+  },
+  "exit_codes": {
+    "0": "ok"
+  },
+  "looks": {
+    "allowed": false,
+    "reason": "Enhanced Joyride includes native Metal CRT, Trinitron, xBR, and 3dfx Voodoo shaders in the F1 / Settings menu."
+  },
+  "system": {
+    "macos": {
+      "version": "12.0",
+      "graphics": {
+        "metal": "2.0"
+      },
+      "minimum": {
+        "os": "macOS 12.0 Monterey (Apple Silicon arm64)",
+        "cpu": "Apple M1 or newer",
+        "gpu": "Apple Silicon GPU (Metal)",
+        "ram": "4 GB",
+        "storage": "1 GB"
+      }
+    }
+  }
+}
