@@ -46,6 +46,9 @@ std::string gameExe(const std::string &id);            // the program joyride is
 // The 2002 executable joyride is a recompilation of
 extern const char *const kGtaExeSha1;
 std::string sha1File(const std::string &path);
+// Strict verification of WINO/Grand Theft Auto.exe: returns false with an
+// actionable errOut on SecuROM 2004, pure DOS 1997, or 1997 CD (.reloc) EXEs.
+bool verifyGta1Exe(const std::string &exePath, std::string &sha1Out, std::string &errOut);
 
 // Installing. `source` is a file or a folder of the player's own. Each
 // returns false with `err` set; they write under gameDir(id).

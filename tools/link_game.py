@@ -73,7 +73,7 @@ def ascii_runtime(rt, cc):
 def main(argv):
     args = list(argv[1:])
     opt = {}
-    for flag in ('--cc', '-o', '--game'):
+    for flag in ('--cc', '-o', '--game', '--gen', '--objdir'):
         if flag in args:
             i = args.index(flag)
             opt[flag] = args[i + 1]
@@ -96,16 +96,16 @@ def main(argv):
     game = opt.get('--game', 'gta1')
     if game not in ('gta1', 'gta2'):
         sys.exit(__doc__)
-    gen = os.path.join(ROOT, 'gen', 'wino' if game == 'gta1' else 'gta2', 'recomp')
+    gen = os.path.abspath(opt['--gen']) if '--gen' in opt else os.path.join(ROOT, 'gen', 'wino' if game == 'gta1' else 'gta2', 'recomp')
     srcs = sorted(os.path.join(gen, f) for f in os.listdir(gen) if f.endswith('.c')) if os.path.isdir(gen) else []
     if not srcs:
         sys.exit(f'no generated code in {gen}: run tools/lift.py first')
-    objdir = os.path.join(ROOT, 'build', 'gen' if game == 'gta1' else 'gen-gta2')
+    objdir = os.path.abspath(opt['--objdir']) if '--objdir' in opt else os.path.join(ROOT, 'build', 'gen' if game == 'gta1' else 'gen-gta2')
     os.makedirs(objdir, exist_ok=True)
     exe = how.get('exe', 'joyride')
     if game == 'gta2':
         exe = exe.replace('joyride', 'joyride-gta2')
-    out = opt.get('-o') or os.path.join(ROOT, 'build', exe)
+    out = os.path.abspath(opt['-o']) if '-o' in opt else os.path.join(ROOT, 'build', exe)
     pcr = os.path.join(ROOT, 'external', 'pcrecomp')
 
     env = dict(os.environ)
@@ -161,13 +161,18 @@ def main(argv):
     # the folder, where a flag wants a path: whole (GCC searches a relative
     # -B for nothing: joyride.exe linked without its UTF-8 manifest), unless
     # the code page cannot hold it
+    frameworks = os.path.normpath(os.path.join(rt, '..', '..', 'Frameworks'))
+
     def sub(v):
         try:
             rt.encode('mbcs' if os.name == 'nt' else 'utf-8', 'strict')
-            return v.replace('{rt}', rt)
+            res = v.replace('{frameworks}', frameworks).replace('{rt}', rt)
         except UnicodeEncodeError:
-            return v.replace('{rt}', rel(rt))
-    libs = [sub(l) if l.startswith('-') else rel(os.path.join(rt, l.replace('{rt}', rt))) for l in how.get('libs', [])]
+            res = v.replace('{frameworks}', rel(frameworks)).replace('{rt}', rel(rt))
+        if res.startswith('-Wl,-rpath,'):
+            res = '-Wl,-rpath,' + os.path.normpath(res[len('-Wl,-rpath,'):])
+        return res
+    libs = [sub(l) if l.startswith('-') else rel(os.path.normpath(os.path.join(rt, sub(l)))) for l in how.get('libs', [])]
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print(f'linking {out}'); sys.stdout.flush()
     r = subprocess.run([cc, '-pipe', '-o', rel(out)] + objs + libs + [sub(f) for f in how.get('ldflags', [])], cwd=objdir, env=env)

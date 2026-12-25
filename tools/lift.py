@@ -70,9 +70,14 @@ def parse_check(cc, gen, jobs):
 def main(argv):
     args = list(argv[1:])
     cc = os.environ.get('CC') or shutil.which('clang') or shutil.which('gcc')
+    out_override = None
     if '--cc' in args:
         i = args.index('--cc')
         cc = args[i + 1]
+        del args[i:i + 2]
+    if '--out' in args:
+        i = args.index('--out')
+        out_override = os.path.abspath(args[i + 1])
         del args[i:i + 2]
     if len(args) != 1:
         sys.exit(__doc__)
@@ -82,7 +87,7 @@ def main(argv):
     if not os.path.isfile(exe):
         sys.exit(f'no {exe}')
     py = sys.executable
-    out = os.path.join(ROOT, 'gen', 'wino')         # GTA1 (GTA2: gen/gta2, below)
+    out = out_override or os.path.join(ROOT, 'gen', 'wino')  # GTA1 (GTA2: gen/gta2, below)
     pcr = os.path.join(ROOT, 'external', 'pcrecomp')
     if not os.path.isfile(os.path.join(pcr, 'tools', '__main__.py')):
         sys.exit('pcrecomp is missing: git submodule update --init')
@@ -91,7 +96,8 @@ def main(argv):
         got = hashlib.sha1(f.read()).hexdigest()
     gta2 = os.path.basename(exe).lower() == 'gta2.exe'
     if gta2:
-        out = os.path.join(ROOT, 'gen', 'gta2')
+        if not out_override:
+            out = os.path.join(ROOT, 'gen', 'gta2')
         if got != GTA2_SHA1:
             print(f'warning: {exe} is not the GTA2 joyride knows (sha1 {got})')
     elif got != WANT_SHA1:

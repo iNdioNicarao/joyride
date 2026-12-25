@@ -416,14 +416,69 @@ static bool copyTree(const fs::path &from, const fs::path &to, std::string &err)
     return true;
 }
 
+bool verifyGta1Exe(const std::string &exePath, std::string &sha1Out, std::string &errOut) {
+    std::ifstream f(exePath, std::ios::binary);
+    if (!f) {
+        errOut = "Cannot read executable: " + exePath;
+        return false;
+    }
+    std::vector<uint8_t> hdr(4096);
+    f.read(reinterpret_cast<char *>(hdr.data()), (std::streamsize)hdr.size());
+    size_t got = (size_t)f.gcount();
+    if (got < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') {
+        errOut = "Invalid executable format (missing MZ header): " + exePath;
+        return false;
+    }
+    uint32_t peOff = (uint32_t)hdr[0x3C] | ((uint32_t)hdr[0x3D] << 8) |
+                     ((uint32_t)hdr[0x3E] << 16) | ((uint32_t)hdr[0x3F] << 24);
+    if (peOff + 24 > got || hdr[peOff] != 'P' || hdr[peOff + 1] != 'E' ||
+        hdr[peOff + 2] != 0 || hdr[peOff + 3] != 0) {
+        errOut = "Unsupported 1997 DOS executable detected (not a Win32 PE binary). "
+                 "Enhanced Joyride requires the 2002 Rockstar Classics GTAINSTALLER.exe or Steam WINO/Grand Theft Auto.exe.";
+        return false;
+    }
+
+    sha1Out = sha1File(exePath);
+    if (sha1Out == "5abb0ee5dce2374ac5f7d5ff7590b35144f5ad00") {
+        errOut = "Unsupported SecuROM-protected 2004 retail Grand Theft Auto.exe detected. "
+                 "Enhanced Joyride requires the unprotected 2002 Rockstar Classics GTAINSTALLER.exe or Steam WINO/Grand Theft Auto.exe.";
+        return false;
+    }
+
+    bool hasReloc = (sha1Out == "038561860ce80eda794a491935d64878f925376e");
+    uint16_t numSections = (uint16_t)(hdr[peOff + 6] | (hdr[peOff + 7] << 8));
+    uint16_t optSize = (uint16_t)(hdr[peOff + 20] | (hdr[peOff + 21] << 8));
+    uint32_t secOff = peOff + 24u + optSize;
+    for (uint16_t i = 0; i < numSections && secOff + (uint32_t)(i + 1) * 40u <= got; i++) {
+        const char *sname = reinterpret_cast<const char *>(hdr.data() + secOff + (size_t)i * 40u);
+        if (std::strncmp(sname, ".reloc", 6) == 0) {
+            hasReloc = true;
+            break;
+        }
+    }
+    if (hasReloc) {
+        errOut = "Unsupported 1997 Windows CD relocatable (.reloc) Grand Theft Auto.exe detected. "
+                 "Enhanced Joyride requires the 2002 Rockstar Classics GTAINSTALLER.exe or Steam WINO/Grand Theft Auto.exe.";
+        return false;
+    }
+    return true;
+}
+
 static bool installGta(const fs::path &src, std::string &err, const Log &log, const Progress &progress) {
     fs::path d = gameDir("gta1");
     std::error_code ec;
     fs::create_directories(d, ec);
     if (fs::is_directory(src)) {                         // an install: used where it is
         if (!isGtaInstall(src)) { err = src.string() + " has no WINO/Grand Theft Auto.exe and GTADATA/"; return false; }
-        writeFile(d / "location", fs::absolute(src).string() + "\n");
-        log("Using the install at " + src.string());
+        fs::path inst = d / "install";
+        bool isSelfInstall = fs::exists(inst, ec) && fs::equivalent(src, inst, ec);
+        if (isSelfInstall) {
+            fs::remove(d / "location", ec);
+            log("Using existing install at " + inst.string());
+        } else {
+            writeFile(d / "location", fs::absolute(src).string() + "\n");
+            log("Using the install at " + src.string());
+        }
     } else {                                             // the 2002 installer
         fs::path tmp = d / "unpack";
         fs::remove_all(tmp, ec);
@@ -492,11 +547,8 @@ static bool installGta(const fs::path &src, std::string &err, const Log &log, co
         if (!isGtaInstall(inst)) { err = "the installer did not give WINO/ and GTADATA/"; return false; }
     }
     std::string exe = (find(find(playDir("gta1"), "WINO"), "Grand Theft Auto.exe")).string();
-    std::string sum = sha1File(exe);
-    if (sum == "5abb0ee5dce2374ac5f7d5ff7590b35144f5ad00") {
-        err = "This disc contains the SecuROM-protected 2004 retail Grand Theft Auto.exe; joyride needs the unprotected 2002 Rockstar Classics GTAINSTALLER.exe or Steam WINO/Grand Theft Auto.exe";
-        return false;
-    }
+    std::string sum;
+    if (!verifyGta1Exe(exe, sum, err)) return false;
     if (sum != kGtaExeSha1) log("Warning: Grand Theft Auto.exe is not the 2002 release joyride is made from (SHA-1 " + sum + ")");
     progress(1);
     return true;
