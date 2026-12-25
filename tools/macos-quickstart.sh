@@ -121,8 +121,8 @@ elif [[ -f "$PWD/CMakeLists.txt" ]]; then
 else
     echo "Error: Run this script from inside an Enhanced Joyride source checkout or extracted source-full tarball." >&2
     echo "Example:" >&2
-    echo "  git clone --recursive https://github.com/iNdioNicarao/joyride.git" >&2
-    echo "  cd joyride && ./tools/macos-quickstart.sh --gta1 \"/path/to/GTAINSTALLER.exe\"" >&2
+    echo "  git clone --recursive https://github.com/iNdioNicarao/enhanced-joyride.git" >&2
+    echo "  cd enhanced-joyride && ./tools/macos-quickstart.sh --gta1 \"/path/to/GTAINSTALLER.exe\"" >&2
     exit 1
 fi
 
@@ -149,7 +149,7 @@ if [[ ! -f "$ROOT/external/pcrecomp/runtime/win32hle/win32hle.h" ]]; then
     echo "Error: external/pcrecomp is missing!" >&2
     echo "GitHub's default auto-generated Source code archive omits git submodules." >&2
     echo "Please either:" >&2
-    echo "  1) Clone with submodules: git clone --recursive https://github.com/iNdioNicarao/joyride.git" >&2
+    echo "  1) Clone with submodules: git clone --recursive https://github.com/iNdioNicarao/enhanced-joyride.git" >&2
     echo "  2) Download the release archive from the GitHub Releases page." >&2
     exit 1
 fi

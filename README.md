@@ -98,8 +98,8 @@ The standalone clean-room macOS archive (`enhanced-joyride-macos-arm64-v*.zip`) 
 Clone with submodules and run the automated setup, static LGPL FFmpeg build, game unpacker, lifter, and Metal build script:
 
 ```bash
-git clone --recursive https://github.com/iNdioNicarao/joyride.git
-cd joyride
+git clone --recursive https://github.com/iNdioNicarao/enhanced-joyride.git
+cd enhanced-joyride
 ./tools/macos-quickstart.sh --gta1 "/path/to/GTAINSTALLER.exe"
 ```
 

@@ -2,7 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Enhanced Joyride for Mac",
-  "repo": "iNdioNicarao/joyride",
+  "repo": "iNdioNicarao/enhanced-joyride",
   "inputs": [
     {
       "id": "game",
