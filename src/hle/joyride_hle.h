@@ -409,6 +409,7 @@ typedef struct {
     int smash_props;        /* drive-through thin street furniture: poles/signs/hydrants (GTA1/London) */
     int trams;              /* restore DMA Design's cut San Andreas streetcars/trams (GTA1) */
     int view3d;             /* 3dSen-style 3D perspective camera (0 classic, 1 3rd-person chase, 2 1st-person) */
+    int debug_render;       /* diagnostic overlays / vehicle wireframe gizmos (off by default) */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */

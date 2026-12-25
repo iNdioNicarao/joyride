@@ -1383,33 +1383,35 @@ static int player_is_under_roof(float *wx_out, float *wy_out, int *on_foot_out, 
         pz = (int32_t)MEM32(car + 0x258u) >> 16;
         h = (float)(MEM16(car + 0x268u) & 0x3FFu) * (6.2831853f / 1024.0f);
         if (corners_out) {
+            /* GTA 1 stores vehicle corners in Z-order (0=FL, 1=FR, 2=RL, 3=RR;
+             * perimeter table 0x4ABE70 is [1, 3, 0, 2]). Walk perimeter order
+             * (0->1->3->2) so the quad is a proper rectangle, never a bowtie. */
+            static const uint32_t k_perim[4] = { 0u, 1u, 3u, 2u };
             for (int k = 0; k < 4; k++) {
-                corners_out[k][0] = (float)(int32_t)MEM32(car + 0x38u + (uint32_t)k * 4u) / 65536.0f;
-                corners_out[k][1] = (float)(int32_t)MEM32(car + 0x4Cu + (uint32_t)k * 4u) / 65536.0f;
+                uint32_t ci = k_perim[k];
+                corners_out[k][0] = (float)(int32_t)MEM32(car + 0x38u + ci * 4u) / 65536.0f;
+                corners_out[k][1] = (float)(int32_t)MEM32(car + 0x4Cu + ci * 4u) / 65536.0f;
             }
         }
     }
+    /* In GPU hardware rendering, the spotlight cutaway shader (cut0) already
+     * reveals the vehicle and player cleanly beneath roofs and overpasses, so
+     * keep the cyan wireframe box gated behind off-by-default debug_render. */
+    if (joyride_cfg.hwrender && !joyride_cfg.debug_render) return 0;
+
     int bx = (int)(wx / 64.0f), by = (int)(wy / 64.0f);
     int occluded = joyride_map_has_roof_above(bx, by, pz);
-    if (!occluded && !on_foot) {
+    if (occluded && !on_foot && !joyride_cfg.debug_render) {
         uint32_t car = 0x4BE248u + id * 688u;
-        for (int k = 0; k < 4 && !occluded; k++) {
+        int roof_corners = 0;
+        for (int k = 0; k < 4; k++) {
             float cx = (float)(int32_t)MEM32(car + 0x38u + (uint32_t)k * 4u) / 65536.0f;
             float cy = (float)(int32_t)MEM32(car + 0x4Cu + (uint32_t)k * 4u) / 65536.0f;
-            if (joyride_map_has_roof_above((int)(cx / 64.0f), (int)(cy / 64.0f), pz)) occluded = 1;
+            if (joyride_map_has_roof_above((int)(cx / 64.0f), (int)(cy / 64.0f), pz)) roof_corners++;
         }
-        if (!occluded) {
-            int spd_signed = (int16_t)MEM16(car + 0x10u);
-            float ds = spd_signed < -1 ? -1.0f : 1.0f;
-            float pwx = wx + sinf(h) * ds * 48.0f, pwy = wy + cosf(h) * ds * 48.0f;
-            if (joyride_map_has_roof_above((int)(pwx / 64.0f), (int)(pwy / 64.0f), pz)) occluded = 1;
-        }
+        if (roof_corners < 2) occluded = 0;
     }
-    if (!occluded && joyride_cfg.pitch > 0) {
-        if (joyride_map_has_roof_above(bx, by + 1, pz) || joyride_map_is_solid_wall(bx, by + 1, pz))
-            occluded = 1;
-    }
-    if (!occluded) return 0;
+    if (!occluded && !joyride_cfg.debug_render) return 0;
     if (wx_out) *wx_out = wx;
     if (wy_out) *wy_out = wy;
     if (on_foot_out) *on_foot_out = on_foot;

@@ -88,6 +88,7 @@ joyride_settings joyride_cfg = {
     .smash_props = 1,
     .trams = 1,
     .view3d = JOYRIDE_VIEW_CLASSIC,
+    .debug_render = 0,
 };
 static char g_path[4096];
 
@@ -544,6 +545,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "smash_props")) joyride_cfg.smash_props = atoi(val) != 0;
         else if (!strcmp(key, "trams")) joyride_cfg.trams = atoi(val) != 0;
         else if (!strcmp(key, "view3d")) joyride_cfg.view3d = parse_view3d(val);
+        else if (!strcmp(key, "debug_render")) joyride_cfg.debug_render = atoi(val) != 0;
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -618,6 +620,7 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_SMASH_PROPS")) && *e) joyride_cfg.smash_props = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_TRAMS")) && *e) joyride_cfg.trams = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_VIEW3D")) && *e) joyride_cfg.view3d = parse_view3d(e);
+    if ((e = getenv("JOYRIDE_DEBUG_RENDER")) && *e) joyride_cfg.debug_render = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -678,6 +681,7 @@ void joyride_config_save(void) {
     fprintf(f, "smash_props=%d\n", joyride_cfg.smash_props);
     fprintf(f, "trams=%d\n", joyride_cfg.trams);
     fprintf(f, "view3d=%s\n", joyride_view3d_key(joyride_cfg.view3d));
+    fprintf(f, "debug_render=%d\n", joyride_cfg.debug_render);
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
