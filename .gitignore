@@ -41,4 +41,5 @@ build-release-linux/
 # macOS app bundle and game_data symlink
 Joyride.app/
 Enhanced Joyride.app/
+apps/
 game_data
