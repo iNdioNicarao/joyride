@@ -911,22 +911,23 @@ int joyride_overlay_open(void) { return g_open; }
  * own Esc once play resumes: it asks "Ya want out?", Enter (A) ends the
  * level, Esc (B) goes on playing. Esc itself in play opens this menu: the
  * game's question comes only from Quit. */
-enum { P_CONTINUE, P_SAVE, P_END_LEVEL, P_QUIT_LAUNCHER, P_EXIT_OS, P_COUNT };
-static int g_pause, g_psel, g_quit, g_pconfirm, g_plog_idx;
+enum { P_CONTINUE, P_RESTART, P_SAVE, P_END_LEVEL, P_QUIT_LAUNCHER, P_EXIT_OS, P_COUNT };
+static int g_pause, g_psel, g_quit, g_pconfirm, g_prestart_confirm, g_want_restart, g_plog_idx;
 static int g_asking;                 /* the game's "Ya want out?" is up, from Quit */
 int joyride_quit_asking(void) { return g_asking; }
 int joyride_pause_open(void) { return g_open && g_pause; }
 static char g_pmsg[160];
 
 void joyride_pause_toggle(void) {
-    if (g_open && g_pause) { g_open = g_pause = 0; request_redraw(); return; }
+    if (g_open && g_pause) { g_open = g_pause = 0; g_prestart_confirm = 0; request_redraw(); return; }
     if (g_open || !(joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play())) return;
     joyride_pager_close();
-    g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0, g_plog_idx = 0;
+    g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0, g_prestart_confirm = 0, g_plog_idx = 0;
     request_redraw();
 }
 
 static int pause_item_visible(int i) {
+    if (i == P_RESTART) return joyride_game == 1 && joyride_net_driveby() < 0 && joyride_savegame_mission_secs() >= 0;
     if (i == P_SAVE && joyride_game == 2) return 0;          /* GTA2 saves itself */
     if (i == P_QUIT_LAUNCHER && !from_launcher()) return 0;
     return 1;
@@ -941,13 +942,13 @@ static int pause_item_on(int i) {
 
 static int pause_key(int sc) {
     switch (sc) {
-    case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_F6: g_open = g_pause = 0; break;
+    case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_F6: g_open = g_pause = 0; g_prestart_confirm = 0; break;
     case SDL_SCANCODE_UP:
-        g_pconfirm = 0, g_pmsg[0] = 0;
+        g_pconfirm = 0, g_prestart_confirm = 0, g_pmsg[0] = 0;
         do g_psel = (g_psel + P_COUNT - 1) % P_COUNT; while (!pause_item_on(g_psel));
         break;
     case SDL_SCANCODE_DOWN:
-        g_pconfirm = 0, g_pmsg[0] = 0;
+        g_pconfirm = 0, g_prestart_confirm = 0, g_pmsg[0] = 0;
         do g_psel = (g_psel + 1) % P_COUNT; while (!pause_item_on(g_psel));
         break;
     case SDL_SCANCODE_LEFT: case SDL_SCANCODE_LEFTBRACKET: {
@@ -962,6 +963,16 @@ static int pause_key(int sc) {
     }
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
         if (g_psel == P_CONTINUE) g_open = g_pause = 0;
+        else if (g_psel == P_RESTART) {
+            if (!g_prestart_confirm) {
+                g_prestart_confirm = 1;
+                snprintf(g_pmsg, sizeof g_pmsg, "Reset active mission & return to\nits starting payphone?\nEnter again to confirm.");
+            } else {
+                g_prestart_confirm = 0;
+                g_want_restart = 1;
+                g_open = g_pause = 0;
+            }
+        }
         else if (g_psel == P_SAVE) {
             int secs = joyride_savegame_mission_secs();
             if (secs >= 0 && !g_pconfirm) {                 /* a mission under way: say what is lost first */
@@ -1424,19 +1435,22 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     } else {
         y += 3;
     }
-    static const char *const label[P_COUNT] = { "Continue", "Save game", "End level", "Quit to Launcher", "Exit to Desktop" };
+    static const char *const label[P_COUNT] = { "Continue", "Restart Mission", "Save game", "End level", "Quit to Launcher", "Exit to Desktop" };
     int can = joyride_savegame_can_save();
     for (int i = 0; i < P_COUNT; i++, y += 14) {
         if (!pause_item_visible(i)) { y -= 14; continue; }
         if (i == g_psel) {
             SDL_FRect bar = { panel.x + 4, y - 3, pw - 8, 13 };
-            SDL_SetRenderDrawColor(r, 78, 66, 12, 255);
+            SDL_SetRenderDrawColor(r, i == P_RESTART && g_prestart_confirm ? 110 : 78,
+                                      i == P_RESTART && g_prestart_confirm ? 46 : 66, 12, 255);
             SDL_RenderFillRect(r, &bar);
         }
         int off = i == P_SAVE && !can;
-        SDL_SetRenderDrawColor(r, off ? 110 : 255, off ? 110 : 255, off ? 110 : 255, 255);
+        if (i == P_RESTART && g_prestart_confirm) SDL_SetRenderDrawColor(r, 255, 220, 95, 255);
+        else SDL_SetRenderDrawColor(r, off ? 110 : 255, off ? 110 : 255, off ? 110 : 255, 255);
         SDL_RenderDebugText(r, x, y, i == P_SAVE && off && joyride_net_driveby() >= 0 ? "Save game (not online)" :
-                                     i == P_SAVE && g_pconfirm ? "Save anyway" : label[i]);
+                                     i == P_SAVE && g_pconfirm ? "Save anyway" :
+                                     i == P_RESTART && g_prestart_confirm ? "Confirm Restart Mission?" : label[i]);
     }
     if (g_pmsg[0]) {
         y += 6;
@@ -2039,6 +2053,14 @@ void joyride_safe_point(void) {
         g_in_hold = 0;
         joyride_game_hold(0);
         joyride_display_apply();
+    }
+    if (g_want_restart) {
+        g_want_restart = 0;
+        char rmsg[128] = "";
+        if (joyride_savegame_restart_mission(rmsg, sizeof rmsg))
+            joyride_toast("%s", rmsg[0] ? rmsg : "Mission restarted");
+        else if (rmsg[0])
+            joyride_toast("%s", rmsg);
     }
     if (g_quit) {                                  /* the pause menu's Quit: the game's Esc, its question */
         g_quit = 0, g_asking = 1;

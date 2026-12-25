@@ -211,6 +211,8 @@ static int g_fail_on;            /* the failure message up, the last step */
 static char g_failtxt[2][48];
 static int g_have_last_phone;
 static int32_t g_last_phone_wx, g_last_phone_wy, g_last_phone_wz;
+static int g_have_init_phone;
+static int32_t g_init_phone_wx, g_init_phone_wy, g_init_phone_wz;
 static int g_stage_active;
 static int g_stage_cand_idx = -1, g_stage_committed_idx = -1;
 static uint64_t g_stage_cand_t0;
@@ -1641,7 +1643,7 @@ static void checkpoint(int settle) {
     if (g_ccmd) take_script(g_cproc, g_ccmd);
     take_trigs(g_ctrig), g_have_ctrig = 1;
     memcpy(g_base, g_check, sizeof g_base), memcpy(g_bgone, g_pgone, sizeof g_bgone);
-    if (joyride_cfg.retry) city_take(&g_ccity);
+    city_take(&g_ccity); /* always snapshot pre-mission city so Pause-Menu Restart Mission works even if auto-retry is off */
     if (SDL_GetTicks() - g_level_t0 >= STARTUP_MIN_MS) arm_cp_future();
     g_started = 0;
     g_stage_active = 0;
@@ -1664,7 +1666,7 @@ static void checkpoint(int settle) {
 static void refresh(void) {
     if (g_ccmd) take_script(g_cproc, g_ccmd);
     take_trigs(g_ctrig), g_have_ctrig = 1;
-    if (joyride_cfg.retry) city_take(&g_ccity);
+    city_take(&g_ccity);
     if (SDL_GetTicks() - g_level_t0 >= STARTUP_MIN_MS) arm_cp_future();
     g_snap_sig = proc_sig();
 }
@@ -1830,8 +1832,7 @@ static int32_t make_car(int32_t line, const carinfo_t *ci, int32_t bz) {
     return id;
 }
 
-static void retry_now(void) {
-    city_t *r = &g_rcity;
+static void restore_city_snapshot(city_t *r, int manual_restart) {
     int cars = 0, peds = 0, made = 0, kept = 0;
     static int32_t gone[1024];
     int ngone = 0;
@@ -1912,7 +1913,7 @@ static void retry_now(void) {
     }
     for (int k = 0; k < nheld; k++) MEM8(car_at(held[k]) + 0x139) = 0;
     g_retry = 0;
-    if (g_stage_active && g_scity.objs) {
+    if (!manual_restart && g_stage_active && g_scity.objs) {
         /* Mid-mission sub-phone stage retry: keep chapter checkpoint (g_check/g_ccity) intact for disk saves */
         memcpy(g_base, g_check, sizeof g_base);
         memcpy(g_bgone, g_pgone, sizeof g_bgone);
@@ -1934,10 +1935,89 @@ static void retry_now(void) {
         joyride_retry_ready_notify(g_stage_wx, g_stage_wy, g_stage_wz);
     } else {
         checkpoint(1);
-        slog("retry: the city before the mission (%d cars and %d people of the mission taken away, %d cars made again, %d of them left to who is in them)\n",
-                cars, peds, made, kept);
-        joyride_retry_ready_notify(g_have_last_phone ? g_last_phone_wx : -1, g_last_phone_wy, g_last_phone_wz);
+        slog("%s: pre-mission city restored (%d cars and %d people taken away, %d cars made again, %d kept)\n",
+             manual_restart ? "restart mission" : "retry", cars, peds, made, kept);
+        if (!manual_restart)
+            joyride_retry_ready_notify(g_have_last_phone ? g_last_phone_wx : -1, g_last_phone_wy, g_last_phone_wz);
     }
+}
+
+static void retry_now(void) {
+    restore_city_snapshot(&g_rcity, 0);
+}
+
+int joyride_savegame_restart_mission(char *msg, size_t n) {
+    if (joyride_game != 1 || g_menus || !MEM8(0x502F34u) || joyride_net_driveby() >= 0) {
+        if (msg && n > 0) snprintf(msg, n, "Mission restart unavailable here");
+        return 0;
+    }
+    if (!g_started || !g_ccity.objs) {
+        if (msg && n > 0) snprintf(msg, n, "No active mission to restart");
+        return 0;
+    }
+
+    /* Eject player on foot first so any temporary mission-spawned car they were driving despawns cleanly */
+    uint32_t pr = rec();
+    if (MEM32(pr + 0xA4u) != 2u) {
+        uint32_t cid = MEM32(pr + 0xA8u) & 0xFFFFu;
+        if (cid < 1024u) {
+            uint32_t car_va = car_at((int32_t)cid);
+            hle_call_guest(0x44F510u, 1, &car_va);
+        }
+    }
+
+    /* Clear active mission banners, subtitles, belt-pager timers, Kill Frenzy timers, and arrows */
+    MEM8(0x785102u) = 0;
+    MEM8(0x784740u) = 0;
+    MEM8(0x77E7A4u) = 0;
+    MEM8(0x7846B8u) = 0;
+    MEM8(0x7850F4u) = 0;
+    for (uint32_t slot = 0; slot < 10u; slot++) {
+        uint32_t base = 0x77F280u + slot * 0x4E0u;
+        MEM32(base + 0x4D0u) = 0u;
+        MEM16(base + 0x4D8u) = 0u;
+    }
+    uint32_t pi = MEM32(0x74F83Cu) & 3u;
+    MEM16(0x74F2F6u + pi * 444u) = 0u;
+    MEM16(0x74F2F8u + pi * 444u) = 0u;
+    if (MEM32(0x784234u) != 0u) hle_call_guest(0x481A00u, 0, NULL);
+    MEM32(0x78472Cu) = 0u;
+
+    int32_t warp_wx = g_have_init_phone ? g_init_phone_wx : (g_have_last_phone ? g_last_phone_wx : 0);
+    int32_t warp_wy = g_have_init_phone ? g_init_phone_wy : (g_have_last_phone ? g_last_phone_wy : 0);
+    int32_t warp_wz = g_have_init_phone ? g_init_phone_wz : (g_have_last_phone ? g_last_phone_wz : 255);
+
+    city_copy(&g_rcity, &g_ccity);
+    g_stage_active = 0;
+    g_stage_cand_idx = g_stage_committed_idx = -1;
+    g_stage_cand_t0 = 0;
+    restore_city_snapshot(&g_rcity, 1);
+    joyride_guidance_on_mission_reset();
+
+    /* Ensure restored payphone triggers are enabled so the contract rings immediately */
+    for (uint32_t tid = 0; tid < NTRIG; tid++) {
+        uint32_t tva = TRIG_BASE + tid * 32u;
+        if (MEM32(tva + 4u) != 12u) continue;
+        uint32_t st = MEM32(tva);
+        if (st == 3u || st == 4u) {
+            uint32_t u = tid;
+            hle_call_guest(0x474D10u, 1, &u);
+        }
+    }
+
+    int warped = 0;
+    if (warp_wx > 0 && warp_wy > 0) {
+        g_last_phone_wx = warp_wx;
+        g_last_phone_wy = warp_wy;
+        g_last_phone_wz = warp_wz;
+        g_have_last_phone = 1;
+        warped = joyride_taxi_warp_gta1(warp_wx, warp_wy);
+    }
+    if (msg && n > 0) {
+        snprintf(msg, n, "%s", warped ? "Mission restarted — answer payphone"
+                                      : "Mission restarted from pre-job checkpoint");
+    }
+    return 1;
 }
 
 int joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz) {
@@ -2630,6 +2710,7 @@ void joyride_savegame_step(void) {
         }
         g_retry = g_fail_on = 0;
         g_have_last_phone = 0;
+        g_have_init_phone = 0;
         g_stage_active = 0;
         g_stage_cand_idx = g_stage_committed_idx = -1;
         g_stage_cand_t0 = 0;
@@ -2759,6 +2840,10 @@ void joyride_savegame_step(void) {
             if (px > 0 && py > 0) {
                 g_last_phone_wx = px, g_last_phone_wy = py, g_last_phone_wz = pz;
                 g_have_last_phone = 1;
+                if (!g_started) {
+                    g_init_phone_wx = px, g_init_phone_wy = py, g_init_phone_wz = pz;
+                    g_have_init_phone = 1;
+                }
             }
             if (g_started && i == g_stage_cand_idx && g_stage_committed_idx != i &&
                 joyride_cfg.retry && g_scity.objs && g_scity_cand.objs) {

@@ -155,6 +155,7 @@ void joyride_savegame_report(FILE *f);          /* the L4 report's part (debug.c
 int  joyride_savegame_can_save(void);           /* in play, a level of one's own (not a network game) */
 int  joyride_savegame_save(char *msg, size_t n);/* 1 saved; msg says what happened */
 int  joyride_savegame_mission_secs(void);      /* since the mission under way started, -1 none */
+int  joyride_savegame_restart_mission(char *msg, size_t n); /* cleanly reset active .MIS mission back to contract start */
 int  joyride_savegame_last_phone(int32_t *wx, int32_t *wy, int32_t *wz);
 int  joyride_taxi_warp_gta1(int32_t target_wx, int32_t target_wy);
 enum {
