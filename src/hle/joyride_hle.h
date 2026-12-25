@@ -184,6 +184,18 @@ typedef struct {
 } joyride_timer_info_t;
 int  joyride_savegame_active_timer(joyride_timer_info_t *out);
 int  joyride_savegame_chapter_progress(int32_t *score_out, int32_t *goal_out, int *missions_left_out, int *missions_total_out);
+typedef struct {
+    char    tag[24];            /* "[DRIVE IN]", "[NEED CAR]", "[WRONG VEHICLE]", "[ON FOOT]", "[PICK UP]", "[STOP NEAR]", "[STEAL CAR]", "[KILL]", "[DESTROY]" */
+    uint8_t tag_rgb[3];         /* accent RGB for action tag badge */
+    int     has_z;              /* 1 if target_wz & player_wz are valid */
+    float   target_wz;          /* guest Z (increases downward: street=255, overpass=191, underpass=319) */
+    float   player_wz;          /* current player guest Z */
+    int     has_apron;          /* 1 if targeting a garage/roller-door block face */
+    float   apron_wx, apron_wy, apron_wz; /* world center of activation tile in front of shutter */
+    float   entry_dx, entry_dy;           /* unit vector pointing straight into the shutter seam */
+    int     door_ok;            /* 1 if player state/vehicle satisfies the door, 0 if rejected/on-foot */
+} joyride_waypoint_info_t;
+int  joyride_savegame_inspect_waypoint(int slot, float obj_wx, float obj_wy, joyride_waypoint_info_t *out);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
 int  joyride_pause_open(void);

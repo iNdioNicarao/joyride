@@ -1098,6 +1098,335 @@ int joyride_savegame_active_timer(joyride_timer_info_t *out) {
     return 0;
 }
 
+/* ---- Task 6: Mission Waypoint, .MIS Trigger & Roller-Door Inspector ------ */
+
+static void wp_set_tag(joyride_waypoint_info_t *out, const char *txt, uint8_t r, uint8_t g, uint8_t b) {
+    snprintf(out->tag, sizeof out->tag, "%s", txt);
+    out->tag_rgb[0] = r;
+    out->tag_rgb[1] = g;
+    out->tag_rgb[2] = b;
+}
+
+static int wp_car_valid_for_door(uint32_t dva, uint32_t car_va) {
+    int16_t dmode = (int16_t)MEM16(dva + 0x20u);
+    if (dmode == 0 || dmode == 5) return 1;
+    if (dmode == 1) {
+        /* Exact Spray/Bomb shop check from 0x0047A02A..0x0047A06A */
+        uint16_t model = MEM16(car_va + 0x22u);
+        uint16_t cls   = MEM16(car_va + 0x34u);
+        return cls == 0xEu || model == 4u || model == 5u || model == 0xFu ||
+               model == 0x10u || model == 0x20u || model == 0x2Cu;
+    }
+    if (dmode == 2) {
+        /* Exact SPECIFIC_DOOR check from 0x0047A0EC..0x0047A130 */
+        int16_t req_id = (int16_t)MEM16(dva + 0x22u);
+        int16_t req_rm = (int16_t)MEM16(dva + 0x24u);
+        if (req_id != -1 && (int16_t)MEM16(car_va) != req_id) return 0;
+        if (req_rm != -1 && (int16_t)MEM8(car_va + 0x24Cu) != req_rm) return 0;
+        return 1;
+    }
+    if (dmode == 3) {
+        /* Exact MODEL_DOOR check from 0x0047A1B2..0x0047A1D0 */
+        return (int16_t)MEM16(car_va + 0x22u) == (int16_t)MEM16(dva + 0x22u);
+    }
+    if (dmode == 4) {
+        /* Exact SPECIFIC_DOOR_BOMB check from 0x0047A252..0x0047A28A */
+        int16_t req_ln = (int16_t)MEM16(dva + 0x22u);
+        if (req_ln != -1 && (int16_t)MEM16(car_va + 0x134u) != req_ln) return 0;
+        return MEM32(car_va + 0x9Cu) != 0u;
+    }
+    return 1;
+}
+
+int joyride_savegame_inspect_waypoint(int slot, float obj_wx, float obj_wy, joyride_waypoint_info_t *out) {
+    (void)slot;
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    if (joyride_game != 1 || g_menus || !MEM8(0x502F34u)) return 0;
+
+    /* 1. Player world pose (X, Y, Z) and current vehicle */
+    uint32_t r = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    int on_foot = (MEM32(r + 0xA4u) == 2u);
+    uint32_t pl_id = MEM32(r + 0xA8u) & 0xFFFFu;
+    float pl_wx = obj_wx, pl_wy = obj_wy, pl_wz = 255.0f;
+    uint32_t pl_car = 0u;
+    if (on_foot && pl_id < 512u) {
+        uint32_t ped = PEDS + pl_id * 0x100u;
+        pl_wx = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+        pl_wy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+        pl_wz = (float)(int32_t)MEM32(ped + 0x98u) / 65536.0f;
+    } else if (!on_foot && pl_id < 1024u) {
+        pl_car = car_at((int32_t)pl_id);
+        pl_wx = (float)(int32_t)MEM32(pl_car + 0x48u) / 65536.0f;
+        pl_wy = (float)(int32_t)MEM32(pl_car + 0x5Cu) / 65536.0f;
+        pl_wz = (float)(int32_t)MEM32(pl_car + 0x258u) / 65536.0f;
+        if (pl_wz < 1.0f || pl_wz > 448.0f) {
+            float z2 = (float)(int32_t)MEM32(pl_car + 0x70u) / 65536.0f;
+            pl_wz = (z2 >= 1.0f && z2 <= 448.0f) ? z2 : 255.0f;
+        }
+    }
+    if (pl_wz < 1.0f || pl_wz > 448.0f) pl_wz = 255.0f;
+    out->player_wz = pl_wz;
+    float dist_m = hypotf(obj_wx - pl_wx, obj_wy - pl_wy) * (5.0f / 64.0f);
+
+    /* 2. Match against GTA 1 Yellow (0x784234) and Red (0x78472C) arrows + extract target Z */
+    int arrow_kind = -1;     /* 0 car, 1 point, 3 ped */
+    int arrow_oid  = -1;
+    float target_wz = 0.0f;
+    if (MEM32(0x784234u) != 0u) {
+        uint32_t k = MEM32(0x784744u);
+        uint32_t oid = MEM16(0x784748u);
+        float ax = -1e6f, ay = -1e6f, az = 0.0f;
+        if (k == 0u && oid < 1024u) {
+            uint32_t c = car_at((int32_t)oid);
+            if ((int16_t)MEM16(c + 8u) != -1) {
+                ax = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
+                ay = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+                az = (float)(int32_t)MEM32(c + 0x258u) / 65536.0f;
+                if (az < 1.0f || az > 448.0f) az = (float)(int32_t)MEM32(c + 0x70u) / 65536.0f;
+            }
+        } else if (k == 3u && oid < 512u) {
+            uint32_t p = PEDS + oid * 0x100u;
+            ax = (float)(int32_t)MEM32(p + 0x90u) / 65536.0f;
+            ay = (float)(int32_t)MEM32(p + 0x94u) / 65536.0f;
+            az = (float)(int32_t)MEM32(p + 0x98u) / 65536.0f;
+        } else if (k == 1u) {
+            ax = (float)(int32_t)MEM32(0x78474Cu) / 65536.0f;
+            ay = (float)(int32_t)MEM32(0x784750u) / 65536.0f;
+            az = (float)(int32_t)MEM32(0x784754u) / 65536.0f;
+        }
+        if (hypotf(ax - obj_wx, ay - obj_wy) <= 32.0f) {
+            arrow_kind = (int)k;
+            arrow_oid  = (int)oid;
+            target_wz  = az;
+        }
+    }
+    if (arrow_kind < 0 && MEM32(0x78472Cu) != 0u) {
+        float ax = (float)(int32_t)MEM32(0x785110u) / 65536.0f;
+        float ay = (float)(int32_t)MEM32(0x785114u) / 65536.0f;
+        float az = (float)(int32_t)MEM32(0x785118u) / 65536.0f;
+        if (hypotf(ax - obj_wx, ay - obj_wy) <= 32.0f) {
+            arrow_kind = 1;
+            target_wz  = az;
+        }
+    }
+    if (target_wz >= 1.0f && target_wz <= 448.0f) {
+        out->has_z = 1;
+        out->target_wz = target_wz;
+    }
+
+    /* 3. Live Garage / Roller-Door Table (0x773220, ndoors at 0x7710F0, stride 0x28) */
+    if (arrow_kind != 0 && arrow_kind != 3) {
+        uint32_t ndoors = MEM32(0x7710F0u);
+        if (ndoors > 64u) ndoors = 64u;
+        uint32_t best_dva = 0u;
+        float best_dd = 176.0f; /* <= 2.75 blocks (handles drop-off points inside a garage behind its shutter) */
+        for (uint32_t di = 0; di < ndoors; di++) {
+            uint32_t dva = 0x773220u + di * 0x28u;
+            if (MEM32(dva + 0x08u) != 0u) continue; /* locked */
+            uint32_t dbx = MEM8(dva + 0x14u);
+            uint32_t dby = MEM8(dva + 0x15u);
+            if (dbx == 0u && dby == 0u) continue;
+            float dwx = (float)dbx * 64.0f + 32.0f;
+            float dwy = (float)dby * 64.0f + 32.0f;
+            float dd = hypotf(dwx - obj_wx, dwy - obj_wy);
+            if (dd < best_dd) {
+                best_dd = dd;
+                best_dva = dva;
+            }
+        }
+        if (best_dva != 0u) {
+            int dbx = (int)MEM8(best_dva + 0x14u);
+            int dby = (int)MEM8(best_dva + 0x15u);
+            int dbz = (int)MEM8(best_dva + 0x16u);
+            uint32_t ddir = MEM32(best_dva + 0x10u);
+            float door_wz = (float)((dbz + 1) * 64 - 1);
+            if (door_wz < 63.0f) door_wz = 63.0f;
+            if (door_wz > 383.0f) door_wz = 383.0f;
+
+            /* Exact approach side from sub_00474900: 0=E->W, 1=W->E, 2=S->N, 3=N->S */
+            int ox = 0, oy = 0;
+            if (ddir == 0u) { ox = 1; oy = 0; }
+            else if (ddir == 1u) { ox = -1; oy = 0; }
+            else if (ddir == 2u) { ox = 0; oy = 1; }
+            else { ox = 0; oy = -1; }
+            int abx = dbx + ox, aby = dby + oy;
+            if (joyride_map_is_solid_wall(abx, aby, (int)door_wz) &&
+                !joyride_map_is_solid_wall(dbx - ox, dby - oy, (int)door_wz)) {
+                ox = -ox; oy = -oy;
+                abx = dbx + ox; aby = dby + oy;
+            }
+            out->has_apron = 1;
+            out->apron_wx  = (float)abx * 64.0f + 32.0f;
+            out->apron_wy  = (float)aby * 64.0f + 32.0f;
+            out->apron_wz  = door_wz;
+            out->entry_dx  = (float)(-ox);
+            out->entry_dy  = (float)(-oy);
+            if (!out->has_z) {
+                out->has_z = 1;
+                out->target_wz = door_wz;
+            }
+
+            int door_ok = (!on_foot && pl_car != 0u && wp_car_valid_for_door(best_dva, pl_car));
+            out->door_ok = door_ok;
+            if (dist_m <= 22.0f && on_foot)
+                wp_set_tag(out, "[NEED CAR]", 255, 175, 55);
+            else if (dist_m <= 22.0f && !door_ok)
+                wp_set_tag(out, "[WRONG VEHICLE]", 255, 85, 65);
+            else
+                wp_set_tag(out, "[DRIVE IN]", 75, 245, 165);
+            return 1;
+        }
+    }
+
+    /* 4. Inspect Active .MIS Script Processes (32 slots: active 0x6761C0, cmd 0x676620) */
+    int saw_destroy = 0, saw_pickup = 0, saw_steal = 0;
+    uint32_t nc = g_ncmd ? g_ncmd : (uint32_t)MEM16(0x6998E0u);
+    if (nc > MAXCMD) nc = MAXCMD;
+    for (uint32_t p = 0; p < 32u && !out->tag[0]; p++) {
+        if (MEM16(0x6761C0u + p * 2u) == 0u) continue;
+        uint32_t c = MEM16(0x676620u + p * 2u);
+        if (c >= nc) continue;
+        uint16_t op = MEM16(CMDS + c * 24u);
+        int32_t a1  = (int32_t)MEM32(CMDS + c * 24u + 0x04u);
+        int32_t a2  = (int32_t)MEM32(CMDS + c * 24u + 0x08u);
+
+        if (op == OP_DESTROY || op == OP_IS_GOAL_DEAD) saw_destroy = 1;
+        if (op == OP_WAIT_FOR_PED || op == OP_PED_BACK || op == OP_CHECK_PEDBACK || op == OP_ESCORT) saw_pickup = 1;
+        if (op == OP_STEAL || op == OP_OBTAIN || op == OP_IS_PED_IN_CAR) saw_steal = 1;
+
+        /* Check whether this command directly references our target coordinate or entity */
+        int32_t tx = 0, ty = 0;
+        int matched = 0;
+        int obj_t = -1;
+        int32_t obj_id = -1;
+        if (a1 > 0 && (uint32_t)a1 < NLINES) {
+            int32_t oi = (int16_t)MEM16(LINES + 2u * (uint32_t)a1);
+            if (oi >= 0 && (uint32_t)oi < MAXOBJ) {
+                uint32_t oa = OBJS + (uint32_t)oi * 32u;
+                obj_t = (int)MEM32(oa);
+                obj_id = (int32_t)MEM32(oa + 4u);
+            }
+            if (obj_where_ro(a1, &tx, &ty) && hypotf((float)tx - obj_wx, (float)ty - obj_wy) <= 192.0f)
+                matched = 1;
+        }
+        if (!matched && arrow_oid >= 0 && obj_id == arrow_oid) {
+            if (arrow_kind == 0 && (obj_t == 0 || obj_t == 5 || obj_t == 6 || obj_t == 18 || obj_t == 21 || obj_t == 22 || obj_t == 27))
+                matched = 1;
+            else if (arrow_kind == 3 && (obj_t == 3 || obj_t == 99))
+                matched = 1;
+        }
+        if (!matched) continue;
+
+        switch (op) {
+        case OP_ANSWER:
+        case OP_MPHONE:
+        case OP_PED_OUT_OF_CAR:
+            wp_set_tag(out, "[ON FOOT]", 95, 225, 255);
+            break;
+        case OP_WAIT_FOR_PED:
+        case OP_PED_BACK:
+        case OP_CHECK_PEDBACK:
+        case OP_ESCORT:
+            if (dist_m <= 20.0f) wp_set_tag(out, "[STOP NEAR]", 255, 225, 85);
+            else wp_set_tag(out, "[PICK UP]", 130, 245, 120);
+            break;
+        case OP_STEAL:
+        case OP_OBTAIN:
+        case OP_IS_PED_IN_CAR:
+            wp_set_tag(out, "[STEAL CAR]", 255, 215, 55);
+            break;
+        case OP_DESTROY:
+        case OP_IS_GOAL_DEAD:
+            if (arrow_kind == 3 || obj_t == 3 || obj_t == 99 || obj_t == 24)
+                wp_set_tag(out, "[KILL]", 255, 80, 70);
+            else
+                wp_set_tag(out, "[DESTROY]", 255, 80, 70);
+            break;
+        case OP_GOTO_DROPOFF:
+        case OP_LOCATE_STOPPED:
+        case OP_LOCATE:
+        case OP_GOTO: {
+            if (obj_t == T_TELEPHONE) {
+                wp_set_tag(out, "[ON FOOT]", 95, 225, 255);
+                break;
+            }
+            /* Check if a2 specifies a required mission vehicle */
+            int req_cid = -1;
+            if (a2 > 0 && (uint32_t)a2 < NLINES) {
+                int32_t oi2 = (int16_t)MEM16(LINES + 2u * (uint32_t)a2);
+                if (oi2 >= 0 && (uint32_t)oi2 < MAXOBJ) {
+                    uint32_t oa2 = OBJS + (uint32_t)oi2 * 32u;
+                    int t2 = (int)MEM32(oa2);
+                    if (t2 == 0 || t2 == 5 || t2 == 6 || t2 == 18 || t2 == 21 || t2 == 22 || t2 == 27)
+                        req_cid = (int)MEM32(oa2 + 4u);
+                }
+            }
+            int covered = joyride_map_has_roof_above((int)(obj_wx / 64.0f), (int)(obj_wy / 64.0f), (int)pl_wz);
+            if (req_cid >= 0 || op == OP_GOTO_DROPOFF || covered) {
+                if (dist_m <= 22.0f && on_foot)
+                    wp_set_tag(out, "[NEED CAR]", 255, 175, 55);
+                else if (dist_m <= 22.0f && req_cid >= 0 && (int)pl_id != req_cid)
+                    wp_set_tag(out, "[WRONG VEHICLE]", 255, 85, 65);
+                else
+                    wp_set_tag(out, "[DRIVE IN]", 75, 245, 165);
+            } else if (op == OP_LOCATE_STOPPED) {
+                wp_set_tag(out, "[STOP NEAR]", 255, 225, 85);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* 5. Payphone, Shop (Pay 'n' Spray / Bomb / Crane), and Entity-Kind Fallbacks */
+    if (!out->tag[0]) {
+        /* Active untaken payphone object near target */
+        for (int i = 0; i < g_np; i++) {
+            if (phone_gone(i)) continue;
+            int32_t pwx = 0, pwy = 0;
+            if (obj_where_ro(g_pline[i], &pwx, &pwy) &&
+                hypotf((float)pwx - obj_wx, (float)pwy - obj_wy) <= 96.0f) {
+                wp_set_tag(out, "[ON FOOT]", 95, 225, 255);
+                break;
+            }
+        }
+    }
+    if (!out->tag[0] && arrow_kind != 0 && arrow_kind != 3) {
+        const joyride_shop_t *shops = NULL;
+        int ns = joyride_map_shops(&shops);
+        for (int s = 0; s < ns; s++) {
+            float swx = shops[s].u * 16384.0f, swy = shops[s].v * 16384.0f;
+            if (hypotf(swx - obj_wx, swy - obj_wy) <= 112.0f) {
+                if (dist_m <= 22.0f && on_foot) wp_set_tag(out, "[NEED CAR]", 255, 175, 55);
+                else wp_set_tag(out, "[DRIVE IN]", 75, 245, 165);
+                break;
+            }
+        }
+    }
+    if (!out->tag[0]) {
+        if (arrow_kind == 0) {
+            if (saw_destroy && !saw_steal) wp_set_tag(out, "[DESTROY]", 255, 80, 70);
+            else wp_set_tag(out, "[STEAL CAR]", 255, 215, 55);
+        } else if (arrow_kind == 3) {
+            if (saw_pickup && !saw_destroy)
+                wp_set_tag(out, dist_m <= 20.0f ? "[STOP NEAR]" : "[PICK UP]",
+                           dist_m <= 20.0f ? 255 : 130, dist_m <= 20.0f ? 225 : 245, dist_m <= 20.0f ? 85 : 120);
+            else
+                wp_set_tag(out, "[KILL]", 255, 80, 70);
+        } else if (arrow_kind == 1) {
+            int obx = (int)(obj_wx / 64.0f), oby = (int)(obj_wy / 64.0f);
+            if (joyride_map_has_roof_above(obx, oby, (int)pl_wz)) {
+                if (dist_m <= 22.0f && on_foot) wp_set_tag(out, "[NEED CAR]", 255, 175, 55);
+                else wp_set_tag(out, "[DRIVE IN]", 75, 245, 165);
+            }
+        }
+    }
+
+    return out->tag[0] != 0 || out->has_z || out->has_apron;
+}
+
 static void city_free(city_t *c) {
     free(c->cmds), free(c->objs), free(c->cars);
     c->cmds = c->objs = NULL, c->cars = NULL;

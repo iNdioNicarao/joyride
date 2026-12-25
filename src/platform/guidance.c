@@ -1801,6 +1801,98 @@ static void draw_pill(SDL_Renderer *r, float cx, float cy, const char *txt,
     SDL_RenderDebugText(r, box.x + 5.0f, box.y + 3.0f, txt);
 }
 
+static void draw_elev_pill(SDL_Renderer *r, float cx, float cy, int elev_dir, uint8_t alpha) {
+    /* elev_dir > 0: ABOVE (up triangle), elev_dir < 0: BELOW (down triangle) */
+    const char *lbl = elev_dir > 0 ? "ABOVE" : "BELOW";
+    uint8_t br = elev_dir > 0 ? 105 : 255;
+    uint8_t bg = elev_dir > 0 ? 225 : 165;
+    uint8_t bb = elev_dir > 0 ? 255 : 65;
+    float pw = (float)((int)strlen(lbl) * 8 + 20), ph = 14.0f;
+    SDL_FRect box = { cx - pw * 0.5f, cy - ph * 0.5f, pw, ph };
+    SDL_SetRenderDrawColor(r, 12, 14, 22, (Uint8)((225u * alpha) / 255u));
+    SDL_RenderFillRect(r, &box);
+    SDL_SetRenderDrawColor(r, br, bg, bb, alpha);
+    SDL_RenderRect(r, &box);
+    /* Crisp vector triangle (SDL_RenderDebugText is ASCII-only) */
+    float tx = box.x + 8.5f, ty = box.y + ph * 0.5f;
+    float af = (float)alpha / 255.0f;
+    SDL_Vertex tri[3];
+    if (elev_dir > 0) {
+        tri[0] = (SDL_Vertex){ { tx, ty - 3.5f },        { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+        tri[1] = (SDL_Vertex){ { tx - 3.8f, ty + 3.0f }, { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+        tri[2] = (SDL_Vertex){ { tx + 3.8f, ty + 3.0f }, { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+    } else {
+        tri[0] = (SDL_Vertex){ { tx, ty + 3.5f },        { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+        tri[1] = (SDL_Vertex){ { tx - 3.8f, ty - 3.0f }, { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+        tri[2] = (SDL_Vertex){ { tx + 3.8f, ty - 3.0f }, { br / 255.0f, bg / 255.0f, bb / 255.0f, af }, { 0, 0 } };
+    }
+    SDL_RenderGeometry(r, NULL, tri, 3, NULL, 0);
+    SDL_SetRenderDrawColor(r, 255, 255, 255, alpha);
+    SDL_RenderDebugText(r, box.x + 15.0f, box.y + 3.0f, lbl);
+}
+
+static void draw_garage_apron(SDL_Renderer *r, int w, int h, const joyride_waypoint_info_t *wi,
+                              float now_s, float pulse) {
+    float zoff = wi->apron_wz - 255.0f;
+    float d = 27.0f;
+    float bx0[4], by0[4];
+    if (!project_world(wi->apron_wx - d, wi->apron_wy - d, zoff, w, h, &bx0[0], &by0[0]) ||
+        !project_world(wi->apron_wx + d, wi->apron_wy - d, zoff, w, h, &bx0[1], &by0[1]) ||
+        !project_world(wi->apron_wx + d, wi->apron_wy + d, zoff, w, h, &bx0[2], &by0[2]) ||
+        !project_world(wi->apron_wx - d, wi->apron_wy + d, zoff, w, h, &bx0[3], &by0[3]))
+        return;
+
+    float cr = wi->door_ok ? 0.22f : 1.00f;
+    float cg = wi->door_ok ? 0.98f : 0.45f;
+    float cb = wi->door_ok ? 0.62f : 0.22f;
+    float fa = 0.16f + 0.14f * pulse;
+    SDL_Vertex t1[3] = {
+        { { bx0[0], by0[0] }, { cr, cg, cb, fa }, { 0, 0 } },
+        { { bx0[1], by0[1] }, { cr, cg, cb, fa }, { 0, 0 } },
+        { { bx0[2], by0[2] }, { cr, cg, cb, fa }, { 0, 0 } },
+    };
+    SDL_Vertex t2[3] = {
+        { { bx0[0], by0[0] }, { cr, cg, cb, fa }, { 0, 0 } },
+        { { bx0[2], by0[2] }, { cr, cg, cb, fa }, { 0, 0 } },
+        { { bx0[3], by0[3] }, { cr, cg, cb, fa }, { 0, 0 } },
+    };
+    SDL_RenderGeometry(r, NULL, t1, 3, NULL, 0);
+    SDL_RenderGeometry(r, NULL, t2, 3, NULL, 0);
+
+    uint8_t er = (uint8_t)(cr * 255.0f), eg = (uint8_t)(cg * 255.0f), eb = (uint8_t)(cb * 255.0f);
+    SDL_SetRenderDrawColor(r, er, eg, eb, 240);
+    for (int k = 0; k < 4; k++)
+        draw_thick_line(r, bx0[k], by0[k], bx0[(k + 1) & 3], by0[(k + 1) & 3]);
+
+    /* Animated twin alignment chevrons pointing straight into the shutter seam */
+    float dx = wi->entry_dx, dy = wi->entry_dy;
+    float px = -dy, py = dx;
+    float phase = fmodf(now_s * 2.2f, 1.0f);
+    for (int ci = 0; ci < 2; ci++) {
+        float t = fmodf(phase + (float)ci * 0.5f, 1.0f);
+        float along = -14.0f + t * 38.0f; /* slides from apron center straight into door opening */
+        float tip_wx = wi->apron_wx + dx * (along + 9.0f);
+        float tip_wy = wi->apron_wy + dy * (along + 9.0f);
+        float l_wx   = wi->apron_wx + dx * (along - 5.0f) + px * 15.0f;
+        float l_wy   = wi->apron_wy + dy * (along - 5.0f) + py * 15.0f;
+        float r_wx   = wi->apron_wx + dx * (along - 5.0f) - px * 15.0f;
+        float r_wy   = wi->apron_wy + dy * (along - 5.0f) - py * 15.0f;
+        float sx_t, sy_t, sx_l, sy_l, sx_r, sy_r;
+        if (project_world(tip_wx, tip_wy, zoff, w, h, &sx_t, &sy_t) &&
+            project_world(l_wx, l_wy, zoff, w, h, &sx_l, &sy_l) &&
+            project_world(r_wx, r_wy, zoff, w, h, &sx_r, &sy_r)) {
+            float fade = sinf(t * 3.14159265f);
+            uint8_t ca = (uint8_t)(85.0f + 170.0f * fade);
+            SDL_SetRenderDrawColor(r, 0, 0, 0, (Uint8)((ca * 180u) / 255u));
+            draw_thick_line(r, sx_l, sy_l + 1.0f, sx_t, sy_t + 1.0f);
+            draw_thick_line(r, sx_r, sy_r + 1.0f, sx_t, sy_t + 1.0f);
+            SDL_SetRenderDrawColor(r, er, eg, eb, ca);
+            draw_thick_line(r, sx_l, sy_l, sx_t, sy_t);
+            draw_thick_line(r, sx_r, sy_r, sx_t, sy_t);
+        }
+    }
+}
+
 static void draw_beacons(SDL_Renderer *r, int w, int h) {
     float pl[2] = { 0.5f, 0.5f }, obj[8][2];
     int n = joyride_map_dots(pl, obj, 8);
@@ -1825,8 +1917,15 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
     float radar_excl_y = radar_r > 0.0f ? ((float)h - radar_r - radar_lift - (float)h * 0.045f - 22.0f) : (float)h;
 
     for (int i = 0; i < n; i++) {
+        joyride_waypoint_info_t wi;
+        int has_wi = (joyride_game == 1)
+            ? joyride_savegame_inspect_waypoint(i, obj[i][0] * 16384.0f, obj[i][1] * 16384.0f, &wi)
+            : 0;
         float vx, vy;
-        if (!project_objective(obj[i], w, h, &vx, &vy)) {
+        int projected = (joyride_game == 1 && has_wi && wi.has_z)
+            ? project_world(obj[i][0] * 16384.0f, obj[i][1] * 16384.0f, wi.target_wz - 255.0f, w, h, &vx, &vy)
+            : project_objective(obj[i], w, h, &vx, &vy);
+        if (!projected) {
             if (joyride_game == 1 && joyride_view3d_active()) {
                 float cyaw = 0.0f;
                 joyride_view3d_yaw(&cyaw);
@@ -1852,9 +1951,22 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
         uint8_t bg = (uint8_t)(185 + (int)(65.0f * pulse));
         uint8_t bb = (uint8_t)(30 + (int)(55.0f * boost));
 
+        int elev_dir = 0;
+        if (has_wi && wi.has_z) {
+            float dz = wi.target_wz - wi.player_wz;
+            /* GTA 1 guest Z increases downward (64 units = 1 vertical block) */
+            if (dz <= -48.0f) elev_dir = +1;      /* ABOVE */
+            else if (dz >= 48.0f) elev_dir = -1;  /* BELOW */
+        }
+
+        /* Ground-level Garage Entry Apron & Alignment Chevron (drawn even if center is slightly off-edge) */
+        if (has_wi && wi.has_apron && dist_m < 65.0f) {
+            draw_garage_apron(r, w, h, &wi, now_s, pulse);
+        }
+
         if (vx >= 22.0f && vx <= (float)w - 22.0f && vy >= 22.0f && vy <= (float)h - 22.0f) {
-            /* Ground-level parking bay guide box for nearby covered / garage objectives */
-            if (joyride_game == 1 && dist_m < 45.0f) {
+            /* Fallback ground bay box for non-door covered objectives */
+            if (joyride_game == 1 && dist_m < 45.0f && !(has_wi && wi.has_apron)) {
                 float owx = obj[i][0] * 16384.0f, owy = obj[i][1] * 16384.0f;
                 int obx = (int)(owx / 64.0f), oby = (int)(owy / 64.0f);
                 if (joyride_map_has_roof_above(obx, oby, 255) ||
@@ -1883,7 +1995,7 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
                     }
                 }
             }
-            /* On-screen pulsing corner-bracket reticle + bouncing downward chevron + distance pill */
+            /* On-screen pulsing corner-bracket reticle + bouncing downward chevron + distance/action/elevation pills */
             float rad = 11.0f + pulse * (3.0f + boost * 3.0f);
             float arm = 5.5f;
             float x0 = vx - rad, x1 = vx + rad, y0 = vy - rad, y1 = vy + rad;
@@ -1917,10 +2029,30 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
             draw_thick_line(r, vx + 5.0f, cy_tip - 5.0f, vx, cy_tip);
 
             float py_lbl = y1 + 11.0f;
-            if (py_lbl > (float)h - 10.0f) py_lbl = y0 - 18.0f;
-            draw_pill(r, vx, py_lbl, dbuf, br, bg, bb, 255);
+            int stack_above = 0;
+            if (py_lbl > (float)h - (elev_dir ? 28.0f : 12.0f)) {
+                py_lbl = y0 - 18.0f;
+                stack_above = 1;
+            }
+            if (has_wi && wi.tag[0]) {
+                float dw = (float)((int)strlen(dbuf) * 8 + 10);
+                float tw = (float)((int)strlen(wi.tag) * 8 + 10);
+                float tot = dw + 4.0f + tw;
+                float rx0 = vx - tot * 0.5f;
+                if (rx0 < 4.0f) rx0 = 4.0f;
+                if (rx0 + tot > (float)w - 4.0f) rx0 = (float)w - 4.0f - tot;
+                draw_pill(r, rx0 + dw * 0.5f, py_lbl, dbuf, br, bg, bb, 255);
+                draw_pill(r, rx0 + dw + 4.0f + tw * 0.5f, py_lbl, wi.tag,
+                          wi.tag_rgb[0], wi.tag_rgb[1], wi.tag_rgb[2], 255);
+            } else {
+                draw_pill(r, vx, py_lbl, dbuf, br, bg, bb, 255);
+            }
+            if (elev_dir != 0) {
+                float ey_lbl = stack_above ? (py_lbl - 16.0f) : (py_lbl + 16.0f);
+                draw_elev_pill(r, vx, ey_lbl, elev_dir, 255);
+            }
         } else {
-            /* Off-screen edge-clamped directional beacon chevron + distance pill */
+            /* Off-screen edge-clamped directional beacon chevron + distance/action/elevation pills */
             float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
             float dx = vx - cx, dy = vy - cy;
             float len = hypotf(dx, dy);
@@ -1957,7 +2089,11 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
             SDL_RenderLine(r, w2x, w2y, tip_x, tip_y);
             SDL_RenderLine(r, w1x, w1y, w2x, w2y);
 
-            float pill_w = (float)((int)strlen(dbuf) * 8 + 10);
+            char edge_txt[48];
+            if (has_wi && wi.tag[0]) snprintf(edge_txt, sizeof edge_txt, "%s %s", dbuf, wi.tag);
+            else snprintf(edge_txt, sizeof edge_txt, "%s", dbuf);
+
+            float pill_w = (float)((int)strlen(edge_txt) * 8 + 10);
             float pill_h = 14.0f;
             float inset = pill_w * 0.5f * fabsf(ux) + pill_h * 0.5f * fabsf(uy) + 9.0f;
             float lx = ex - ux * inset, ly = ey - uy * inset;
@@ -1965,7 +2101,14 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
             if (lx > (float)w - pill_w * 0.5f - 4.0f) lx = (float)w - pill_w * 0.5f - 4.0f;
             if (ly < pill_h * 0.5f + 4.0f) ly = pill_h * 0.5f + 4.0f;
             if (ly > (float)h - pill_h * 0.5f - 4.0f) ly = (float)h - pill_h * 0.5f - 4.0f;
-            draw_pill(r, lx, ly, dbuf, br, bg, bb, 245);
+            uint8_t ebr = (has_wi && wi.tag[0]) ? wi.tag_rgb[0] : br;
+            uint8_t ebg = (has_wi && wi.tag[0]) ? wi.tag_rgb[1] : bg;
+            uint8_t ebb = (has_wi && wi.tag[0]) ? wi.tag_rgb[2] : bb;
+            draw_pill(r, lx, ly, edge_txt, ebr, ebg, ebb, 245);
+            if (elev_dir != 0) {
+                float ely = (ly < (float)h * 0.5f) ? (ly + 16.0f) : (ly - 16.0f);
+                draw_elev_pill(r, lx, ely, elev_dir, 245);
+            }
         }
     }
 }
