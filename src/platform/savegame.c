@@ -1613,6 +1613,83 @@ static void scan_active_proc_arrows(int *any_arrow_out, int32_t arrow_phones[64]
     *nphones_out = nphones;
 }
 
+static int phone_taken(const int32_t *gone, uint32_t ngone, int32_t line) {
+    for (uint32_t k = 0; k < ngone; k++)
+        if (gone[k] == line) return 1;
+    return 0;
+}
+
+/* Re-enable consumed MPHONES triggers (and their PHONE_TOGG triggers) for the
+ * phones still in the city. With only_available, skip phones whose job was
+ * already taken (listed in gone), so a saved trigger table that still marks an
+ * available phone as consumed gets repaired instead of leaving the job
+ * permanently unavailable. */
+static void heal_phone_triggers(int32_t trig_line[NTRIG], int32_t arrow_phones[64], int nphones,
+                               int only_available, const int32_t *gone, uint32_t ngone) {
+    for (uint32_t tid = 0; tid < NTRIG; tid++) {
+        uint32_t tva = TRIG_BASE + tid * 32u;
+        if (MEM32(tva + 4u) != 12u) continue;             /* MPHONES */
+        slog("  phone trigger %u: state %u\n", tid, MEM32(tva));
+        int matched = 0;
+        int32_t mphone_ln = (int32_t)MEM32(tva + 8u);
+        int32_t mc = cmd_of_line(mphone_ln);
+        int32_t first_ln = -1, first_obj = -1, cnt = 0;
+        if (mc >= 0 && MEM16(CMDS + (uint32_t)mc * 24u) == OP_MPHONE) {
+            first_ln = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 4u);
+            cnt = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 12u);
+            if (first_ln >= 0 && (uint32_t)first_ln < NLINES)
+                first_obj = (int16_t)MEM16(LINES + 2u * (uint32_t)first_ln);
+        }
+        int32_t tx = (int32_t)MEM8(tva + 0x10u);
+        int32_t ty = (int32_t)MEM8(tva + 0x11u);
+        int32_t rad = (int32_t)MEM32(tva + 0x14u);
+        int32_t lim = (rad + 2 > 5) ? (rad + 2) : 5;
+
+        for (int k = 0; k < nphones && !matched; k++) {
+            int32_t pl = arrow_phones[k];
+            if (only_available && phone_taken(gone, ngone, pl)) continue;
+            if (cnt >= 1 && cnt <= 16) {
+                if (pl >= first_ln && pl < first_ln + cnt) { matched = 1; break; }
+                int32_t po = (int16_t)MEM16(LINES + 2u * (uint32_t)pl);
+                if (first_obj >= 0 && po >= first_obj && po < first_obj + cnt) { matched = 1; break; }
+            }
+            int32_t pwx = 0, pwy = 0;
+            if (obj_where_ro(pl, &pwx, &pwy)) {
+                if (abs((pwx >> 6) - tx) <= lim && abs((pwy >> 6) - ty) <= lim)
+                    matched = 1;
+            }
+        }
+        if (!matched) continue;
+
+        int healed = 0;
+        uint32_t cur = MEM32(tva);
+        if (cur == 3u || cur == 4u) {
+            if (trig_line[tid] >= 0) enable_obj_line(trig_line[tid]);
+            else {
+                uint32_t u = tid;
+                hle_call_guest(0x474D10u, 1, &u);
+            }
+            healed = 1;
+        }
+        for (uint32_t togg = 0; togg < NTRIG; togg++) {
+            uint32_t gva = TRIG_BASE + togg * 32u;
+            if (MEM32(gva + 4u) != 13u) continue;         /* PHONE_TOGG */
+            if (MEM32(gva + 8u) != tid) continue;
+            uint32_t gcur = MEM32(gva);
+            if (gcur == 3u || gcur == 4u) {
+                if (trig_line[togg] >= 0) enable_obj_line(trig_line[togg]);
+                else {
+                    uint32_t u = togg;
+                    hle_call_guest(0x474D10u, 1, &u);
+                }
+                healed = 1;
+            }
+        }
+        if (healed) slog("healed payphone hub trigger %u (line %d)%s\n", tid, trig_line[tid],
+                         only_available ? " [available phone]" : "");
+    }
+}
+
 static void restore_or_heal_triggers(void) {
     int32_t trig_line[NTRIG];
     build_trig_lines(trig_line);
@@ -1653,6 +1730,9 @@ static void restore_or_heal_triggers(void) {
             }
         }
         slog("restored %d trigger states from save\n", changed);
+        /* the saved trigger table can still mark an available phone as consumed;
+         * repair those so the job can be taken again after a reload */
+        heal_phone_triggers(trig_line, arrow_phones, nphones, 1, g_pend_gone, g_pend_ngone);
     } else {
         for (uint32_t tid = 0; tid < NTRIG; tid++) {
             uint32_t tva = TRIG_BASE + tid * 32u;
