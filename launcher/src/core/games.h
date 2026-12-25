@@ -29,7 +29,9 @@ std::string env(const char *name);                     // an environment variabl
 std::string utf8(const wchar_t *w);
 #endif
 
-// ~/.local/share/joyride (XDG_DATA_HOME), its games/ folder
+// Data root: --data-dir / JOYRIDE_DATA_DIR, else macOS
+// ~/Library/Application Support/EnhancedJoyride (or XDG_DATA_HOME/enhanced-joyride)
+void setDataRootOverride(const std::string &path);
 std::string dataRoot();
 std::string gameDir(const std::string &id);
 // what a game is played from (the folder holding WINO/ and GTADATA/), "" if

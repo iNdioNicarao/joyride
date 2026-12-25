@@ -15,7 +15,10 @@ endif()
 find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
 
-# the installing, without Qt: shared by the launcher and joyride-setup
+option(JOYRIDE_LAUNCHER_CLI "Build headless CLI setup utility" ON)
+option(JOYRIDE_LAUNCHER_GUI "Build Qt 6 Quick GUI launcher" ON)
+
+# the installing, without Qt: shared by the launcher and enhanced-joyride-setup
 add_library(joyride_setup STATIC
     src/core/archive.cpp
     src/core/bincue.cpp
@@ -24,10 +27,20 @@ add_library(joyride_setup STATIC
 target_link_libraries(joyride_setup PUBLIC LibArchive::LibArchive ZLIB::ZLIB)
 target_compile_options(joyride_setup PRIVATE -Wall -Wextra)
 
-add_executable(joyride-setup src/cli/main.cpp)
-target_link_libraries(joyride-setup PRIVATE joyride_setup)
+if(JOYRIDE_LAUNCHER_CLI)
+    add_executable(joyride-setup src/cli/main.cpp)
+    target_link_libraries(joyride-setup PRIVATE joyride_setup)
+    target_compile_options(joyride-setup PRIVATE -Wall -Wextra)
+    if(APPLE)
+        set_target_properties(joyride-setup PROPERTIES OUTPUT_NAME "enhanced-joyride-setup")
+        add_custom_command(TARGET joyride-setup POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E create_symlink enhanced-joyride-setup "${CMAKE_BINARY_DIR}/joyride-setup"
+            COMMENT "Symlinking joyride-setup -> enhanced-joyride-setup")
+    endif()
+endif()
 
 # the launcher itself: Qt Quick, controllers through SDL3
+if(JOYRIDE_LAUNCHER_GUI)
 find_package(Qt6 6.5 COMPONENTS Quick QuickControls2)
 find_package(SDL3 CONFIG)
 if(Qt6_FOUND AND SDL3_FOUND)
@@ -36,6 +49,9 @@ if(Qt6_FOUND AND SDL3_FOUND)
         src/app/main.cpp
         src/app/backend.cpp
         src/app/gamepad.cpp)
+    if(APPLE)
+        set_target_properties(joyride-launcher PROPERTIES OUTPUT_NAME "enhanced-joyride-launcher")
+    endif()
     if(WIN32)
         enable_language(RC)
         target_sources(joyride-launcher PRIVATE joyride.rc)                     # its icon
@@ -64,4 +80,5 @@ if(Qt6_FOUND AND SDL3_FOUND)
     target_compile_options(joyride-launcher PRIVATE -Wall -Wextra)
 else()
     message(WARNING "Qt 6 (Quick, QuickControls2) or SDL3 not found: only joyride-setup is built")
+endif()
 endif()

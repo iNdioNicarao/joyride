@@ -242,7 +242,11 @@ if(NOT JOYRIDE_RUNTIME_ONLY)
     set_target_properties(joyride PROPERTIES LINKER_LANGUAGE C)
     target_link_libraries(joyride PRIVATE joyride_runtime)
     if(APPLE)
+        set_target_properties(joyride PROPERTIES OUTPUT_NAME "enhanced-joyride")
         target_link_options(joyride PRIVATE -flto=thin)
+        add_custom_command(TARGET joyride POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E create_symlink enhanced-joyride "${CMAKE_BINARY_DIR}/joyride"
+            COMMENT "Symlinking joyride -> enhanced-joyride")
     endif()
     if(WIN32)
         add_dependencies(joyride joyride_manifest)

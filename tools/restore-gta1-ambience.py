@@ -173,11 +173,46 @@ def looks_like_siren(pcm):
     return best > 0.75
 
 
+def resolve_data_dir(cli_data_dir=None):
+    if cli_data_dir:
+        return os.path.expanduser(cli_data_dir)
+    override = os.environ.get("JOYRIDE_DATA_DIR")
+    if override:
+        return os.path.expanduser(override)
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return os.path.join(os.path.expanduser(xdg), "enhanced-joyride")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/EnhancedJoyride")
+    return os.path.expanduser("~/.local/share/enhanced-joyride")
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+    args = list(sys.argv[1:])
+    cli_data_dir = None
+    src_arg = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print(__doc__)
+            sys.exit(0)
+        elif a == "--data-dir" and i + 1 < len(args):
+            cli_data_dir = args[i + 1]
+            i += 2
+        elif a.startswith("--data-dir="):
+            cli_data_dir = a[len("--data-dir="):]
+            i += 1
+        elif src_arg is None and not a.startswith("-"):
+            src_arg = a
+            i += 1
+        else:
+            print(__doc__)
+            sys.exit(1)
+    if not src_arg:
         print(__doc__)
-        sys.exit(0 if len(sys.argv) == 2 else 1)
-    src = os.path.expanduser(sys.argv[1])
+        sys.exit(1)
+    src = os.path.expanduser(src_arg)
     if not os.path.exists(src):
         sys.exit("Not found: %s" % src)
 
@@ -203,8 +238,8 @@ def main():
     if looks_like_siren(amb):
         sys.exit("CD track 11 is the looping siren too - this image has the same bad audio as Rockstar Classics.")
 
-    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    dst = os.path.join(data_home, "joyride", "mods", "gta1", "Music")
+    data_root = resolve_data_dir(cli_data_dir)
+    dst = os.path.join(data_root, "mods", "gta1", "Music")
     os.makedirs(dst, exist_ok=True)
     for no, name in WANT.items():
         pcm = tracks[no]
@@ -218,7 +253,7 @@ def main():
         label = "street ambience (plays on foot)" if no == 11 else "police scanner (radio)"
         print("  wrote %-11s %5.1f s  <- CD track %d, %s" % (name, len(pcm) / (4 * RATE), no, label))
     print("Done. GTA 1 city sounds restored in:\n  %s\n"
-          "joyride uses them automatically (F1 > Gameplay > Mods folder must be On, the default).\n"
+          "Enhanced Joyride uses them automatically (F1 > Gameplay > Mods folder must be On, the default).\n"
           "To undo, delete those two files." % dst)
 
 

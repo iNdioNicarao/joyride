@@ -14,7 +14,7 @@ ApplicationWindow {
     minimumWidth: 900
     minimumHeight: 600
     visible: true
-    title: "joyride"
+    title: "Enhanced Joyride for Mac"
     color: "#0f1115"
     // as the game's setting has it; out of the way while a game runs
     visibility: backend.playing ? Window.Minimized : backend.fullscreen ? Window.FullScreen : Window.Windowed
@@ -43,7 +43,7 @@ ApplicationWindow {
         RowLayout {
             anchors { fill: parent; leftMargin: 40; rightMargin: 40 }
             Image { source: "qrc:/art/joyride-128.png"; sourceSize.width: 128; Layout.preferredWidth: 48; Layout.preferredHeight: 48; Layout.rightMargin: 12; smooth: true; mipmap: true }
-            Text { text: "joyride"; color: win.accent; font.pixelSize: 40; font.bold: true }
+            Text { text: "Enhanced Joyride for Mac"; color: win.accent; font.pixelSize: 40; font.bold: true }
             Text { text: backend.version; color: win.dim; font.pixelSize: 16; Layout.alignment: Qt.AlignBottom; Layout.bottomMargin: 26; Layout.leftMargin: 6 }
             Text { text: stack.depth > 1 && stack.currentItem.title ? "›  " + stack.currentItem.title : ""; color: win.text; font.pixelSize: 26; Layout.leftMargin: 16 }
             Item { Layout.fillWidth: true }
@@ -79,7 +79,7 @@ ApplicationWindow {
         width: quitText.implicitWidth + 48; height: 52; radius: 26
         color: "#e6262a30"; border.color: win.accent; border.width: 2
         Text { id: quitText; anchors.centerIn: parent; color: win.text; font.pixelSize: 20
-               text: pad.connected ? "Press B again to close joyride" : "Press Esc again to close joyride" }
+               text: pad.connected ? "Press B again to close Enhanced Joyride" : "Press Esc again to close Enhanced Joyride" }
         Timer { id: quitTimer; interval: 2000; onTriggered: quitHint.visible = false }
     }
 

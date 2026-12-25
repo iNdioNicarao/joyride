@@ -172,7 +172,7 @@ bool Backend::joyrideReady() const {
     return any;
 }
 bool Backend::canPrepare() const { return jl::installed("gta1") || jl::installed("gta2"); }
-QString Backend::cfgPath() const { return q(jl::dataRoot()) + "/joyride.cfg"; }
+QString Backend::cfgPath() const { return q(jl::dataRoot()) + "/enhanced-joyride.cfg"; }
 
 QStringList Backend::steamInstalls() const { return steamInstallsFor("gta1"); }
 QStringList Backend::steamInstallsFor(const QString &id) const {
@@ -349,7 +349,9 @@ void Backend::runSteps() {
         end(joyrideReady(), joyrideReady() ? "" : "the build gave no joyride");
         return;
     }
-    auto [prog, args] = steps_.takeFirst();
+    const auto step = steps_.takeFirst();
+    const QString prog = step.first;
+    const QStringList args = step.second;
     addLog("$ " + QFileInfo(prog).fileName() + " " + args.join(' '));
     proc_ = new QProcess(this);
     proc_->setWorkingDirectory(sourceDir());
@@ -484,7 +486,7 @@ QVariantList Backend::settingsModel() const {
         item("Gameplay", "guidance", "Mission markers", { opt("1", "Beacons + live distance"), opt("0", "As released") }),
         item("Gameplay", "autozoom", "Speed auto-zoom", { opt("1", "On (zoom out at high speed)"), opt("0", "Off (manual zoom only)") }),
         item("Gameplay", "aimassist", "Aim assist", { opt("1", "Soft lock-on (±15° cone)"), opt("0", "Off") }),
-        item("Gameplay", "mods", "Mods folder", { opt("1", "On (~/.local/share/joyride/mods/)"), opt("0", "Off") }),
+        item("Gameplay", "mods", "Mods folder", { opt("1", "On (EnhancedJoyride/mods/)"), opt("0", "Off") }),
         item("Gameplay", "driveby", "Drive-bys", { opt("game", "Like in the game"), opt("always", "Always (online, the host's choice)") }),
         item("Gameplay", "retry", "Retry missions", { opt("1", "Yes (the phone rings again, the car is back)"), opt("0", "No (a failed one is lost)") }),
     };
@@ -496,7 +498,7 @@ void Backend::setSetting(const QString &key, const QString &value) {
     QDir().mkpath(QFileInfo(cfgPath()).path());
     QFile f(cfgPath());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) { setError("cannot write " + cfgPath()); emit busyChanged(); return; }
-    QString out = "# joyride settings (the F1 overlay writes this)\n";
+    QString out = "# Enhanced Joyride for Mac settings (the F1 overlay writes this)\n";
     for (const char *k : { "resolution", "filter", "scaling", "fullscreen", "smooth", "renderer", "crt", "controller", "rumble", "hud", "radar", "guidance", "autozoom", "aimassist", "mods", "driveby", "retry", "vsync", "gta2_language", "gta2_fps", "gta1_cheats", "gta2_cheats" })
         out += QString(k) + "=" + cfg[k] + "\n";
     f.write(out.toUtf8());

@@ -255,19 +255,55 @@ static void frame_hook(const uint8_t *px, int w, int h, int pitch, int bpp) {
     free(shown);
 }
 
+static char g_cli_data_dir[PATH_MAX];
+static char g_cli_config_path[PATH_MAX];
+
+/* Resolve the canonical Enhanced Joyride data directory:
+ *   1. --data-dir CLI flag or JOYRIDE_DATA_DIR env var
+ *   2. macOS: $XDG_DATA_HOME/enhanced-joyride (if explicitly set), else
+ *      $HOME/Library/Application Support/EnhancedJoyride
+ *   3. Windows/Linux: $XDG_DATA_HOME/enhanced-joyride (or %LOCALAPPDATA%),
+ *      else $HOME/.local/share/enhanced-joyride */
+static void joyride_data_dir(char *out, size_t n) {
+    const char *override = g_cli_data_dir[0] ? g_cli_data_dir : getenv("JOYRIDE_DATA_DIR");
+    if (override && *override) {
+        snprintf(out, n, "%s", override);
+        return;
+    }
+    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+#ifdef __APPLE__
+    if (xdg && *xdg) snprintf(out, n, "%s/enhanced-joyride", xdg);
+    else snprintf(out, n, "%s/Library/Application Support/EnhancedJoyride", home && *home ? home : ".");
+#elif defined(_WIN32)
+    if (!xdg || !*xdg) xdg = getenv("LOCALAPPDATA");
+    if (xdg && *xdg) snprintf(out, n, "%s/enhanced-joyride", xdg);
+    else snprintf(out, n, "%s/.local/share/enhanced-joyride", home && *home ? home : ".");
+#else
+    if (xdg && *xdg) snprintf(out, n, "%s/enhanced-joyride", xdg);
+    else snprintf(out, n, "%s/.local/share/enhanced-joyride", home && *home ? home : ".");
+#endif
+}
+
+static void joyride_config_path(char *out, size_t n, const char *datadir) {
+    const char *override = g_cli_config_path[0] ? g_cli_config_path : getenv("JOYRIDE_CONFIG");
+    if (override && *override) {
+        snprintf(out, n, "%s", override);
+        return;
+    }
+    snprintf(out, n, "%s/enhanced-joyride.cfg", datadir);
+}
+
 /* JOYRIDE_PROFILE=<name> (the launcher sets it for each game: London's
  * saves are not GTA's) gives the game its own overlay, overlay-<name>,
  * and its own city maps (map.c); the settings stay shared. */
 static void overlay_dir(char *out, size_t n) {
-    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME"), *p = getenv("JOYRIDE_PROFILE");
+    char datadir[PATH_MAX];
+    joyride_data_dir(datadir, sizeof datadir);
+    const char *p = getenv("JOYRIDE_PROFILE");
     if ((!p || !*p) && joyride_game == 2) p = "gta2";                /* GTA2's saves are not GTA's */
-#ifdef _WIN32
-    if (!xdg || !*xdg) xdg = getenv("LOCALAPPDATA");       /* Windows: %LOCALAPPDATA%\joyride */
-#endif
     char suffix[80] = "";
     if (p && *p && !strchr(p, '/') && strcmp(p, ".") && strcmp(p, "..")) snprintf(suffix, sizeof suffix, "-%.64s", p);
-    if (xdg && *xdg) snprintf(out, n, "%s/joyride/overlay%s", xdg, suffix);
-    else snprintf(out, n, "%s/.local/share/joyride/overlay%s", home ? home : ".", suffix);
+    snprintf(out, n, "%s/overlay%s", datadir, suffix);
 }
 
 static void dev_switches(void) {
@@ -320,13 +356,13 @@ static int gta2_main(const char *root, int strict) {
 
     dev_switches();
     int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
-    if (hle_screen_open("joyride", 0, headless) != 0) {
+    if (hle_screen_open("Enhanced Joyride for Mac", 0, headless) != 0) {
         fprintf(stderr, "joyride: cannot open the screen\n");
         return 69;
     }
-    snprintf(cfgfile, sizeof cfgfile, "%s/../joyride.cfg", overlay);
+    joyride_data_dir(datadir, sizeof datadir);
+    joyride_config_path(cfgfile, sizeof cfgfile, datadir);
     joyride_config_load(cfgfile);
-    snprintf(datadir, sizeof datadir, "%s/..", overlay);
     joyride_mods_init(root, datadir, "gta2");
     if (!joyride_cfg.vsync) joyride_screen_vsync(0);
     joyride_screen_scaling(joyride_cfg.scaling);
@@ -388,15 +424,33 @@ static int gta2_main(const char *root, int strict) {
 }
 
 int main(int argc, char **argv) {
-    int strict = 0, a = 1;
-    if (a < argc && !strcmp(argv[a], "--strict")) { strict = 1; a++; }
-    if (a >= argc) {
-        fprintf(stderr, "usage: %s [--strict] <game install dir>\n", argv[0]);
+    int strict = 0;
+    const char *pos_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--strict")) {
+            strict = 1;
+        } else if (!strcmp(argv[i], "--data-dir") && i + 1 < argc) {
+            snprintf(g_cli_data_dir, sizeof g_cli_data_dir, "%s", argv[++i]);
+        } else if (!strncmp(argv[i], "--data-dir=", 11)) {
+            snprintf(g_cli_data_dir, sizeof g_cli_data_dir, "%s", argv[i] + 11);
+        } else if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+            snprintf(g_cli_config_path, sizeof g_cli_config_path, "%s", argv[++i]);
+        } else if (!strncmp(argv[i], "--config=", 9)) {
+            snprintf(g_cli_config_path, sizeof g_cli_config_path, "%s", argv[i] + 9);
+        } else if (!pos_arg) {
+            pos_arg = argv[i];
+        } else {
+            fprintf(stderr, "usage: %s [--strict] [--data-dir <path>] [--config <path>] <game install dir>\n", argv[0]);
+            return 64;
+        }
+    }
+    if (!pos_arg) {
+        fprintf(stderr, "usage: %s [--strict] [--data-dir <path>] [--config <path>] <game install dir>\n", argv[0]);
         return 64;
     }
 
     char root[PATH_MAX], wino[PATH_MAX], exe[PATH_MAX + 32], overlay[PATH_MAX];
-    if (!realpath(argv[a], root)) { perror(argv[a]); return 66; }
+    if (!realpath(pos_arg, root)) { perror(pos_arg); return 66; }
     joyride_game = recomp_lookup(0x00E01000u) ? 2 : 1;                 /* d3ddll.dll's code is GTA2's */
     if (joyride_game == 2) return gta2_main(root, strict);
     snprintf(wino, sizeof wino, "%s/WINO", root);
@@ -434,20 +488,20 @@ int main(int argc, char **argv) {
     dev_switches();
     /* JOYRIDE_HEADLESS=1: no window (scripted runs, CI). */
     int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
-    if (hle_screen_open("joyride", 0, headless) != 0) {
+    if (hle_screen_open("Enhanced Joyride for Mac", 0, headless) != 0) {
         fprintf(stderr, "joyride: cannot open the screen\n");
         return 69;
     }
 
-    /* Settings (the F1 overlay keeps them): joyride.cfg beside the overlay
-     * directory, then the JOYRIDE_* overrides. After the screen is up, for
-     * JOYRIDE_RES=desktop. */
+    /* Settings (the F1 overlay keeps them): enhanced-joyride.cfg inside the
+     * data directory (or --config / JOYRIDE_CONFIG), then JOYRIDE_* overrides.
+     * After the screen is up, for JOYRIDE_RES=desktop. */
+    char datadir[PATH_MAX];
     char cfgfile[PATH_MAX + 32];
-    snprintf(cfgfile, sizeof cfgfile, "%s/../joyride.cfg", overlay);
+    joyride_data_dir(datadir, sizeof datadir);
+    joyride_config_path(cfgfile, sizeof cfgfile, datadir);
     joyride_config_load(cfgfile);
     if (!joyride_cfg.vsync) joyride_screen_vsync(0);
-    char datadir[PATH_MAX + 8];
-    snprintf(datadir, sizeof datadir, "%s/..", overlay);
     joyride_mods_init(root, datadir, getenv("JOYRIDE_PROFILE"));
     joyride_map_init(root, datadir);                     /* builds the city maps the first time */
     joyride_debug_init(datadir);

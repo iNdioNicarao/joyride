@@ -1,6 +1,8 @@
 # Build output
 build/
 build-*/
+build-deps/
+dist/
 compile_commands.json
 
 # Game files: never commit (bring your own copy)
@@ -38,4 +40,5 @@ build-release-linux/
 
 # macOS app bundle and game_data symlink
 Joyride.app/
+Enhanced Joyride.app/
 game_data

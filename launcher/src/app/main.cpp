@@ -78,13 +78,7 @@ static void install_desktop_entry() {
 static QFile g_log;
 static QMutex g_log_lock;
 static QString log_dir() {
-    QString xdg = qEnvironmentVariable("XDG_DATA_HOME");
-    if (!xdg.isEmpty()) return xdg + "/joyride";
-#ifdef _WIN32
-    QString local = qEnvironmentVariable("LOCALAPPDATA");
-    if (!local.isEmpty()) return QDir::fromNativeSeparators(local) + "/joyride";
-#endif
-    return QDir::homePath() + "/.local/share/joyride";
+    return QString::fromStdString(jl::dataRoot());
 }
 static void log_message(QtMsgType type, const QMessageLogContext &, const QString &msg) {
     static const char *kind[] = { "", "warning: ", "critical: ", "fatal: ", "" };   // debug, warning, critical, fatal, info
@@ -129,10 +123,10 @@ int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     open_log();
     if (qEnvironmentVariableIsEmpty("JOYRIDE_LAUNCHER_SHOT")) install_desktop_entry();   // (Windows: needs the app's path)
-    app.setApplicationName("joyride");
-    app.setOrganizationName("joyride");
+    app.setApplicationName("Enhanced Joyride for Mac");
+    app.setOrganizationName("indionicarao");
     app.setApplicationVersion(JOYRIDE_VERSION);
-    app.setDesktopFileName("joyride");
+    app.setDesktopFileName("io.github.indionicarao.enhanced-joyride");
     QIcon icon;
     for (int n : { 16, 32, 48, 64, 128, 256 }) icon.addFile(QString(":/art/joyride-%1.png").arg(n), QSize(n, n));
     app.setWindowIcon(icon);

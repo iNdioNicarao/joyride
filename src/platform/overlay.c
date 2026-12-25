@@ -698,7 +698,7 @@ void joyride_config_save(void) {
     snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "# joyride settings (the F1 overlay writes this)\n");
+    fprintf(f, "# Enhanced Joyride for Mac settings (the F1 overlay writes this)\n");
     fprintf(f, "res_mode=%s\n", res_mode_key(joyride_cfg.res_mode));
     if (joyride_cfg.res_mode == JOYRIDE_RES_AUTO) fprintf(f, "resolution=auto\n");
     else if (joyride_cfg.res_mode == JOYRIDE_RES_CLASSIC) fprintf(f, "resolution=game\n");
@@ -1974,7 +1974,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     SDL_SetRenderDrawColor(r, 64, 74, 102, 255);
     SDL_RenderLine(r, foot.x, foot.y, foot.x + foot.w, foot.y);
 
-    const char *desc = "Changes apply live and save automatically to joyride.cfg.";
+    const char *desc = "Changes apply live and save automatically to enhanced-joyride.cfg.";
     if (g_tab_focus) desc = "Left/Right: switch category  |  Down/Enter: edit settings";
     else if (g_sel == ITEM_LIGHTING) desc = "Static Day/Dusk/Night presets or automatic 24h dynamic cycle.";
     else if (g_sel == ITEM_DAY_NIGHT_MINS) desc = "Real-time minutes per full 24h loop when Lighting is Auto.";

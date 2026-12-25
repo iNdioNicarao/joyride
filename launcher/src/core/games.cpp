@@ -80,15 +80,36 @@ std::string env(const char *name) {
 #endif
 }
 
-// joyride's data: XDG_DATA_HOME/joyride; on Windows %LOCALAPPDATA%\joyride
-// (where the game itself keeps it, src/host/main.c)
-std::string dataRoot() {
-    std::string xdg = env("XDG_DATA_HOME"), home = env("HOME");
-    if (!xdg.empty()) return xdg + "/joyride";
-#ifdef _WIN32
-    if (std::string local = env("LOCALAPPDATA"); !local.empty()) return local + "/joyride";
+static std::string g_data_root_override;
+
+void setDataRootOverride(const std::string &path) {
+    g_data_root_override = path;
+#ifndef _WIN32
+    if (!path.empty()) ::setenv("JOYRIDE_DATA_DIR", path.c_str(), 1);
 #endif
-    return (home.empty() ? std::string(".") : home) + "/.local/share/joyride";
+}
+
+// Enhanced Joyride data root:
+//   1. setDataRootOverride() (--data-dir) or JOYRIDE_DATA_DIR
+//   2. macOS: $XDG_DATA_HOME/enhanced-joyride (if set), else
+//      $HOME/Library/Application Support/EnhancedJoyride
+//   3. Windows/Linux: $XDG_DATA_HOME/enhanced-joyride (or %LOCALAPPDATA%),
+//      else $HOME/.local/share/enhanced-joyride
+std::string dataRoot() {
+    if (!g_data_root_override.empty()) return g_data_root_override;
+    if (std::string override = env("JOYRIDE_DATA_DIR"); !override.empty()) return override;
+    std::string xdg = env("XDG_DATA_HOME"), home = env("HOME");
+#ifdef __APPLE__
+    if (!xdg.empty()) return xdg + "/enhanced-joyride";
+    return (home.empty() ? std::string(".") : home) + "/Library/Application Support/EnhancedJoyride";
+#elif defined(_WIN32)
+    if (!xdg.empty()) return xdg + "/enhanced-joyride";
+    if (std::string local = env("LOCALAPPDATA"); !local.empty()) return local + "/enhanced-joyride";
+    return (home.empty() ? std::string(".") : home) + "/.local/share/enhanced-joyride";
+#else
+    if (!xdg.empty()) return xdg + "/enhanced-joyride";
+    return (home.empty() ? std::string(".") : home) + "/.local/share/enhanced-joyride";
+#endif
 }
 
 // A file of one game folder in another's: a symbolic link; on Windows (where
