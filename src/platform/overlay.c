@@ -66,6 +66,7 @@ joyride_settings joyride_cfg = {
 #endif
     .voodoo = 0,
     .lighting = JOYRIDE_LIGHT_DAY,
+    .day_night_mins = 20,
     .airplay = 0,
     .rumble = 1,
     .gta1_cheats = 0,
@@ -209,8 +210,8 @@ static int parse_autozoom(const char *val) {
     return JOYRIDE_AUTOZOOM_STEADY;
 }
 
-static const char *const k_lighting_keys[JOYRIDE_LIGHT_COUNT]   = { "day", "dusk", "night" };
-static const char *const k_lighting_labels[JOYRIDE_LIGHT_COUNT] = { "daylight (classic)", "dusk + headlights", "night + headlights" };
+static const char *const k_lighting_keys[JOYRIDE_LIGHT_COUNT]   = { "day", "dusk", "night", "auto" };
+static const char *const k_lighting_labels[JOYRIDE_LIGHT_COUNT] = { "daylight (classic)", "dusk + headlights", "night + headlights", "Auto (Dynamic Cycle)" };
 
 const char *joyride_lighting_key(int mode) {
     return (mode >= 0 && mode < JOYRIDE_LIGHT_COUNT) ? k_lighting_keys[mode] : "day";
@@ -226,8 +227,13 @@ static int parse_lighting(const char *val) {
         return JOYRIDE_LIGHT_DUSK;
     if (!strcmp(val, "2") || !strcmp(val, "night") || !strcmp(val, "dark") || !strcmp(val, "midnight"))
         return JOYRIDE_LIGHT_NIGHT;
+    if (!strcmp(val, "3") || !strcmp(val, "auto") || !strcmp(val, "cycle") || !strcmp(val, "dynamic"))
+        return JOYRIDE_LIGHT_AUTO;
     int n = atoi(val);
     return (n >= 0 && n < JOYRIDE_LIGHT_COUNT) ? n : JOYRIDE_LIGHT_DAY;
+}
+static int clamp_day_night_mins(int m) {
+    return m < 1 ? 1 : m > 120 ? 120 : m;
 }
 
 static const char *const k_view3d_keys[JOYRIDE_VIEW_COUNT]   = { "classic", "chase", "first" };
@@ -574,6 +580,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "crt")) joyride_cfg.crt = parse_crt(val, &mig_voodoo);
         else if (!strcmp(key, "voodoo")) { joyride_cfg.voodoo = atoi(val) != 0; saw_voodoo = 1; }
         else if (!strcmp(key, "lighting")) joyride_cfg.lighting = parse_lighting(val);
+        else if (!strcmp(key, "day_night_mins")) joyride_cfg.day_night_mins = clamp_day_night_mins(atoi(val));
         else if (!strcmp(key, "airplay")) joyride_cfg.airplay = atoi(val) != 0;
         else if (!strcmp(key, "rumble")) joyride_cfg.rumble = atoi(val) != 0;
         else if (!strcmp(key, "radar")) joyride_cfg.radar = parse_radar(val);
@@ -652,6 +659,7 @@ void joyride_config_load(const char *path) {
     }
     if ((e = getenv("JOYRIDE_VOODOO")) && *e) joyride_cfg.voodoo = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_LIGHTING")) && *e) joyride_cfg.lighting = parse_lighting(e);
+    if ((e = getenv("JOYRIDE_DAY_NIGHT_MINS")) && *e) joyride_cfg.day_night_mins = clamp_day_night_mins(atoi(e));
     if ((e = getenv("JOYRIDE_RUMBLE")) && *e) joyride_cfg.rumble = *e != '0';
     if ((e = getenv("JOYRIDE_RADAR")) && *e) joyride_cfg.radar = parse_radar(e);
     if ((e = getenv("JOYRIDE_GUIDANCE")) && *e) joyride_cfg.guidance = *e != '0';
@@ -713,6 +721,7 @@ void joyride_config_save(void) {
     fprintf(f, "crt=%s\n", joyride_crt_key(joyride_cfg.crt));
     fprintf(f, "voodoo=%d\n", joyride_cfg.voodoo);
     fprintf(f, "lighting=%s\n", joyride_lighting_key(joyride_cfg.lighting));
+    fprintf(f, "day_night_mins=%d\n", clamp_day_night_mins(joyride_cfg.day_night_mins));
     fprintf(f, "airplay=%d\n", joyride_cfg.airplay);
     fprintf(f, "rumble=%d\n", joyride_cfg.rumble);
     fprintf(f, "radar=%s\n", joyride_radar_key(joyride_cfg.radar));
@@ -751,7 +760,7 @@ void joyride_config_save(void) {
 /* ---- the menu ------------------------------------------------------------ */
 
 /* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_VIEW3D, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
+enum { ITEM_RES, ITEM_VIEW3D, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_DAY_NIGHT_MINS, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_HANDLING, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TRAMS,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
@@ -792,7 +801,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_VIEW3D || i == ITEM_LIGHTING || i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
+    return !(i == ITEM_VIEW3D || i == ITEM_LIGHTING || i == ITEM_DAY_NIGHT_MINS || i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -1053,6 +1062,15 @@ static void change(int dir) {
         joyride_config_save();
         g_need_world_redraw = 1;
         break;
+    case ITEM_DAY_NIGHT_MINS: {
+        static const int k_mins[] = { 5, 10, 15, 20, 30, 45, 60 };
+        int n = (int)(sizeof k_mins / sizeof *k_mins);
+        int cur = 3;
+        for (int i = 0; i < n; i++) if (k_mins[i] == joyride_cfg.day_night_mins) { cur = i; break; }
+        joyride_cfg.day_night_mins = k_mins[(cur + dir + n) % n];
+        joyride_config_save();
+        break;
+    }
     case ITEM_AIRPLAY:
         joyride_cfg.airplay = !joyride_cfg.airplay;
         joyride_screen_vsync(joyride_cfg.vsync);
@@ -1378,7 +1396,17 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             break;
         case ITEM_LIGHTING:
             snprintf(label, 32, "City lighting");
-            snprintf(val, 64, "%s", joyride_lighting_label(joyride_cfg.lighting));
+            if (joyride_cfg.lighting == JOYRIDE_LIGHT_AUTO) {
+                float tod = joyride_lighting_tod();
+                int mins_tot = (int)floorf(tod * 1440.0f) % 1440;
+                snprintf(val, 64, "Auto (%02d:%02d)", mins_tot / 60, mins_tot % 60);
+            } else {
+                snprintf(val, 64, "%s", joyride_lighting_label(joyride_cfg.lighting));
+            }
+            break;
+        case ITEM_DAY_NIGHT_MINS:
+            snprintf(label, 32, "Day-Night cycle");
+            snprintf(val, 64, "%d min / 24h", joyride_cfg.day_night_mins);
             break;
         case ITEM_AIRPLAY:
             snprintf(label, 32, "AirPlay / TV mode");

@@ -1150,7 +1150,9 @@ typedef struct {
     uint32_t player_ped_spr;
     uint32_t player_car_spr;
     int      is_first_person;
-    int      lighting_mode;
+    int      lights_active;
+    float    headlight_gain;
+    float    shadow_scale;
     uint64_t now_ms;
     float    cam_x, cam_y, cam_z;
     float    fwd_x, fwd_y;
@@ -1249,7 +1251,7 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
         float bl = (m && m->half_l > 1.0f) ? m->half_l : (float)h * 0.42f;
         float bcx = wx + rx * (m ? m->off_x : 0.0f) + fx * (m ? m->off_y : 0.0f);
         float bcy = wy + ry * (m ? m->off_x : 0.0f) + fy * (m ? m->off_y : 0.0f);
-        emit_ground_shadow(bcx, bcy, z_up, bw + 1.4f, bl + 1.4f, sin_a, cos_a, 0.46f);
+        emit_ground_shadow(bcx, bcy, z_up, bw + 1.4f, bl + 1.4f, sin_a, cos_a, 0.46f * ctx->shadow_scale);
 
         /* 3dSen dark rubber voxel wheels tucked flush under front/rear wheel wells */
         if (dist2 < 1200.0f * 1200.0f) {
@@ -1279,9 +1281,9 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
             float hw = bw * 0.68f, hh = bl + 0.30f;
             float fz = z_car + 4.5f;
             int has_siren = (MEM16(car_va + 0xEEu) != 0);
-            if (ctx->lighting_mode > JOYRIDE_LIGHT_DAY || has_siren) {
+            if (ctx->lights_active || has_siren) {
                 float r3[3] = { rx, ry, 0.0f }, f3[3] = { fx, fy, 0.0f }, u3[3] = { 0.0f, 0.0f, 1.0f };
-                if (ctx->lighting_mode > JOYRIDE_LIGHT_DAY) {
+                if (ctx->lights_active) {
                     /* Warm front headlights */
                     for (int s = -1; s <= 1; s += 2) {
                         emit_untex_box(&g_blend_vb,
@@ -1297,7 +1299,7 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
                                        pack_rgba(255, 38, 28, 255), JOYRIDE_V3D_EMISSIVE | JOYRIDE_V3D_BLEND, 0.92f);
                     }
                     if (dist2 < 900.0f * 900.0f) {
-                        float hint = (ctx->lighting_mode == JOYRIDE_LIGHT_NIGHT) ? 1.10f : 0.65f;
+                        float hint = 0.92f * ctx->headlight_gain;
                         add_v3d_light(ctx->fs_ubo,
                                       bcx + fx * (hh + 42.0f), bcy + fy * (hh + 42.0f), z_up + 10.0f,
                                       185.0f, 1.0f, 0.93f, 0.72f, hint);
@@ -1343,7 +1345,7 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
         emit_relief_instance(m, wx, wy, z_up, pw_world, ph_world, 3.4f,
                              g_cam_right[0], g_cam_right[1], -ctx->fwd_x, -ctx->fwd_y,
                              page_slot, pal_slot, 0u);
-        emit_ground_shadow(wx, wy, z_up, pw_world * 0.36f, pw_world * 0.28f, 0.0f, 1.0f, 0.38f);
+        emit_ground_shadow(wx, wy, z_up, pw_world * 0.36f, pw_world * 0.28f, 0.0f, 1.0f, 0.38f * ctx->shadow_scale);
         return;
     }
 
@@ -1352,7 +1354,7 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
         /* Solid street crate / box / phone booth base */
         const vox_mesh_t *m = get_voxel_mesh(tex_va, w, h, V3D_MESH_CRATE);
         emit_voxel_instance(m, wx, wy, z_up, sin_a, cos_a, page_slot, pal_slot, 1.0f);
-        emit_ground_shadow(wx, wy, z_up, (float)w * 0.52f, (float)h * 0.52f, sin_a, cos_a, 0.34f);
+        emit_ground_shadow(wx, wy, z_up, (float)w * 0.52f, (float)h * 0.52f, sin_a, cos_a, 0.34f * ctx->shadow_scale);
     } else if (w <= 22 && h <= 22 && z_up >= -4.0f && z_up <= 18.0f) {
         /* Bobbing 3dSen extruded arcade pickup / street hydrant / bollard */
         const vox_mesh_t *m = get_voxel_mesh(tex_va, w, h, V3D_MESH_RELIEF);
@@ -1362,7 +1364,7 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
         float sfx = -sry, sfy = srx;
         emit_relief_instance(m, wx, wy, z_up + bob, (float)w * 1.15f, (float)h * 1.15f, 3.0f,
                              srx, sry, sfx, sfy, page_slot, pal_slot, 0u);
-        emit_ground_shadow(wx, wy, z_up, (float)w * 0.36f, (float)w * 0.36f, 0.0f, 1.0f, 0.30f);
+        emit_ground_shadow(wx, wy, z_up, (float)w * 0.36f, (float)w * 0.36f, 0.0f, 1.0f, 0.30f * ctx->shadow_scale);
     } else {
         /* Explosions, fire plumes, smoke, rockets, large effects -> glowing upright billboard */
         float sz_w = clampf((float)w * 1.25f, 10.0f, 72.0f);
@@ -1370,8 +1372,8 @@ static void emit_one_sprite(const spr_ctx_t *ctx, uint32_t spr_va,
         emit_upright_billboard(&g_blend_vb, wx, wy, z_up, sz_w, sz_h, tex_va, w, h,
                                page_slot, pal_slot,
                                JOYRIDE_V3D_KEYED | JOYRIDE_V3D_EMISSIVE | JOYRIDE_V3D_BLEND, 1.05f, 0.92f);
-        if (w >= 20 && ctx->lighting_mode > JOYRIDE_LIGHT_DAY && dist2 < 1100.0f * 1100.0f) {
-            add_v3d_light(ctx->fs_ubo, wx, wy, z_up + sz_h * 0.45f, 200.0f, 1.0f, 0.52f, 0.14f, 1.25f);
+        if (w >= 20 && ctx->lights_active && dist2 < 1100.0f * 1100.0f) {
+            add_v3d_light(ctx->fs_ubo, wx, wy, z_up + sz_h * 0.45f, 200.0f, 1.0f, 0.52f, 0.14f, 1.15f * ctx->headlight_gain);
         }
     }
 }
@@ -1647,22 +1649,13 @@ int joyride_view3d_build(int sw, int sh,
     g_mvp_valid = 1;
     memcpy(mvp_col_major, g_mvp, sizeof g_mvp);
 
-    /* 4. Atmospheric Sky & Fog Uniforms (Day / Dusk / Night) */
+    /* 4. Atmospheric Sky & Fog Uniforms (Day / Dusk / Night / Auto Dynamic Cycle) */
     memset(fs_ubo, 0, sizeof *fs_ubo);
-    int lmode = joyride_cfg.lighting;
-    if (lmode == JOYRIDE_LIGHT_NIGHT) {
-        fs_ubo->sky_top[0] = 0.03f; fs_ubo->sky_top[1] = 0.05f; fs_ubo->sky_top[2] = 0.14f; fs_ubo->sky_top[3] = 2.0f;
-        fs_ubo->sky_hor[0] = 0.10f; fs_ubo->sky_hor[1] = 0.13f; fs_ubo->sky_hor[2] = 0.25f; fs_ubo->sky_hor[3] = (float)now_ms * 0.001f;
-        fs_ubo->cam_pos[3] = 0.42f;
-    } else if (lmode == JOYRIDE_LIGHT_DUSK) {
-        fs_ubo->sky_top[0] = 0.22f; fs_ubo->sky_top[1] = 0.19f; fs_ubo->sky_top[2] = 0.42f; fs_ubo->sky_top[3] = 1.0f;
-        fs_ubo->sky_hor[0] = 0.86f; fs_ubo->sky_hor[1] = 0.46f; fs_ubo->sky_hor[2] = 0.34f; fs_ubo->sky_hor[3] = (float)now_ms * 0.001f;
-        fs_ubo->cam_pos[3] = 0.72f;
-    } else {
-        fs_ubo->sky_top[0] = 0.24f; fs_ubo->sky_top[1] = 0.56f; fs_ubo->sky_top[2] = 0.90f; fs_ubo->sky_top[3] = 0.0f;
-        fs_ubo->sky_hor[0] = 0.68f; fs_ubo->sky_hor[1] = 0.82f; fs_ubo->sky_hor[2] = 0.95f; fs_ubo->sky_hor[3] = (float)now_ms * 0.001f;
-        fs_ubo->cam_pos[3] = 1.00f;
-    }
+    joyride_lighting_state_t ls;
+    joyride_lighting_eval(&ls);
+    fs_ubo->sky_top[0] = ls.sky_top[0]; fs_ubo->sky_top[1] = ls.sky_top[1]; fs_ubo->sky_top[2] = ls.sky_top[2]; fs_ubo->sky_top[3] = ls.phase_w;
+    fs_ubo->sky_hor[0] = ls.sky_hor[0]; fs_ubo->sky_hor[1] = ls.sky_hor[1]; fs_ubo->sky_hor[2] = ls.sky_hor[2]; fs_ubo->sky_hor[3] = (float)now_ms * 0.001f;
+    fs_ubo->cam_pos[3] = ls.v3d_amb_scale;
     fs_ubo->fog_prm[0] = 1450.0f;
     fs_ubo->fog_prm[1] = 2850.0f;
     fs_ubo->fog_prm[2] = joyride_texfilter ? (float)joyride_cfg.filter : 0.0f;
@@ -1671,9 +1664,9 @@ int joyride_view3d_build(int sw, int sh,
     fs_ubo->cam_pos[1] = g_cam_pos[1];
     fs_ubo->cam_pos[2] = g_cam_pos[2];
 
-    if (lmode > JOYRIDE_LIGHT_DAY) {
+    if (ls.lights_active) {
         add_v3d_light(fs_ubo, px, py, pz_up + 22.0f, 195.0f, 1.0f, 0.90f, 0.72f,
-                      lmode == JOYRIDE_LIGHT_NIGHT ? 0.62f : 0.42f);
+                      0.52f * ls.headlight_gain);
     }
 
     /* 5. Gather Frustum-Culled 8x8 City Chunks */
@@ -1737,9 +1730,7 @@ int joyride_view3d_build(int sw, int sh,
 
     /* 6. Horizon Ocean Plane beneath coastlines at z_up = -64.4f */
     {
-        uint32_t water_col = (lmode == JOYRIDE_LIGHT_NIGHT) ? pack_rgba(14, 28, 52, 255)
-                           : (lmode == JOYRIDE_LIGHT_DUSK)  ? pack_rgba(44, 58, 92, 255)
-                                                            : pack_rgba(32, 92, 148, 255);
+        uint32_t water_col = pack_rgba(ls.water_rgb[0], ls.water_rgb[1], ls.water_rgb[2], 255);
         float hr = V3D_ZFAR * 0.96f;
         float wz = -64.4f;
         joyride_v3d_vert_t wq[4] = {
@@ -1756,7 +1747,9 @@ int joyride_view3d_build(int sw, int sh,
         .player_ped_spr = player_ped_spr,
         .player_car_spr = player_car_spr,
         .is_first_person = is_first,
-        .lighting_mode = lmode,
+        .lights_active = ls.lights_active,
+        .headlight_gain = ls.headlight_gain,
+        .shadow_scale = ls.shadow_scale,
         .now_ms = now_ms,
         .cam_x = g_cam_pos[0], .cam_y = g_cam_pos[1], .cam_z = g_cam_pos[2],
         .fwd_x = fx, .fwd_y = fy,

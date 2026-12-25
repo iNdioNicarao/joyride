@@ -523,11 +523,13 @@ static void car_alarm_step_gta1(uint64_t now) {
 /* ---- per-step guidance polling (briefings + speed auto-zoom) ------------- */
 
 static void retry_poll_hold(uint64_t now);
+static void day_night_tick(uint64_t now);
 void joyride_guidance_step(void) {
     static uint64_t last_ms;
     uint64_t now = SDL_GetTicks();
     if (now - last_ms < 30u) return;        /* throttle to ~30 Hz whether called by pad or presenter */
     last_ms = now;
+    day_night_tick(now);
 
     if (joyride_game == 2) {
         g_tinfo.active = 0;
@@ -1246,26 +1248,156 @@ static void push_light_cand(light_cand_t *cands, int *nc, int max_c, float prio,
     c->L.dir_cone[3] = cos_inner;
 }
 
+/* ---- Task 5: Automatic Day-Night Cycle Evaluator ------------------------- */
+
+#define JOYRIDE_DAY_NIGHT_CYCLE_SEC 1200.0f /* default 20 real-time minutes per 24h loop */
+
+static float    g_tod = 0.36f;              /* 0.0=midnight, 0.25=dawn, 0.50=noon, 0.75=dusk */
+static uint64_t g_tod_last_ms = 0;
+
+static float dn_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float dn_lerp(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+static void day_night_tick(uint64_t now) {
+    if (joyride_cfg.lighting != JOYRIDE_LIGHT_AUTO || joyride_overlay_open() ||
+        joyride_movie_playing() || (joyride_game == 1 && MEM8(0x502F34u) == 0u)) {
+        g_tod_last_ms = now;
+        return;
+    }
+    if (g_tod_last_ms == 0u) {
+        g_tod_last_ms = now;
+        return;
+    }
+    uint64_t dms = (now >= g_tod_last_ms) ? (now - g_tod_last_ms) : 0u;
+    g_tod_last_ms = now;
+    if (dms > 500u) dms = 33u; /* returning from pause menu: do not skip time */
+    float cycle_sec = (joyride_cfg.day_night_mins >= 1 && joyride_cfg.day_night_mins <= 120)
+                        ? ((float)joyride_cfg.day_night_mins * 60.0f)
+                        : JOYRIDE_DAY_NIGHT_CYCLE_SEC;
+    g_tod = fmodf(g_tod + ((float)dms * 0.001f) / cycle_sec, 1.0f);
+    if (g_tod < 0.0f) g_tod += 1.0f;
+}
+
+float joyride_lighting_tod(void) {
+    return g_tod;
+}
+
+typedef struct {
+    float phase_w;
+    float amb[3];
+    float emissive_keep;
+    float headlight_gain;
+    float shadow_scale;
+    float sky_top[3];
+    float sky_hor[3];
+    float v3d_amb_scale;
+    float water[3];
+} dn_keyframe_t;
+
+static void dn_lerp_kf(const dn_keyframe_t *a, const dn_keyframe_t *b, float t, joyride_lighting_state_t *out) {
+    out->phase_w        = dn_lerp(a->phase_w, b->phase_w, t);
+    out->emissive_keep  = dn_lerp(a->emissive_keep, b->emissive_keep, t);
+    out->headlight_gain = dn_lerp(a->headlight_gain, b->headlight_gain, t);
+    out->shadow_scale   = dn_lerp(a->shadow_scale, b->shadow_scale, t);
+    out->v3d_amb_scale  = dn_lerp(a->v3d_amb_scale, b->v3d_amb_scale, t);
+    for (int i = 0; i < 3; i++) {
+        out->amb[i]       = dn_lerp(a->amb[i], b->amb[i], t);
+        out->sky_top[i]   = dn_lerp(a->sky_top[i], b->sky_top[i], t);
+        out->sky_hor[i]   = dn_lerp(a->sky_hor[i], b->sky_hor[i], t);
+        float wv          = dn_lerp(a->water[i], b->water[i], t);
+        out->water_rgb[i] = (uint8_t)(wv < 0.0f ? 0 : wv > 255.0f ? 255 : (int)lrintf(wv));
+    }
+}
+
+void joyride_lighting_eval(joyride_lighting_state_t *out) {
+    if (!out) return;
+    /* Exact static preset anchors (Day, Dusk, Night) plus a warm-rosy Dawn anchor */
+    static const dn_keyframe_t k_day = {
+        0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f, 0.00f, 1.00f,
+        { 0.24f, 0.56f, 0.90f }, { 0.68f, 0.82f, 0.95f }, 1.00f, { 32.0f, 92.0f, 148.0f }
+    };
+    static const dn_keyframe_t k_dawn = {
+        0.95f, { 0.68f, 0.58f, 0.72f }, 0.65f, 0.70f, 0.72f,
+        { 0.26f, 0.28f, 0.52f }, { 0.90f, 0.58f, 0.44f }, 0.78f, { 48.0f, 68.0f, 108.0f }
+    };
+    static const dn_keyframe_t k_dusk = {
+        1.00f, { 0.58f, 0.50f, 0.66f }, 0.72f, 0.85f, 0.65f,
+        { 0.22f, 0.19f, 0.42f }, { 0.86f, 0.46f, 0.34f }, 0.72f, { 44.0f, 58.0f, 92.0f }
+    };
+    static const dn_keyframe_t k_night = {
+        2.00f, { 0.32f, 0.37f, 0.54f }, 0.88f, 1.15f, 0.35f,
+        { 0.03f, 0.05f, 0.14f }, { 0.10f, 0.13f, 0.25f }, 0.42f, { 14.0f, 28.0f, 52.0f }
+    };
+
+    memset(out, 0, sizeof *out);
+    int mode = joyride_cfg.lighting;
+    if (mode == JOYRIDE_LIGHT_DAY) {
+        out->tod = 0.50f;
+        dn_lerp_kf(&k_day, &k_day, 0.0f, out);
+    } else if (mode == JOYRIDE_LIGHT_DUSK) {
+        out->tod = 0.78f;
+        dn_lerp_kf(&k_dusk, &k_dusk, 0.0f, out);
+    } else if (mode == JOYRIDE_LIGHT_NIGHT) {
+        out->tod = 0.00f;
+        dn_lerp_kf(&k_night, &k_night, 0.0f, out);
+    } else {
+        float t = g_tod;
+        out->tod = t;
+        if (t < 0.18f || t >= 0.87f) {
+            dn_lerp_kf(&k_night, &k_night, 0.0f, out);
+        } else if (t < 0.26f) {
+            dn_lerp_kf(&k_night, &k_dawn, dn_smoothstep(0.18f, 0.26f, t), out);
+        } else if (t < 0.35f) {
+            dn_lerp_kf(&k_dawn, &k_day, dn_smoothstep(0.26f, 0.35f, t), out);
+        } else if (t < 0.68f) {
+            dn_lerp_kf(&k_day, &k_day, 0.0f, out);
+        } else if (t < 0.78f) {
+            dn_lerp_kf(&k_day, &k_dusk, dn_smoothstep(0.68f, 0.78f, t), out);
+        } else {
+            dn_lerp_kf(&k_dusk, &k_night, dn_smoothstep(0.78f, 0.87f, t), out);
+        }
+        /* Switch headlights & night emissives cleanly across dawn/dusk threshold */
+        float h_gate = dn_smoothstep(0.28f, 0.68f, out->phase_w);
+        out->headlight_gain *= h_gate;
+    }
+    out->lights_active = (out->headlight_gain > 0.02f);
+    out->pass_active   = (out->phase_w > 0.01f || out->lights_active);
+}
+
 int joyride_collect_world_lights(int w, int h, joyride_light_ubo_t *ubo) {
     if (!ubo || joyride_game != 1 || joyride_cfg.lighting <= JOYRIDE_LIGHT_DAY ||
         MEM8(0x502F34u) == 0u || joyride_movie_playing() || w <= 0 || h <= 0)
         return 0;
 
+    joyride_lighting_state_t ls;
+    joyride_lighting_eval(&ls);
+    if (!ls.pass_active) return 0;
+
     memset(ubo, 0, sizeof *ubo);
-    int mode = joyride_cfg.lighting;
     float aspect = (float)w / (float)h;
     uint64_t now = SDL_GetTicks();
     float now_s = (float)now * 0.001f;
 
-    if (mode == JOYRIDE_LIGHT_DUSK) {
-        ubo->ambient[0] = 0.58f; ubo->ambient[1] = 0.50f; ubo->ambient[2] = 0.66f; ubo->ambient[3] = 1.0f;
-        ubo->meta[1] = 0.72f;
-    } else {
-        ubo->ambient[0] = 0.32f; ubo->ambient[1] = 0.37f; ubo->ambient[2] = 0.54f; ubo->ambient[3] = 2.0f;
-        ubo->meta[1] = 0.88f;
-    }
+    ubo->ambient[0] = ls.amb[0];
+    ubo->ambient[1] = ls.amb[1];
+    ubo->ambient[2] = ls.amb[2];
+    ubo->ambient[3] = ls.phase_w;
+    ubo->meta[1] = ls.emissive_keep;
     ubo->meta[2] = aspect;
     ubo->meta[3] = now_s;
+
+    if (!ls.lights_active) {
+        ubo->meta[0] = 0.0f;
+        return 1;
+    }
 
     float dv[8];
     float block_px = 64.0f;
@@ -1282,7 +1414,7 @@ int joyride_collect_world_lights(int w, int h, joyride_light_ubo_t *ubo) {
     uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
     uint32_t wanted = gta1_wanted_heads(rec);
     int strobe = (int)((now / 110u) & 1u);
-    float night_boost = (mode == JOYRIDE_LIGHT_NIGHT) ? 1.15f : 0.85f;
+    float night_boost = ls.headlight_gain;
     float cx_scr = (float)w * 0.5f, cy_scr = (float)h * 0.5f;
 
     /* 1. Player on-foot soft streetlamp visibility halo */

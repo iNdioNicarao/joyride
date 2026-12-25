@@ -289,6 +289,22 @@ typedef struct {
     float meta[4];      /* n_lights, emissive_keep, aspect, time_s */
     joyride_gpu_light_t lights[JOYRIDE_MAX_LIGHTS];
 } joyride_light_ubo_t;
+typedef struct {
+    float tod;              /* normalized 0.0..1.0 time of day (0.0=midnight, 0.25=dawn, 0.5=noon, 0.75=dusk) */
+    float phase_w;          /* continuous lighting phase: 0.0=day, 1.0=dusk/dawn, 2.0=night */
+    float amb[3];           /* 2D world ambient RGB multiplier */
+    float emissive_keep;    /* self-emissive preservation strength (0..1) */
+    float headlight_gain;   /* vehicle headlights & night emissive gain (0.0 in midday -> 1.15 at night) */
+    float shadow_scale;     /* shadow intensity scalar across day/dusk/night */
+    float sky_top[3];       /* 3dSen sky zenith RGB */
+    float sky_hor[3];       /* 3dSen sky horizon / fog RGB */
+    float v3d_amb_scale;    /* 3dSen ambient brightness scalar */
+    uint8_t water_rgb[3];   /* 3dSen ocean plane RGB */
+    int   lights_active;    /* 1 when headlights & night emissives are turned on */
+    int   pass_active;      /* 1 when the 2D lighting shader pass should run */
+} joyride_lighting_state_t;
+void joyride_lighting_eval(joyride_lighting_state_t *out);
+float joyride_lighting_tod(void);
 int  joyride_collect_world_lights(int w, int h, joyride_light_ubo_t *ubo);
 float joyride_aim_assist_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float stick_angle_rad);
 float joyride_lockon_gta1(uint32_t player_ped_id, int32_t px, int32_t py, float base_angle_rad, int snap_hold);
@@ -350,7 +366,8 @@ enum {
     JOYRIDE_LIGHT_DAY = 0,
     JOYRIDE_LIGHT_DUSK = 1,
     JOYRIDE_LIGHT_NIGHT = 2,
-    JOYRIDE_LIGHT_COUNT = 3
+    JOYRIDE_LIGHT_AUTO = 3,
+    JOYRIDE_LIGHT_COUNT = 4
 };
 enum {
     JOYRIDE_VIEW_CLASSIC = 0,
@@ -389,7 +406,8 @@ typedef struct {
     int fps;                /* GTA2: frames a second, 30 (the game's steps) or more between them */
     int crt;                /* CRT / Scanlines post-process (0 off, 1 scanlines, 2 trinitron, 3 arcade) */
     int voodoo;             /* 3dfx Voodoo 1 16-bit RGB565 Bayer dither + RAMDAC stage (stackable with CRT) */
-    int lighting;           /* GTA 2-style dynamic Metal lighting (0 daylight, 1 dusk, 2 night) */
+    int lighting;           /* GTA 2-style dynamic Metal lighting (0 day, 1 dusk, 2 night, 3 auto cycle) */
+    int day_night_mins;     /* real-time minutes per full 24h loop in Auto lighting mode (default 20) */
     int airplay;            /* AirPlay / wireless TV mode: 1080p cap, 4:2:0-safe CRT, 60Hz VSync & +0.5-step low-lag lead */
     int rumble;             /* DualShock 4 haptic rumble + reactive lightbar LED */
     uint32_t gta1_cheats;   /* GTA1 / London: live cheats bitmask (debug.c) */
