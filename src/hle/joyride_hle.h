@@ -122,6 +122,7 @@ const char *joyride_radio_name(int track);
 const char *joyride_radio_custom_track_title(void);
 int  joyride_radio_select(int track);
 void joyride_radio_poll(void);
+void joyride_sfx_takedown(int star_dropped);    /* arcade cop-takedown audio cue (mss.c) */
 void joyride_game_hold(int on);                 /* the game's sound, timers and clock held (the pause) */
 
 /* the city map (src/platform/map.c) */

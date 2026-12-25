@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +104,42 @@ static SDL_AudioStream *g_sdl_out;
 static uint32_t g_driver;           /* the one HDIGDRIVER */
 static int g_master = 127;
 static uint64_t g_t0_ms;
+
+/* Host-synthesized short arcade chime for police cruiser / officer takedowns */
+static int g_td_sfx_rem;
+static int g_td_sfx_tot;
+static int g_td_sfx_star;
+
+void joyride_sfx_takedown(int star_dropped) {
+    pthread_mutex_lock(&g_mix);
+    g_td_sfx_star = star_dropped ? 1 : 0;
+    g_td_sfx_tot = star_dropped ? (OUT_RATE * 28 / 100) : (OUT_RATE * 19 / 100);
+    g_td_sfx_rem = g_td_sfx_tot;
+    pthread_mutex_unlock(&g_mix);
+}
+
+static void mix_takedown_sfx(int32_t *acc, int frames) {
+    if (g_td_sfx_rem <= 0 || g_td_sfx_tot <= 0) return;
+    int n = frames < g_td_sfx_rem ? frames : g_td_sfx_rem;
+    int start = g_td_sfx_tot - g_td_sfx_rem;
+    float vol = (float)(g_master > 0 ? g_master : 96) / 127.0f * 7200.0f;
+    for (int i = 0; i < n; i++) {
+        int pos = start + i;
+        float t = (float)pos / (float)OUT_RATE;
+        float frac = (float)pos / (float)g_td_sfx_tot;
+        float env = (frac < 0.06f ? (frac / 0.06f) : (1.0f - (frac - 0.06f) / 0.94f));
+        if (env < 0.0f) env = 0.0f;
+        /* Crisp two-stage arcade confirm chirp + punchy sub-bass thump */
+        float f1 = (frac < 0.42f) ? 520.0f : (g_td_sfx_star ? 880.0f : 700.0f);
+        float f2 = (frac < 0.42f) ? 260.0f : (g_td_sfx_star ? 1320.0f : 1050.0f);
+        float thump = (t < 0.055f) ? sinf(6.2831853f * (145.0f - t * 1400.0f) * t) * (1.0f - t / 0.055f) * 0.7f : 0.0f;
+        float tone = (sinf(6.2831853f * f1 * t) * 0.65f + sinf(6.2831853f * f2 * t) * 0.35f) * env;
+        int32_t s = (int32_t)((tone + thump) * vol);
+        acc[2 * i]     += s;
+        acc[2 * i + 1] += s;
+    }
+    g_td_sfx_rem -= n;
+}
 
 static uint32_t new_handle(uint32_t size) { return hle_va(hle_alloc(size)); }
 
@@ -439,6 +476,7 @@ static void mix_out(Uint8 *stream, int len) {
             if (g_voice[i].handle && g_voice[i].status == SMP_PLAYING) mix_voice(&g_voice[i], acc, n);
         for (int i = 0; i < MAX_STREAMS; i++)
             if (g_stream[i].handle && g_stream[i].status == SMP_PLAYING) mix_stream(&g_stream[i], acc, n);
+        mix_takedown_sfx(acc, n);
         {   /* JOYRIDE_AUDIO_LOG: once a second, what is sounding */
             static int on = -1;
             static uint64_t last;

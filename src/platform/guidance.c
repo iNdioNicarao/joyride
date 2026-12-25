@@ -164,21 +164,42 @@ float joyride_guidance_pulse_boost(void) {
 
 /* ---- Burnout-style police cruiser takedowns & off-screen threat cues ----- */
 
+/* Tunable police takedown balance constants */
+#define TAKEDOWN_RAM_DAMAGE_MULT_MIN 2.5f   /* minimum player-vs-cop collision damage multiplier */
+#define TAKEDOWN_RAM_DAMAGE_MULT_MAX 3.5f   /* peak multiplier at high relative impact speed */
+#define TAKEDOWN_WRECK_DMG_THRESHOLD 55     /* ~55% hull damage smoking/immobilized wreck threshold */
+#define TAKEDOWN_PINNED_STALL_MS     1500u  /* >1.5s pinned/stalled after heavy impact triggers takedown */
+
 #define TD_NCARS 400
+#define TD_NPEDS 512
 typedef struct {
     uint8_t was_cop;
     uint8_t was_alive;
     uint8_t counted;
+    uint8_t player_engaged;
     int16_t prev_dmg;
     float prev_x, prev_y;
     uint64_t near_until_ms;
+    uint64_t ram_cd_ms;
+    uint64_t heavy_hit_ms;
+    uint32_t pinned_ms;
 } cop_track_t;
 
+typedef struct {
+    uint8_t isPursuitOfficer;
+    uint8_t was_alive;
+    uint16_t cruiser_id;
+} pursuit_officer_t;
+
 static cop_track_t g_cops[TD_NCARS];
+static pursuit_officer_t g_pursuit_officers[TD_NPEDS];
 static int g_td_pips;
 static uint64_t g_td_fired_ms;
+static uint64_t g_td_prev_step_ms;
 static uint8_t g_td_prev_ammo[4];
+static uint8_t g_td_prev_fb;
 static int g_td_ammo_init;
+static float g_td_prev_pspd;
 static char g_td_banner[80];
 static uint64_t g_td_banner_until_ms;
 
@@ -189,29 +210,74 @@ static uint32_t gta1_wanted_heads(uint32_t rec) {
     return h;
 }
 
+static void award_cop_takedown(uint64_t now, uint32_t rec, uint32_t *heads_io, int from_officer) {
+    uint32_t heads = *heads_io;
+    g_td_pips++;
+    int need = heads >= 3u ? 2 : 1;
+    if (g_td_pips >= need) {
+        g_td_pips = 0;
+        uint32_t nh = heads > 0u ? heads - 1u : 0u;
+        static const uint16_t k_head_pts[5] = { 0u, 110u, 320u, 620u, 1220u };
+        MEM32(rec + 0x13Cu) = nh;
+        MEM16(rec + 0x138u) = nh < 5u ? k_head_pts[nh] : 1220u;
+        *heads_io = nh;
+        uint32_t pi = MEM32(0x74F83Cu) & 3u;
+        uint32_t sc_args[5] = { pi, 2500u, 0u, 0u, 0u };
+        hle_call_guest(0x461F20u, 5, sc_args);
+        uint32_t mult = MEM16(rec + 0xE0u) ? (uint32_t)MEM16(rec + 0xE0u) : 1u;
+        joyride_sfx_takedown(1);
+        if (joyride_cfg.rumble) joyride_pad_rumble(58000, 48000, 240);
+        snprintf(g_td_banner, sizeof g_td_banner, "%s -1 HEAD  +$%u",
+                 from_officer ? "OFFICER TAKEDOWN!" : "COP TAKEDOWN!", 2500u * mult);
+        g_td_banner_until_ms = now + 2600u;
+        joyride_toast("COP TAKEDOWN! -1 Wanted Head (+$%u)", 2500u * mult);
+    } else {
+        int rem = need - g_td_pips;
+        joyride_sfx_takedown(0);
+        if (joyride_cfg.rumble) joyride_pad_rumble(44000, 36000, 160);
+        snprintf(g_td_banner, sizeof g_td_banner, "%s (%d LEFT FOR -1 HEAD)",
+                 from_officer ? "OFFICER TAKEDOWN!" : "COP TAKEDOWN!", rem);
+        g_td_banner_until_ms = now + 2200u;
+        joyride_toast("COP TAKEDOWN! %d more to drop a Wanted Head", rem);
+    }
+}
+
 static void takedown_step_gta1(uint64_t now) {
     if (joyride_game != 1 || joyride_net_driveby() >= 0) {
         g_td_pips = 0;
+        g_td_prev_step_ms = now;
         return;
     }
+    uint32_t dt_ms = (g_td_prev_step_ms && now > g_td_prev_step_ms) ? (uint32_t)(now - g_td_prev_step_ms) : 33u;
+    if (dt_ms > 120u) dt_ms = 33u;
+    g_td_prev_step_ms = now;
+
     uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
     int on_foot = MEM32(rec + 0xA4u) == 2u;
     uint32_t pid = MEM32(rec + 0xA8u) & 0xFFFFu;
-    float px = 0.0f, py = 0.0f;
+    float px = 0.0f, py = 0.0f, pvx = 0.0f, pvy = 0.0f, pspd = 0.0f;
     if (on_foot) {
         uint32_t ped = 0x7284E0u + pid * 256u;
         px = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
         py = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
-    } else {
+        g_td_prev_pspd = 0.0f;
+    } else if (pid < TD_NCARS) {
         uint32_t car = 0x4BE248u + pid * 688u;
         px = (float)(int32_t)MEM32(car + 0x48u) / 65536.0f;
         py = (float)(int32_t)MEM32(car + 0x5Cu) / 65536.0f;
+        pvx = *(float *)hle_ptr(car + 0x19Cu);
+        pvy = *(float *)hle_ptr(car + 0x1A0u);
+        pspd = hypotf(pvx, pvy);
+        if (pspd > 60.0f || !(pspd == pspd)) { pvx = pvy = 0.0f; pspd = fabsf((float)(int16_t)MEM16(car + 0x10u)); }
     }
     for (int w = 0; w < 4; w++) {
         uint8_t a = MEM8(rec + 0x140u + (uint32_t)w);
         if (g_td_ammo_init && a < g_td_prev_ammo[w]) g_td_fired_ms = now;
         g_td_prev_ammo[w] = a;
     }
+    uint8_t fb_a = joyride_gta1_firebomb_ammo(-1);
+    if (g_td_ammo_init && fb_a < g_td_prev_fb) g_td_fired_ms = now;
+    g_td_prev_fb = fb_a;
     g_td_ammo_init = 1;
 
     uint32_t heads = gta1_wanted_heads(rec);
@@ -226,49 +292,110 @@ static void takedown_step_gta1(uint64_t now) {
         int16_t dmg = (int16_t)MEM16(c + 0xFCu);
         float cx = (float)(int32_t)MEM32(c + 0x48u) / 65536.0f;
         float cy = (float)(int32_t)MEM32(c + 0x5Cu) / 65536.0f;
+        float cvx = *(float *)hle_ptr(c + 0x19Cu);
+        float cvy = *(float *)hle_ptr(c + 0x1A0u);
+        float cspd = hypotf(cvx, cvy);
+        if (cspd > 60.0f || !(cspd == cspd)) { cvx = cvy = 0.0f; cspd = fabsf((float)(int16_t)MEM16(c + 0x10u)); }
         float dist = hypotf(cx - px, cy - py);
 
         if (!is_cop) {
-            t->was_cop = 0;
-            t->counted = 0;
-            t->was_alive = 0;
+            if (t->was_cop) {
+                for (uint32_t p = 0; p < 240u; p++)
+                    if (g_pursuit_officers[p].isPursuitOfficer && g_pursuit_officers[p].cruiser_id == (uint16_t)i)
+                        g_pursuit_officers[p].isPursuitOfficer = 0;
+            }
+            memset(t, 0, sizeof *t);
             continue;
         }
-        if (!t->was_cop || hypotf(cx - t->prev_x, cy - t->prev_y) > 256.0f || (dmg < 15 && t->prev_dmg >= 60)) {
-            t->counted = 0;
+        int recycled = (!t->was_cop || hypotf(cx - t->prev_x, cy - t->prev_y) > 256.0f || (dmg < 15 && t->prev_dmg >= 50));
+        if (recycled) {
+            for (uint32_t p = 0; p < 240u; p++)
+                if (g_pursuit_officers[p].isPursuitOfficer && g_pursuit_officers[p].cruiser_id == (uint16_t)i)
+                    g_pursuit_officers[p].isPursuitOfficer = 0;
+            memset(t, 0, sizeof *t);
             t->was_alive = (uint8_t)alive;
             t->prev_dmg = dmg;
-            t->near_until_ms = 0;
+            t->prev_x = cx;
+            t->prev_y = cy;
         }
-        if (dist < 420.0f || (now < g_td_fired_ms + 3000u && dist < 680.0f)) {
-            t->near_until_ms = now + 4500u;
+        if (dist < 440.0f || (now < g_td_fired_ms + 3200u && dist < 680.0f)) {
+            t->near_until_ms = now + 5000u;
         }
-        if (heads > 0u && joyride_cfg.takedowns && t->was_cop && !t->counted && now <= t->near_until_ms) {
-            int wrecked = (t->was_alive && !alive);
-            int heavy_ram = alive && dmg >= 75 && ((dmg - t->prev_dmg) >= 28 || (!on_foot && dist < 145.0f && (dmg - t->prev_dmg) >= 14));
-            if (wrecked || heavy_ram) {
-                t->counted = 1;
-                g_td_pips++;
-                int need = heads >= 3u ? 2 : 1;
-                if (g_td_pips >= need) {
-                    g_td_pips = 0;
-                    uint32_t nh = heads > 0u ? heads - 1u : 0u;
-                    static const uint16_t k_head_pts[5] = { 0u, 110u, 320u, 620u, 1220u };
-                    MEM32(rec + 0x13Cu) = nh;
-                    MEM16(rec + 0x138u) = nh < 5u ? k_head_pts[nh] : 1220u;
-                    heads = nh;
-                    uint32_t pi = MEM32(0x74F83Cu) & 3u;
-                    uint32_t sc_args[5] = { pi, 2500u, 0u, 0u, 0u };
-                    hle_call_guest(0x461F20u, 5, sc_args);
-                    uint32_t mult = MEM16(rec + 0xE0u) ? (uint32_t)MEM16(rec + 0xE0u) : 1u;
-                    joyride_pad_rumble(58000, 48000, 240);
-                    snprintf(g_td_banner, sizeof g_td_banner, "COP TAKEDOWN! -1 HEAD  +$%u", 2500u * mult);
-                    g_td_banner_until_ms = now + 2600u;
-                } else {
-                    joyride_pad_rumble(44000, 36000, 160);
-                    snprintf(g_td_banner, sizeof g_td_banner, "CRUISER DISABLED! (%d/%d)", g_td_pips, need);
-                    g_td_banner_until_ms = now + 2000u;
+
+        /* Tag officers seated inside this active pursuit cruiser */
+        if (heads > 0u && joyride_cfg.takedowns && !t->counted) {
+            int16_t drv = (int16_t)MEM16(c + 2u);
+            if (drv >= 0 && drv < TD_NPEDS) {
+                g_pursuit_officers[drv].isPursuitOfficer = 1;
+                g_pursuit_officers[drv].cruiser_id = (uint16_t)i;
+                g_pursuit_officers[drv].was_alive = 1;
+            }
+        }
+
+        /* Pursuit ramming damage multiplier (2.5x..3.5x scaled by relative impact speed) */
+        if (heads > 0u && joyride_cfg.takedowns && !on_foot && alive && t->was_cop && dist < 115.0f) {
+            float rel_spd = hypotf(pvx - cvx, pvy - cvy);
+            float p_drop = g_td_prev_pspd - pspd;
+            if (p_drop > rel_spd) rel_spd = p_drop;
+            float rel_t = (rel_spd - 5.0f) / 20.0f;
+            if (rel_t < 0.0f) rel_t = 0.0f;
+            if (rel_t > 1.0f) rel_t = 1.0f;
+            float mult = TAKEDOWN_RAM_DAMAGE_MULT_MIN +
+                         (TAKEDOWN_RAM_DAMAGE_MULT_MAX - TAKEDOWN_RAM_DAMAGE_MULT_MIN) * rel_t;
+            int16_t raw_delta = dmg - t->prev_dmg;
+            if (raw_delta > 0 && raw_delta < 45) {
+                int16_t bonus = (int16_t)lrintf((float)raw_delta * (mult - 1.0f));
+                int16_t ndmg = (int16_t)(dmg + bonus);
+                if (ndmg > 99) ndmg = 99;
+                if (ndmg > dmg) {
+                    MEM16(c + 0xFCu) = (uint16_t)ndmg;
+                    dmg = ndmg;
                 }
+                t->player_engaged = 1;
+                t->heavy_hit_ms = now;
+                t->ram_cd_ms = now + 220u;
+            } else if (dist < 76.0f && now >= t->ram_cd_ms &&
+                       (rel_spd >= 9.0f || p_drop >= 3.0f)) {
+                /* Direct heavy ram even when GTA 1 quantized integer impact delta to 0 */
+                int16_t synth = (int16_t)lrintf((6.0f + 4.0f * rel_t) * mult);
+                if (synth < 14) synth = 14;
+                if (synth > 34) synth = 34;
+                int16_t ndmg = (int16_t)(dmg + synth);
+                if (ndmg > 99) ndmg = 99;
+                MEM16(c + 0xFCu) = (uint16_t)ndmg;
+                dmg = ndmg;
+                t->player_engaged = 1;
+                t->heavy_hit_ms = now;
+                t->ram_cd_ms = now + 280u;
+            }
+        }
+
+        /* Track pinned / stalled state after a heavy player ram */
+        if (t->heavy_hit_ms > 0u && now - t->heavy_hit_ms <= 5500u && dist < 240.0f && alive) {
+            float moved = hypotf(cx - t->prev_x, cy - t->prev_y);
+            if (cspd <= 1.6f && moved <= 2.2f) t->pinned_ms += dt_ms;
+            else t->pinned_ms = 0u;
+        } else {
+            t->pinned_ms = 0u;
+        }
+
+        /* Trigger Takedown at full wreck, smoking/immobilized threshold (~55%), or pinned >1.5s */
+        if (heads > 0u && joyride_cfg.takedowns && t->was_cop && !t->counted && now <= t->near_until_ms) {
+            int exploded = (t->was_alive && !alive);
+            int smoking_wreck = alive && dmg >= TAKEDOWN_WRECK_DMG_THRESHOLD &&
+                                (t->player_engaged || now < g_td_fired_ms + 3200u);
+            int pinned_out = alive && t->pinned_ms >= TAKEDOWN_PINNED_STALL_MS &&
+                             (dmg >= 30 || t->player_engaged);
+            if (exploded || smoking_wreck || pinned_out) {
+                t->counted = 1;
+                if (alive) {
+                    /* Immobilize/smoke the disabled cruiser so it visibly drops out of pursuit */
+                    if (dmg < 65) MEM16(c + 0xFCu) = 65u;
+                    MEM16(c + 0x10u) = 0u;
+                    *(float *)hle_ptr(c + 0x19Cu) *= 0.2f;
+                    *(float *)hle_ptr(c + 0x1A0u) *= 0.2f;
+                }
+                award_cop_takedown(now, rec, &heads, 0);
             }
         }
         t->was_cop = 1;
@@ -277,6 +404,67 @@ static void takedown_step_gta1(uint64_t now) {
         t->prev_x = cx;
         t->prev_y = cy;
     }
+
+    /* On-foot pursuit officer tracking & kill credit (capped at 1 takedown per cruiser unit) */
+    if (heads > 0u && joyride_cfg.takedowns) {
+        for (uint32_t p = 0; p < 240u; p++) {
+            if (on_foot && p == pid) continue;
+            uint32_t ped = 0x7284E0u + p * 256u;
+            int ped_in_car = (int16_t)MEM16(ped + 0x86u);
+            uint32_t pst = MEM32(ped + 0x70u);
+            int ped_alive = (MEM8(ped + 0x1Cu) == 1u && MEM8(ped + 0x49u) != 0u && pst != 0xCu && pst != 0x17u);
+            float ox = (float)(int32_t)MEM32(ped + 0x90u) / 65536.0f;
+            float oy = (float)(int32_t)MEM32(ped + 0x94u) / 65536.0f;
+
+            /* Tag cops currently riding inside or stepping out of an uncounted active cruiser */
+            if (ped_alive && ped_in_car >= 0 && ped_in_car < TD_NCARS &&
+                g_cops[ped_in_car].was_cop && !g_cops[ped_in_car].counted) {
+                g_pursuit_officers[p].isPursuitOfficer = 1;
+                g_pursuit_officers[p].cruiser_id = (uint16_t)ped_in_car;
+                g_pursuit_officers[p].was_alive = 1;
+            } else if (ped_alive && ped_in_car < 0 && !g_pursuit_officers[p].isPursuitOfficer &&
+                       (MEM16(ped + 0x16u) == 0u || MEM32(ped + 0x6Cu) == 0x19u)) {
+                /* Officer exited an engaged/damaged cruiser just before we polled their seat */
+                for (uint32_t ci = 0; ci < TD_NCARS; ci++) {
+                    if (!g_cops[ci].was_cop || g_cops[ci].counted) continue;
+                    if (!g_cops[ci].player_engaged && g_cops[ci].prev_dmg < 15 && now > g_cops[ci].near_until_ms) continue;
+                    if (hypotf(ox - g_cops[ci].prev_x, oy - g_cops[ci].prev_y) < 96.0f) {
+                        g_pursuit_officers[p].isPursuitOfficer = 1;
+                        g_pursuit_officers[p].cruiser_id = (uint16_t)ci;
+                        g_pursuit_officers[p].was_alive = 1;
+                        break;
+                    }
+                }
+            }
+
+            if (!g_pursuit_officers[p].isPursuitOfficer) continue;
+            uint16_t cid = g_pursuit_officers[p].cruiser_id;
+            if (cid >= TD_NCARS || !g_cops[cid].was_cop || g_cops[cid].counted) {
+                g_pursuit_officers[p].isPursuitOfficer = 0;
+                continue;
+            }
+            if (ped_in_car < 0 && g_pursuit_officers[p].was_alive && !ped_alive) {
+                float pdist = hypotf(ox - px, oy - py);
+                int by_gun = (now < g_td_fired_ms + 3500u && pdist < 680.0f);
+                int by_car = (!on_foot && pdist < 130.0f);
+                int by_close = (pdist < 96.0f);
+                if (by_gun || by_car || by_close) {
+                    /* Cap at 1 takedown per cruiser unit (prevents double-farming) */
+                    g_cops[cid].counted = 1;
+                    g_pursuit_officers[p].isPursuitOfficer = 0;
+                    award_cop_takedown(now, rec, &heads, 1);
+                } else {
+                    g_pursuit_officers[p].isPursuitOfficer = 0;
+                }
+            } else {
+                g_pursuit_officers[p].was_alive = (uint8_t)ped_alive;
+            }
+        }
+    } else {
+        for (uint32_t p = 0; p < 240u; p++) g_pursuit_officers[p].isPursuitOfficer = 0;
+    }
+
+    if (!on_foot) g_td_prev_pspd = pspd;
 }
 
 /* Fix 1997 GTA 1 burglar-alarm bug (sub_00464C10 only decrements the player's
@@ -1726,6 +1914,7 @@ static void draw_takedown_hud(SDL_Renderer *r, int w, int h) {
         if (heads > 0u) {
             int need = heads >= 3u ? 2 : 1;
             int done = g_td_pips > need ? need : g_td_pips;
+            int rem_active = need - done;
             float icon_w = 18.0f, gap = 5.0f;
             float icons_tot = (float)need * icon_w + (float)(need - 1) * gap;
             float pw = icons_tot + 82.0f;
@@ -1742,12 +1931,15 @@ static void draw_takedown_hud(SDL_Renderer *r, int w, int h) {
             for (int k = 0; k < need; k++) {
                 float ix = ix0 + (float)k * (icon_w + gap);
                 float iy = box.y + 4.0f;
-                int wrecked = k < done;
+                /* Active boxes count down from right to left as takedowns land */
+                int wrecked = k >= rem_active;
                 SDL_FRect body = { ix, iy, icon_w, 10.0f };
                 if (wrecked) {
-                    SDL_SetRenderDrawColor(r, 235, 195, 45, 230);
+                    SDL_SetRenderDrawColor(r, 42, 34, 26, 210);
                     SDL_RenderFillRect(r, &body);
-                    SDL_SetRenderDrawColor(r, 20, 20, 20, 255);
+                    SDL_SetRenderDrawColor(r, 145, 115, 45, 210);
+                    SDL_RenderRect(r, &body);
+                    SDL_SetRenderDrawColor(r, 235, 95, 55, 245);
                     SDL_RenderLine(r, ix + 2, iy + 2, ix + icon_w - 2, iy + 8);
                     SDL_RenderLine(r, ix + icon_w - 2, iy + 2, ix + 2, iy + 8);
                 } else {
