@@ -759,15 +759,40 @@ void joyride_config_save(void) {
 
 /* ---- the menu ------------------------------------------------------------ */
 
-/* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_VIEW3D, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_DAY_NIGHT_MINS, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_HANDLING, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
-       ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TRAMS,
+enum {
+    CAT_GRAPHICS = 0,
+    CAT_CAMERA,
+    CAT_GAMEPLAY,
+    CAT_CONTROLS,
+    CAT_AUDIO,
+    CAT_CHEATS,
+    CAT_COUNT
+};
+static const char *const k_cat_tab[CAT_COUNT] = {
+    "Graphics", "Camera", "Gameplay", "Controls", "Audio", "Cheats"
+};
+static const char *const k_cat_title[CAT_COUNT] = {
+    "GRAPHICS & LIGHTING", "CAMERA & HUD", "GAMEPLAY & QOL",
+    "CONTROLS & DRIVING", "AUDIO", "CHEATS / DEBUG"
+};
+
+enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_VIEW3D, ITEM_RENDERER, ITEM_FILTER, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_DAY_NIGHT_MINS, ITEM_SMOOTH, ITEM_FPS, ITEM_VSYNC, ITEM_AIRPLAY,
+       ITEM_FOV, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_RADAR, ITEM_GUIDANCE, ITEM_COMBAT_HUD, ITEM_HUD,
+       ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TAKEDOWNS, ITEM_TRAMS, ITEM_DRIVEBY, ITEM_MODS, ITEM_LANGUAGE,
+       ITEM_CONTROLS, ITEM_HANDLING, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_AIMASSIST,
+       ITEM_AUDIO_CUES, ITEM_TAME_ALARMS,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
-       ITEM_CAR_SWAP,
+       ITEM_CAR_SWAP, ITEM_DEBUG_RENDER,
        ITEM_RESUME, ITEM_QUIT_LAUNCHER, ITEM_EXIT_OS, ITEM_COUNT };
-static const char *item_group(int i) {
-    return i == ITEM_RES ? "Graphics" : i == ITEM_CONTROLS ? "Gameplay" : i == ITEM_CHEAT ? "Cheats" : NULL;
+
+static int item_cat(int i) {
+    if (i <= ITEM_AIRPLAY) return CAT_GRAPHICS;
+    if (i <= ITEM_HUD) return CAT_CAMERA;
+    if (i <= ITEM_LANGUAGE) return CAT_GAMEPLAY;
+    if (i <= ITEM_AIMASSIST) return CAT_CONTROLS;
+    if (i <= ITEM_TAME_ALARMS) return CAT_AUDIO;
+    if (i <= ITEM_DEBUG_RENDER) return CAT_CHEATS;
+    return -1; /* bottom session actions (shown beneath divider on active category) */
 }
 
 /* GTA2's languages: the letters of the gxt files it has, a name each */
@@ -780,7 +805,7 @@ static const char *language_name(char c) {
     }
 }
 
-static int g_open, g_sel;
+static int g_open, g_sel, g_cat, g_tab_focus, g_scroll;
 static int g_dirty = 1, g_in_hold = 0, g_need_world_redraw = 0;
 
 void joyride_overlay_dirty(void) { g_dirty = 1; }
@@ -798,10 +823,50 @@ static int item_on(int i) {
         return joyride_game == 2 ? (i - ITEM_CHEAT < joyride_gta2_cheat_count())
                                  : (i - ITEM_CHEAT < joyride_gta1_cheat_count());
     if (i == ITEM_CAR_SWAP) return joyride_game == 1;
+    if (i == ITEM_DEBUG_RENDER) return 1;
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
     return !(i == ITEM_VIEW3D || i == ITEM_LIGHTING || i == ITEM_DAY_NIGHT_MINS || i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
+}
+
+static int cat_has_items(int cat) {
+    for (int i = 0; i < ITEM_COUNT; i++)
+        if (item_cat(i) == cat && item_on(i)) return 1;
+    return 0;
+}
+
+static int build_cat_list(int cat, int out[ITEM_COUNT], int *n_settings_out) {
+    int n = 0;
+    for (int i = 0; i < ITEM_COUNT; i++)
+        if (item_cat(i) == cat && item_on(i)) out[n++] = i;
+    if (n_settings_out) *n_settings_out = n;
+    for (int i = ITEM_RESUME; i < ITEM_COUNT; i++)
+        if (item_on(i)) out[n++] = i;
+    return n;
+}
+
+static void select_cat(int cat) {
+    if (cat < 0) cat = 0;
+    if (cat >= CAT_COUNT) cat = CAT_COUNT - 1;
+    for (int tries = 0; tries < CAT_COUNT; tries++) {
+        if (cat_has_items(cat)) break;
+        cat = (cat + 1) % CAT_COUNT;
+    }
+    g_cat = cat;
+    g_scroll = 0;
+    int list[ITEM_COUNT], ns = 0;
+    int n = build_cat_list(g_cat, list, &ns);
+    g_sel = n > 0 ? list[0] : ITEM_RESUME;
+}
+
+static void step_cat(int dir) {
+    int c = g_cat;
+    for (int tries = 0; tries < CAT_COUNT; tries++) {
+        c = (c + dir + CAT_COUNT) % CAT_COUNT;
+        if (cat_has_items(c)) break;
+    }
+    select_cat(c);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -924,7 +989,8 @@ static void set_open(int on) {
         joyride_pager_close();
         list_sizes();
         g_size_i = size_index(joyride_cfg.res_mode);
-        g_sel = 0;
+        g_tab_focus = 0;
+        select_cat(g_cat);
         if (g_start_res_w < 0) g_start_res_w = joyride_cfg.res_w, g_start_res_h = joyride_cfg.res_h, g_start_hw = joyride_cfg.hwrender,
                                g_start_lang = joyride_cfg.language;
     }
@@ -1141,6 +1207,11 @@ static void change(int dir) {
         joyride_screen_fullscreen(joyride_cfg.fullscreen);
         joyride_config_save();
         break;
+    case ITEM_DEBUG_RENDER:
+        joyride_cfg.debug_render = !joyride_cfg.debug_render;
+        joyride_config_save();
+        g_need_world_redraw = 1;
+        break;
     }
 }
 
@@ -1180,14 +1251,51 @@ int joyride_overlay_key(int sc, int down, int repeat) {
     if (!g_open) return 0;
     if (!down) return 0;                         /* key-ups reach the game: nothing stays held */
     if (g_pause) return pause_key(sc);
+    int list[ITEM_COUNT], ns = 0;
+    int n = build_cat_list(g_cat, list, &ns);
+    int pos = 0;
+    for (int k = 0; k < n; k++) if (list[k] == g_sel) { pos = k; break; }
     switch (sc) {
     case SDL_SCANCODE_ESCAPE: set_open(0); break;
-    case SDL_SCANCODE_UP: do g_sel = (g_sel + ITEM_COUNT - 1) % ITEM_COUNT; while (!item_on(g_sel)); break;
-    case SDL_SCANCODE_DOWN: do g_sel = (g_sel + 1) % ITEM_COUNT; while (!item_on(g_sel)); break;
-    case SDL_SCANCODE_LEFT: change(-1); break;
-    case SDL_SCANCODE_RIGHT: change(1); break;
+    case SDL_SCANCODE_LEFTBRACKET:
+        step_cat(-1);
+        break;
+    case SDL_SCANCODE_RIGHTBRACKET:
+    case SDL_SCANCODE_TAB:
+        step_cat(+1);
+        break;
+    case SDL_SCANCODE_UP:
+        if (g_tab_focus) {
+            g_tab_focus = 0;
+            if (n > 0) g_sel = list[n - 1];
+        } else if (pos == 0) {
+            g_tab_focus = 1;
+        } else if (n > 0) {
+            g_sel = list[pos - 1];
+        }
+        break;
+    case SDL_SCANCODE_DOWN:
+        if (g_tab_focus) {
+            g_tab_focus = 0;
+            if (n > 0) g_sel = list[0];
+        } else if (n > 0) {
+            if (pos + 1 >= n) g_tab_focus = 1;
+            else g_sel = list[pos + 1];
+        }
+        break;
+    case SDL_SCANCODE_LEFT:
+        if (g_tab_focus) step_cat(-1);
+        else change(-1);
+        break;
+    case SDL_SCANCODE_RIGHT:
+        if (g_tab_focus) step_cat(+1);
+        else change(1);
+        break;
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
-        if (g_sel == ITEM_RESUME) set_open(0);
+        if (g_tab_focus) {
+            g_tab_focus = 0;
+            if (n > 0) g_sel = list[0];
+        } else if (g_sel == ITEM_RESUME) set_open(0);
         else if (g_sel == ITEM_QUIT_LAUNCHER) joyride_quit_to_os(0);
         else if (g_sel == ITEM_EXIT_OS) joyride_quit_to_os(1);
         else change(1);
@@ -1620,8 +1728,12 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
                 snprintf(val, 64, "swap (incl. Tank)");
             else snprintf(val, 64, "drive a car first");
             break;
+        case ITEM_DEBUG_RENDER:
+            snprintf(label, 32, "Debug overlays");
+            snprintf(val, 64, "%s", joyride_cfg.debug_render ? "on" : "off");
+            break;
         case ITEM_RESUME:
-            snprintf(label, 32, "Resume");
+            snprintf(label, 32, "Resume Game");
             break;
         case ITEM_QUIT_LAUNCHER:
             snprintf(label, 32, "Quit to Launcher");
@@ -1643,7 +1755,6 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             break;
         }
     }
-    int cols = 24;
     for (int i = 0; i < ITEM_COUNT; i++) {                /* GTA2: what waits for its next start, said */
         if (!restart_only(i) || !vals[i][0]) continue;
         int changed = i == ITEM_RES ? (joyride_cfg.res_w != g_start_res_w || joyride_cfg.res_h != g_start_res_h)
@@ -1652,98 +1763,220 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         if (changed)
             strncat(vals[i], " (next start)", 63 - strlen(vals[i]));
     }
-    int vis_idx[ITEM_COUNT], vis_n = 0, sel_pos = 0;
-    for (int i = 0; i < ITEM_COUNT; i++) {
-        if (!item_on(i)) continue;
-        if (i == g_sel) sel_pos = vis_n;
-        vis_idx[vis_n++] = i;
-        int n = LABEL_COL + (int)strlen(vals[i]) + 4;
-        if (n > cols) cols = n;
-    }
-    int groups = 0;
-    for (int v = 0; v < vis_n; v++) groups += item_group(vis_idx[v]) != NULL;
-    int row_h = 12, grp_h = 16;
-    float pw = (float)(cols * 8 + 24);
-    float ph = (float)(vis_n * row_h + groups * grp_h + 62);
-    int k = h / (int)(ph + 20.0f);
-    if (k > h / 320) k = h / 320;
-    if (k < 1) k = 1;
-    while (k > 1 && pw + 16.0f > (float)w / k) k--;
-    float vw = (float)w / k, vh = (float)h / k;
-    if (ph + 12.0f > vh) {
-        row_h = 10, grp_h = 12;
-        ph = (float)(vis_n * row_h + groups * grp_h + 50);
-    }
-    int scroll = 0, scroll_end = vis_n;
-    if (ph + 12.0f > vh) {
-        int max_vis = (int)((vh - 76.0f) / (float)row_h) - 3;
-        if (max_vis < 8) max_vis = 8;
-        if (max_vis < vis_n) {
-            static int s_scroll;
-            if (sel_pos < s_scroll) s_scroll = sel_pos;
-            if (sel_pos >= s_scroll + max_vis) s_scroll = sel_pos - max_vis + 1;
-            if (s_scroll < 0) s_scroll = 0;
-            if (s_scroll + max_vis > vis_n) s_scroll = vis_n - max_vis;
-            scroll = s_scroll;
-            scroll_end = scroll + max_vis;
-            int sg = 0;
-            for (int v = scroll; v < scroll_end; v++) sg += item_group(vis_idx[v]) != NULL;
-            ph = (float)(max_vis * row_h + sg * grp_h + 74);
-            if (ph > vh - 8.0f) ph = vh - 8.0f;
-        }
-    }
-    SDL_SetRenderScale(r, (float)k, (float)k);
-    SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
+
+    /* Build active category item list + bottom session actions */
+    int vis_idx[ITEM_COUNT], n_set = 0;
+    int vis_n = build_cat_list(g_cat, vis_idx, &n_set);
+    int sel_pos = 0;
+    for (int v = 0; v < vis_n; v++) if (vis_idx[v] == g_sel) { sel_pos = v; break; }
+
+    /* Fixed, TV/desktop-friendly virtual canvas with generous row padding */
+    const float pw = 548.0f;
+    const float ph = 336.0f;
+    float fk = (float)h / (ph + 24.0f);
+    if ((pw + 24.0f) * fk > (float)w) fk = (float)w / (pw + 24.0f);
+    if (fk < 1.0f) fk = 1.0f;
+    float vw = (float)w / fk, vh = (float)h / fk;
+
+    SDL_SetRenderScale(r, fk, fk);
+    SDL_SetRenderDrawColor(r, 4, 6, 12, 178);
     SDL_RenderFillRect(r, NULL);
-    SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
-    SDL_SetRenderDrawColor(r, 16, 16, 24, 235);
+
+    SDL_FRect panel = { (vw - pw) * 0.5f, (vh - ph) * 0.5f, pw, ph };
+    SDL_SetRenderDrawColor(r, 15, 18, 28, 246);
     SDL_RenderFillRect(r, &panel);
-    SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
+    SDL_SetRenderDrawColor(r, 232, 196, 48, 255);
     SDL_RenderRect(r, &panel);
 
-    float x = panel.x + 12, y = panel.y + 10;
-    SDL_RenderDebugText(r, x, y, "joyride settings");
-    if (scroll > 0) {
-        SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
-        SDL_RenderDebugText(r, panel.x + pw - 76.0f, y, "^ more ^");
-    }
-    y += 18;
-    for (int v = scroll; v < scroll_end; v++, y += row_h) {
-        int i = vis_idx[v];
-        if (item_group(i)) {                              /* a group's name */
-            y += grp_h - row_h;
-            SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
-            SDL_RenderDebugText(r, x, y, item_group(i));
-            y += row_h;
-        } else if (i == ITEM_RESUME) y += 4;
-        if (i == g_sel) {
-            SDL_FRect bar = { panel.x + 4, y - 1, pw - 8, (float)row_h };
-            SDL_SetRenderDrawColor(r, 70, 60, 10, 255);
-            SDL_RenderFillRect(r, &bar);
-        }
-        int is_action = (i == ITEM_RESUME || i == ITEM_QUIT_LAUNCHER || i == ITEM_EXIT_OS);
-        SDL_SetRenderDrawColor(r, 255, i == ITEM_EXIT_OS ? 150 : 255, i == ITEM_EXIT_OS ? 140 : 255, 255);
-        SDL_RenderDebugText(r, x + (is_action ? 0 : 8), y, labels[i]);
-        if (vals[i][0]) {
-            char shown[80];
-            snprintf(shown, sizeof shown, i == g_sel ? "< %s >" : "  %s", vals[i]);
-            SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
-            SDL_RenderDebugText(r, x + LABEL_COL * 8 - 16, y, shown);
-        }
-    }
-    if (scroll_end < vis_n) {
-        SDL_SetRenderDrawColor(r, 230, 200, 40, 255);
-        SDL_RenderDebugText(r, panel.x + pw - 76.0f, panel.y + ph - 14.0f, "v more v");
-    }
-    y = panel.y + ph - 14.0f;
-    SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
+    /* Top Title Bar */
+    SDL_FRect hdr = { panel.x + 1.0f, panel.y + 1.0f, pw - 2.0f, 24.0f };
+    SDL_SetRenderDrawColor(r, 24, 29, 44, 255);
+    SDL_RenderFillRect(r, &hdr);
+    SDL_SetRenderDrawColor(r, 245, 210, 62, 255);
+    SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 9.0f, "JOYRIDE SETTINGS");
     int ps = joyride_pad_is_playstation();
-    SDL_RenderDebugText(r, x, y,
-        (g_sel == ITEM_VIEW3D)
-            ? (ps ? "L3 / V: cycle Classic, 3dSen 3rd-Person & 1st-Person" : "V / L3: cycle Classic, 3dSen 3rd-Person & 1st-Person")
-        : (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS)
-            ? (ps ? "Cross/Enter: quit now  Circle/Esc: close" : "Enter/A: quit now  Esc/B: close")
-            : (ps ? "D-Pad/Arrows: change live  Circle/Esc: close" : "Arrows: change live  Esc/B: close"));
+    const char *tab_hint = ps ? "L1 / R1: Switch Category" : "Tab / [ ]: Switch Category";
+    SDL_SetRenderDrawColor(r, 152, 166, 194, 255);
+    SDL_RenderDebugText(r, panel.x + pw - (float)((int)strlen(tab_hint) * 8) - 12.0f, panel.y + 9.0f, tab_hint);
+
+    /* 6-Tab Category Strip */
+    int active_cats[CAT_COUNT], n_cats = 0;
+    for (int c = 0; c < CAT_COUNT; c++) if (cat_has_items(c)) active_cats[n_cats++] = c;
+    if (n_cats < 1) { active_cats[0] = 0; n_cats = 1; }
+    float tab_y = panel.y + 29.0f;
+    float tab_h = 20.0f;
+    float tab_gap = 4.0f;
+    float tab_w = (pw - 20.0f - (float)(n_cats - 1) * tab_gap) / (float)n_cats;
+    for (int t = 0; t < n_cats; t++) {
+        int c = active_cats[t];
+        int is_cur = (c == g_cat);
+        SDL_FRect tb = { panel.x + 10.0f + (float)t * (tab_w + tab_gap), tab_y, tab_w, tab_h };
+        if (is_cur) {
+            SDL_SetRenderDrawColor(r, g_tab_focus ? 92 : 56, g_tab_focus ? 78 : 48, g_tab_focus ? 18 : 16, 255);
+            SDL_RenderFillRect(r, &tb);
+            SDL_SetRenderDrawColor(r, 245, 210, 60, 255);
+            SDL_RenderRect(r, &tb);
+            SDL_FRect uline = { tb.x + 1.0f, tb.y + tb.h - 2.0f, tb.w - 2.0f, 2.0f };
+            SDL_RenderFillRect(r, &uline);
+            SDL_SetRenderDrawColor(r, 255, 242, 185, 255);
+        } else {
+            SDL_SetRenderDrawColor(r, 22, 26, 38, 255);
+            SDL_RenderFillRect(r, &tb);
+            SDL_SetRenderDrawColor(r, 58, 66, 90, 230);
+            SDL_RenderRect(r, &tb);
+            SDL_SetRenderDrawColor(r, 175, 184, 204, 255);
+        }
+        int tl = (int)strlen(k_cat_tab[c]);
+        float tx = tb.x + (tb.w - (float)(tl * 8)) * 0.5f;
+        if (tx < tb.x + 3.0f) tx = tb.x + 3.0f;
+        SDL_RenderDebugText(r, tx, tb.y + 6.0f, k_cat_tab[c]);
+    }
+
+    /* Category Section Header Banner */
+    float sec_y = tab_y + tab_h + 7.0f;
+    SDL_FRect accent = { panel.x + 12.0f, sec_y + 1.0f, 3.0f, 12.0f };
+    SDL_SetRenderDrawColor(r, 240, 200, 50, 255);
+    SDL_RenderFillRect(r, &accent);
+    SDL_SetRenderDrawColor(r, 232, 238, 250, 255);
+    SDL_RenderDebugText(r, panel.x + 20.0f, sec_y + 3.0f, k_cat_title[g_cat]);
+
+    /* Viewport-fitted scrolling row window */
+    const float list_top = sec_y + 18.0f;
+    const float foot_h = 34.0f;
+    const float list_bot = panel.y + ph - foot_h - 4.0f;
+    const float row_h = 18.0f;
+    int max_vis = (int)((list_bot - list_top) / row_h);
+    if (max_vis < 6) max_vis = 6;
+    if (g_tab_focus) {
+        g_scroll = 0;
+    } else {
+        if (sel_pos < g_scroll) g_scroll = sel_pos;
+        if (sel_pos >= g_scroll + max_vis) g_scroll = sel_pos - max_vis + 1;
+    }
+    if (g_scroll > vis_n - max_vis) g_scroll = vis_n - max_vis;
+    if (g_scroll < 0) g_scroll = 0;
+    int scroll_end = g_scroll + max_vis;
+    if (scroll_end > vis_n) scroll_end = vis_n;
+
+    if (vis_n > max_vis) {
+        char sc_buf[32];
+        snprintf(sc_buf, sizeof sc_buf, "%s %d-%d / %d %s",
+                 g_scroll > 0 ? "^" : " ", g_scroll + 1, scroll_end, vis_n,
+                 scroll_end < vis_n ? "v" : " ");
+        SDL_SetRenderDrawColor(r, 235, 200, 55, 255);
+        SDL_RenderDebugText(r, panel.x + pw - (float)((int)strlen(sc_buf) * 8) - 12.0f, sec_y + 3.0f, sc_buf);
+    }
+
+    SDL_SetRenderDrawColor(r, 52, 62, 86, 255);
+    SDL_RenderLine(r, panel.x + 10.0f, list_top - 3.0f, panel.x + pw - 10.0f, list_top - 3.0f);
+
+    /* Render rows with subtle striping, crisp dividers, and right-aligned chips/toggles */
+    float ry = list_top;
+    for (int v = g_scroll; v < scroll_end; v++, ry += row_h) {
+        int i = vis_idx[v];
+        int is_sel = (!g_tab_focus && i == g_sel);
+        int is_action = (i == ITEM_RESUME || i == ITEM_QUIT_LAUNCHER || i == ITEM_EXIT_OS);
+
+        /* Subtle divider above session actions */
+        if (i == ITEM_RESUME && v > g_scroll) {
+            SDL_SetRenderDrawColor(r, 86, 94, 120, 220);
+            SDL_RenderLine(r, panel.x + 14.0f, ry - 1.0f, panel.x + pw - 14.0f, ry - 1.0f);
+        }
+
+        SDL_FRect row_rect = { panel.x + 10.0f, ry, pw - 20.0f, row_h - 1.0f };
+        if (is_sel) {
+            SDL_SetRenderDrawColor(r, 84, 70, 18, 240);
+            SDL_RenderFillRect(r, &row_rect);
+            SDL_FRect sbar = { row_rect.x, row_rect.y, 3.0f, row_rect.h };
+            SDL_SetRenderDrawColor(r, 250, 212, 55, 255);
+            SDL_RenderFillRect(r, &sbar);
+        } else if ((v & 1) == 1) {
+            SDL_SetRenderDrawColor(r, 255, 255, 255, 11);
+            SDL_RenderFillRect(r, &row_rect);
+        }
+        /* Delicate bottom row divider */
+        SDL_SetRenderDrawColor(r, 42, 50, 70, 140);
+        SDL_RenderLine(r, row_rect.x + 2.0f, ry + row_h - 1.0f, row_rect.x + row_rect.w - 2.0f, ry + row_h - 1.0f);
+
+        /* Left label */
+        if (i == ITEM_EXIT_OS) SDL_SetRenderDrawColor(r, 255, 145, 135, 255);
+        else if (is_action) SDL_SetRenderDrawColor(r, 245, 220, 130, 255);
+        else if (is_sel) SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+        else SDL_SetRenderDrawColor(r, 214, 222, 236, 255);
+        SDL_RenderDebugText(r, row_rect.x + 10.0f, ry + 5.0f, labels[i]);
+
+        /* Right-aligned styled value chip / toggle pill */
+        if (vals[i][0]) {
+            int is_on  = (!strcmp(vals[i], "on") || !strcmp(vals[i], "yes"));
+            int is_off = (!strcmp(vals[i], "off") || !strcmp(vals[i], "no"));
+            char chip[80];
+            if (is_on) snprintf(chip, sizeof chip, "ON");
+            else if (is_off) snprintf(chip, sizeof chip, "OFF");
+            else if (is_sel) snprintf(chip, sizeof chip, "< %s >", vals[i]);
+            else snprintf(chip, sizeof chip, "%s", vals[i]);
+
+            float cw_px = (float)((int)strlen(chip) * 8 + 14);
+            float max_cw = pw * 0.56f;
+            if (cw_px > max_cw) cw_px = max_cw;
+            SDL_FRect cbox = { row_rect.x + row_rect.w - cw_px - 6.0f, ry + 2.0f, cw_px, row_h - 5.0f };
+
+            if (is_on) {
+                SDL_SetRenderDrawColor(r, 20, 76, 46, 245);
+                SDL_RenderFillRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, 80, 232, 145, 255);
+                SDL_RenderRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, 205, 255, 225, 255);
+            } else if (is_off) {
+                SDL_SetRenderDrawColor(r, 32, 36, 50, 240);
+                SDL_RenderFillRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, 102, 112, 136, 230);
+                SDL_RenderRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, 165, 174, 192, 255);
+            } else {
+                SDL_SetRenderDrawColor(r, is_sel ? 42 : 24, is_sel ? 38 : 30, is_sel ? 22 : 44, 240);
+                SDL_RenderFillRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, is_sel ? 245 : 88, is_sel ? 208 : 102, is_sel ? 60 : 134, 240);
+                SDL_RenderRect(r, &cbox);
+                SDL_SetRenderDrawColor(r, is_sel ? 255 : 230, is_sel ? 232 : 206, is_sel ? 120 : 100, 255);
+            }
+            SDL_RenderDebugText(r, cbox.x + 7.0f, cbox.y + 3.0f, chip);
+        } else if (is_action) {
+            const char *act_chip = (i == ITEM_RESUME) ? "ENTER" : "QUIT";
+            float cw_px = (float)((int)strlen(act_chip) * 8 + 12);
+            SDL_FRect cbox = { row_rect.x + row_rect.w - cw_px - 6.0f, ry + 2.0f, cw_px, row_h - 5.0f };
+            SDL_SetRenderDrawColor(r, i == ITEM_EXIT_OS ? 76 : 36, i == ITEM_EXIT_OS ? 26 : 42, i == ITEM_EXIT_OS ? 28 : 58, 235);
+            SDL_RenderFillRect(r, &cbox);
+            SDL_SetRenderDrawColor(r, i == ITEM_EXIT_OS ? 235 : 155, i == ITEM_EXIT_OS ? 95 : 175, i == ITEM_EXIT_OS ? 95 : 205, 220);
+            SDL_RenderRect(r, &cbox);
+            SDL_SetRenderDrawColor(r, 245, 245, 250, 255);
+            SDL_RenderDebugText(r, cbox.x + 6.0f, cbox.y + 3.0f, act_chip);
+        }
+    }
+
+    /* Contextual Bottom Footer Bar */
+    SDL_FRect foot = { panel.x + 1.0f, panel.y + ph - foot_h, pw - 2.0f, foot_h - 1.0f };
+    SDL_SetRenderDrawColor(r, 20, 24, 36, 255);
+    SDL_RenderFillRect(r, &foot);
+    SDL_SetRenderDrawColor(r, 64, 74, 102, 255);
+    SDL_RenderLine(r, foot.x, foot.y, foot.x + foot.w, foot.y);
+
+    const char *desc = "Changes apply live and save automatically to joyride.cfg.";
+    if (g_tab_focus) desc = "Left/Right: switch category  |  Down/Enter: edit settings";
+    else if (g_sel == ITEM_LIGHTING) desc = "Static Day/Dusk/Night presets or automatic 24h dynamic cycle.";
+    else if (g_sel == ITEM_DAY_NIGHT_MINS) desc = "Real-time minutes per full 24h loop when Lighting is Auto.";
+    else if (g_sel == ITEM_VIEW3D) desc = "V / L3: toggle Classic Top-Down, 3dSen 3rd-Person, or 1st-Person.";
+    else if (g_sel == ITEM_DEBUG_RENDER) desc = "Diagnostic overlays & wireframes (off by default).";
+    else if (g_sel == ITEM_RETRY) desc = "Keep failed payphone contracts available with 10s quick-retry.";
+    else if (g_sel == ITEM_TAKEDOWNS) desc = "Wreck or arrest pursuing cop cruisers/officers to drop wanted heads.";
+    else if (g_sel == ITEM_AUTOZOOM) desc = "Speed-scaled camera pullback: fast zoom-out, gentle zoom-in.";
+    else if (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS) desc = "Press Enter / Cross to quit cleanly back to OS.";
+
+    SDL_SetRenderDrawColor(r, 212, 220, 236, 255);
+    SDL_RenderDebugText(r, panel.x + 12.0f, foot.y + 6.0f, desc);
+    SDL_SetRenderDrawColor(r, 138, 152, 178, 255);
+    SDL_RenderDebugText(r, panel.x + 12.0f, foot.y + 19.0f,
+        ps ? "L1/R1: Tab   Up/Dn: Select   L/R: Change   Cross: Toggle   Circle: Close"
+           : "Tab/[ ]: Tab   Up/Dn: Select   L/R: Change   Enter: Toggle   Esc/F1: Close");
 
     SDL_RenderPresent(r);
     SDL_DestroyRenderer(r);
