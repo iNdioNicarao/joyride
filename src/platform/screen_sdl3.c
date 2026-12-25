@@ -450,6 +450,15 @@ static const uint32_t k_ovl_fs[] =
 #endif
 
 static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe, *g_crtpipe, *g_lightpipe;
+#ifdef __APPLE__
+static SDL_GPUGraphicsPipeline *g_v3d_sky_pipe, *g_v3d_opaque_pipe, *g_v3d_blend_pipe;
+static SDL_GPUTexture *g_v3d_depth;
+static int g_v3d_dw, g_v3d_dh;
+static SDL_GPUBuffer *g_v3d_buf;
+static Uint32 g_v3d_cap;
+static SDL_GPUTransferBuffer *g_v3d_up;
+static Uint32 g_v3d_up_cap;
+#endif
 static SDL_GPUTextureFormat g_crt_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
 static SDL_GPUSampler *g_linear;
 static SDL_GPUSampler *g_near;
@@ -520,6 +529,18 @@ static int filter_init(void) {
                                    .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
                                    .num_samplers = 1, .num_uniform_buffers = 1 };
     SDL_GPUShader *lfs = SDL_CreateGPUShader(g_gpu, &lf);
+    SDL_GPUShaderCreateInfo skyf = { .code_size = strlen(k_msl_sky3d_fs), .code = (const Uint8 *)k_msl_sky3d_fs, .entrypoint = "main0",
+                                     .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                     .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo v3dv = { .code_size = strlen(k_msl_view3d_vs), .code = (const Uint8 *)k_msl_view3d_vs, .entrypoint = "main0",
+                                     .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
+                                     .num_storage_buffers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShaderCreateInfo v3df = { .code_size = strlen(k_msl_view3d_fs), .code = (const Uint8 *)k_msl_view3d_fs, .entrypoint = "main0",
+                                     .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                     .num_samplers = 2, .num_uniform_buffers = 1 };
+    SDL_GPUShader *v3d_sky_fs = SDL_CreateGPUShader(g_gpu, &skyf);
+    SDL_GPUShader *v3d_vs = SDL_CreateGPUShader(g_gpu, &v3dv);
+    SDL_GPUShader *v3d_fs = SDL_CreateGPUShader(g_gpu, &v3df);
 #else
     SDL_GPUShaderCreateInfo hv = { .code_size = sizeof k_hw_vs, .code = (const Uint8 *)k_hw_vs, .entrypoint = "main",
                                    .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_VERTEX,
@@ -594,10 +615,51 @@ static int filter_init(void) {
             g_lightpipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &pl);
             if (!g_lightpipe) fprintf(stderr, "[screen] Metal lighting pipeline failed: %s\n", SDL_GetError());
         }
+        if (v3d_sky_fs) {                                /* 3dSen 3D atmospheric sky dome */
+            SDL_GPUGraphicsPipelineCreateInfo ps = {
+                .vertex_shader = vs, .fragment_shader = v3d_sky_fs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE },
+                .depth_stencil_state = { .enable_depth_test = false, .enable_depth_write = false },
+                .target_info = { .color_target_descriptions = &plain, .num_color_targets = 1,
+                                 .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                 .has_depth_stencil_target = true },
+            };
+            g_v3d_sky_pipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &ps);
+            if (!g_v3d_sky_pipe) fprintf(stderr, "[screen] Metal view3d sky pipeline failed: %s\n", SDL_GetError());
+        }
+        if (v3d_vs && v3d_fs) {                          /* 3dSen 3D opaque + alpha-blended geometry */
+            SDL_GPUGraphicsPipelineCreateInfo po3 = {
+                .vertex_shader = v3d_vs, .fragment_shader = v3d_fs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE },
+                .depth_stencil_state = { .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
+                                         .enable_depth_test = true, .enable_depth_write = true },
+                .target_info = { .color_target_descriptions = &plain, .num_color_targets = 1,
+                                 .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                 .has_depth_stencil_target = true },
+            };
+            g_v3d_opaque_pipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &po3);
+            SDL_GPUGraphicsPipelineCreateInfo pb3 = {
+                .vertex_shader = v3d_vs, .fragment_shader = v3d_fs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE },
+                .depth_stencil_state = { .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
+                                         .enable_depth_test = true, .enable_depth_write = false },
+                .target_info = { .color_target_descriptions = &blend, .num_color_targets = 1,
+                                 .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                 .has_depth_stencil_target = true },
+            };
+            g_v3d_blend_pipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &pb3);
+            if (!g_v3d_opaque_pipe || !g_v3d_blend_pipe)
+                fprintf(stderr, "[screen] Metal view3d pipelines failed: %s\n", SDL_GetError());
+        } else {
+            fprintf(stderr, "[screen] Metal view3d shader compile failed: %s\n", SDL_GetError());
+        }
 #endif
     }
 #ifdef __APPLE__
     if (lfs) SDL_ReleaseGPUShader(g_gpu, lfs);
+    if (v3d_sky_fs) SDL_ReleaseGPUShader(g_gpu, v3d_sky_fs);
+    if (v3d_vs) SDL_ReleaseGPUShader(g_gpu, v3d_vs);
+    if (v3d_fs) SDL_ReleaseGPUShader(g_gpu, v3d_fs);
 #endif
     if (mfs) SDL_ReleaseGPUShader(g_gpu, mfs);
     if (ofs) SDL_ReleaseGPUShader(g_gpu, ofs);
@@ -624,7 +686,7 @@ static int filter_init(void) {
     g_filter_ok = g_fpipe && g_near && g_pages && g_pals;
     if (!g_filter_ok) fprintf(stderr, "[screen] texture filtering on the GPU unavailable: %s\n", SDL_GetError());
 #ifdef __APPLE__
-    else if (g_hwpipe && g_comppipe) fprintf(stderr, "[screen] Metal GPU pipelines ready (hwrender, texfilter, lighting, map, overlay, CRT)\n");
+    else if (g_hwpipe && g_comppipe) fprintf(stderr, "[screen] Metal GPU pipelines ready (hwrender, view3d, texfilter, lighting, map, overlay, CRT)\n");
 #endif
     joyride_gbuf_forget();
 #endif
@@ -962,6 +1024,155 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
     SDL_EndGPURenderPass(rp);
     *ow = tw, *oh = th;
     return 1;
+}
+
+/* ---- 3dSen-style 3D perspective render pass (native Metal + D32 depth) --- */
+
+static int view3d_pass(SDL_GPUCommandBuffer *cmd, int w, int h, int *ow, int *oh) {
+#if defined(__APPLE__) && defined(JOYRIDE_GPU_FILTER)
+    if (!joyride_screen_hwrender() || !g_v3d_sky_pipe || !g_v3d_opaque_pipe || !g_v3d_blend_pipe) return 0;
+    if (!g_world || g_ww != w || g_wh != h) {
+        if (g_world) SDL_ReleaseGPUTexture(g_gpu, g_world);
+        g_world = make_tex(w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+        g_ww = w, g_wh = h;
+        if (!g_world) return 0;
+    }
+    if (!g_v3d_depth || g_v3d_dw != w || g_v3d_dh != h) {
+        if (g_v3d_depth) SDL_ReleaseGPUTexture(g_gpu, g_v3d_depth);
+        SDL_GPUTextureCreateInfo di = {
+            .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+            .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            .width = (Uint32)w, .height = (Uint32)h,
+            .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1,
+        };
+        g_v3d_depth = SDL_CreateGPUTexture(g_gpu, &di);
+        g_v3d_dw = w, g_v3d_dh = h;
+        if (!g_v3d_depth) return 0;
+    }
+
+    const joyride_v3d_vert_t *op_v = NULL, *bl_v = NULL;
+    int n_op = 0, n_bl = 0;
+    float mvp[16];
+    joyride_v3d_fs_ubo_t fsu;
+    if (!joyride_view3d_build(w, h, &op_v, &n_op, &bl_v, &n_bl, mvp, &fsu)) return 0;
+
+    static changes_t ch;
+    static uint32_t pals[4096 * 256];
+    ch.npages = ch.npals = 0, ch.pals = pals;
+    joyride_gbuf_changes(on_page, on_pal, &ch);
+
+    int n_tot = n_op + n_bl;
+    Uint32 vsize = (Uint32)(n_tot > 0 ? n_tot : 1) * (Uint32)sizeof(joyride_v3d_vert_t);
+    if (vsize > g_v3d_cap) {
+        if (g_v3d_buf) SDL_ReleaseGPUBuffer(g_gpu, g_v3d_buf);
+        SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = vsize + vsize / 2 };
+        g_v3d_buf = SDL_CreateGPUBuffer(g_gpu, &bi);
+        g_v3d_cap = g_v3d_buf ? bi.size : 0;
+        if (!g_v3d_buf) return 0;
+    }
+    Uint32 need = vsize + (Uint32)ch.npages * 65536u + (Uint32)ch.npals * 1024u;
+    if (need > g_v3d_up_cap) {
+        if (g_v3d_up) SDL_ReleaseGPUTransferBuffer(g_gpu, g_v3d_up);
+        SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = need + need / 4 };
+        g_v3d_up = SDL_CreateGPUTransferBuffer(g_gpu, &bi);
+        g_v3d_up_cap = g_v3d_up ? bi.size : 0;
+        if (!g_v3d_up) return 0;
+    }
+    if (n_tot > 0 || ch.npages > 0 || ch.npals > 0) {
+        uint8_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_v3d_up, true);
+        if (!map) return 0;
+        Uint32 op_bytes = (Uint32)n_op * (Uint32)sizeof(joyride_v3d_vert_t);
+        Uint32 bl_bytes = (Uint32)n_bl * (Uint32)sizeof(joyride_v3d_vert_t);
+        if (n_op > 0) memcpy(map, op_v, op_bytes);
+        if (n_bl > 0) memcpy(map + op_bytes, bl_v, bl_bytes);
+        Uint32 off = vsize;
+        for (int i = 0; i < ch.npages; i++, off += 65536u) memcpy(map + off, ch.page[i], 65536);
+        memcpy(map + off, pals, (size_t)ch.npals * 1024);
+        SDL_UnmapGPUTransferBuffer(g_gpu, g_v3d_up);
+
+        SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+        if (n_tot > 0) {
+            SDL_GPUTransferBufferLocation src = { .transfer_buffer = g_v3d_up, .offset = 0 };
+            SDL_GPUBufferRegion dst = { .buffer = g_v3d_buf, .offset = 0, .size = op_bytes + bl_bytes };
+            SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+        }
+        off = vsize;
+        for (int i = 0; i < ch.npages; i++, off += 65536u) {
+            SDL_GPUTextureTransferInfo s2 = { .transfer_buffer = g_v3d_up, .offset = off, .pixels_per_row = 256, .rows_per_layer = 256 };
+            SDL_GPUTextureRegion d2 = { .texture = g_pages, .layer = (Uint32)ch.page_slot[i], .w = 256, .h = 256, .d = 1 };
+            SDL_UploadToGPUTexture(cp, &s2, &d2, false);
+        }
+        for (int i = 0; i < ch.npals; i++, off += 1024u) {
+            SDL_GPUTextureTransferInfo s2 = { .transfer_buffer = g_v3d_up, .offset = off, .pixels_per_row = 256, .rows_per_layer = 1 };
+            SDL_GPUTextureRegion d2 = { .texture = g_pals, .y = (Uint32)ch.pal_slot[i], .w = 256, .h = 1, .d = 1 };
+            SDL_UploadToGPUTexture(cp, &s2, &d2, false);
+        }
+        SDL_EndGPUCopyPass(cp);
+    }
+
+    /* Render Pass 1: Sky dome + depth-buffered 3D city & 3dSen voxel entities */
+    SDL_GPUColorTargetInfo ct1 = { .texture = g_world, .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                                   .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPUDepthStencilTargetInfo dt = { .texture = g_v3d_depth, .clear_depth = 1.0f,
+                                         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
+                                         .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
+                                         .cycle = true };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct1, 1, &dt);
+    if (!rp) return 0;
+
+    float sin_p = mvp[11];
+    float cos_p = sqrtf(fmaxf(1.0f - sin_p * sin_p, 0.01f));
+    float sy_scale = sqrtf(mvp[1] * mvp[1] + mvp[5] * mvp[5] + mvp[9] * mvp[9]);
+    float v_hor = 0.5f + 0.5f * sy_scale * (sin_p / cos_p);
+    float cam_yaw = 0.0f;
+    joyride_view3d_yaw(&cam_yaw);
+    struct { float sky_top[4], sky_hor[4], meta[4]; } skyu;
+    memcpy(skyu.sky_top, fsu.sky_top, sizeof skyu.sky_top);
+    memcpy(skyu.sky_hor, fsu.sky_hor, sizeof skyu.sky_hor);
+    skyu.meta[0] = (float)w; skyu.meta[1] = (float)h;
+    skyu.meta[2] = v_hor;    skyu.meta[3] = cam_yaw;
+    SDL_BindGPUGraphicsPipeline(rp, g_v3d_sky_pipe);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &skyu, sizeof skyu);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+
+    SDL_GPUTextureSamplerBinding tb[2] = { { g_pages, g_near }, { g_pals, g_near } };
+    if (n_op > 0) {
+        SDL_BindGPUGraphicsPipeline(rp, g_v3d_opaque_pipe);
+        SDL_BindGPUVertexStorageBuffers(rp, 0, &g_v3d_buf, 1);
+        SDL_BindGPUFragmentSamplers(rp, 0, tb, 2);
+        SDL_PushGPUVertexUniformData(cmd, 0, mvp, sizeof mvp);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fsu, sizeof fsu);
+        SDL_DrawGPUPrimitives(rp, (Uint32)n_op, 1, 0, 0);
+    }
+    if (n_bl > 0) {
+        SDL_BindGPUGraphicsPipeline(rp, g_v3d_blend_pipe);
+        SDL_BindGPUVertexStorageBuffers(rp, 0, &g_v3d_buf, 1);
+        SDL_BindGPUFragmentSamplers(rp, 0, tb, 2);
+        SDL_PushGPUVertexUniformData(cmd, 0, mvp, sizeof mvp);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fsu, sizeof fsu);
+        SDL_DrawGPUPrimitives(rp, (Uint32)n_bl, 1, (Uint32)n_op, 0);
+    }
+    SDL_EndGPURenderPass(rp);
+
+    /* Render Pass 2: Composite native 2D CPU HUD (g_tex) over g_world without depth attachment */
+    SDL_GPUColorTargetInfo ct2 = { .texture = g_world, .load_op = SDL_GPU_LOADOP_LOAD,
+                                   .store_op = SDL_GPU_STOREOP_STORE };
+    rp = SDL_BeginGPURenderPass(cmd, &ct2, 1, NULL);
+    if (!rp) return 0;
+    float prm[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    SDL_BindGPUGraphicsPipeline(rp, g_comppipe);
+    SDL_GPUTextureSamplerBinding fb = { g_tex, g_near };
+    SDL_BindGPUFragmentSamplers(rp, 0, &fb, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+
+    *ow = w, *oh = h;
+    return 1;
+#else
+    (void)cmd; (void)w; (void)h; (void)ow; (void)oh;
+    return 0;
+#endif
 }
 
 /* ---- joyride's Pause & F1 settings over any GPU picture ------------------
@@ -1701,13 +1912,21 @@ static void present(int flip) {
 
     SDL_GPUTexture *pic = d3dpic ? d3dpic : (reuse_world ? g_world : g_tex);       /* what goes to the window */
     int pw = d3dpic ? dpw : (reuse_world ? g_ww : w), ph = d3dpic ? dph : (reuse_world ? g_wh : h);
+    int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
+    static int last_view3d_mode;
     if (!reuse_world) {
         if (bpp == 32) joyride_gbuf_size(pitch / 4, h);      /* texfilter.c and hwrender.c use this */
         const joyride_quad *quads;
         int nq = joyride_hw_quads(&quads);
         last_was_gpu = nq >= 0 || (last_was_gpu && !flip);
         if (nq >= 0) {                                       /* the world was drawn by the GPU */
-            if (hw_pass(cmd, quads, nq, w, h, &pw, &ph)) pic = g_world;
+            if (in_play && joyride_view3d_active() && view3d_pass(cmd, w, h, &pw, &ph)) {
+                pic = g_world;
+                last_view3d_mode = joyride_cfg.view3d;
+            } else if (hw_pass(cmd, quads, nq, w, h, &pw, &ph)) {
+                pic = g_world;
+                last_view3d_mode = JOYRIDE_VIEW_CLASSIC;
+            }
             joyride_hw_done();
         } else if (joyride_texfilter == 2 && filter_init()) {
             const uint32_t *gb;
@@ -1715,9 +1934,13 @@ static void present(int flip) {
             if (joyride_gbuf_frame(&gb, &gw, &gh) && gw >= w && gh >= h && filter_pass(cmd, gb, gw, gh, w, h)) pic = g_filt;
         }
         joyride_gbuf_done();
+    } else if (in_play && joyride_view3d_active() && last_view3d_mode != joyride_cfg.view3d) {
+        if (view3d_pass(cmd, w, h, &pw, &ph)) {
+            pic = g_world;
+            last_view3d_mode = joyride_cfg.view3d;
+        }
     }
     if (use_gpu_ovl) pic = overlay_pass(cmd, pic, pw, ph);   /* fast GPU-composited F1/Pause overlay */
-    int in_play = (joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && !joyride_movie_playing();
     if (in_play) joyride_guidance_step();
     int need_overlay = (in_play && joyride_cfg.radar > 0 && !joyride_map_open() && !joyride_overlay_open()) ||
                        (joyride_map_open() && !joyride_overlay_open()) ||
@@ -2010,6 +2233,16 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
     }
     if (sc == SDL_SCANCODE_M) {                          /* the city map (map.c) */
         if (down && !repeat) joyride_map_toggle();
+        return;
+    }
+    if (sc == SDL_SCANCODE_V && !joyride_overlay_open() && !joyride_map_open() &&
+        !joyride_pager_open() && !joyride_osk_open() && joyride_pad_in_play()) {
+        if (down && !repeat) joyride_view3d_cycle();
+        return;
+    }
+    if ((sc == SDL_SCANCODE_Q || sc == SDL_SCANCODE_E) && joyride_view3d_active() &&
+        !joyride_overlay_open() && !joyride_map_open() && !joyride_pager_open() && !joyride_osk_open()) {
+        if (down) joyride_view3d_look(sc == SDL_SCANCODE_Q ? +0.10f : -0.10f, 0.0f, 0);
         return;
     }
     if (sc == SDL_SCANCODE_EQUALS || sc == SDL_SCANCODE_KP_PLUS || sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS) {

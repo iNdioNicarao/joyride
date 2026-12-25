@@ -226,18 +226,67 @@ static int level(float v) { return v < 0.2f ? 0 : v < 0.45f ? 1 : v < 0.75f ? 2 
 
 static float g_aim_x, g_aim_y;             /* where the character last faced, by the sticks */
 static int g_aim_set;
+static int g_l3_long_hold;                 /* L3 held >=400ms without R3 -> horn in car */
 
 static void on_foot_modern(const pad_t *p, uint32_t rec) {
     uint32_t id = MEM32(rec + 0xA8) & 0xFFFF;
-    int h = MEM16(0x7284E0 + id * 256 + 0xA8) & 0x3FF;
+    uint32_t ped = 0x7284E0 + id * 256;
+    int h = MEM16(ped + 0xA8) & 0x3FF;
     float lm = hypotf(p->lx, p->ly), rm = hypotf(p->rx, p->ry);
+
+    if (joyride_view3d_active()) {
+        float cam_yaw = 0.0f;
+        if (!joyride_view3d_yaw(&cam_yaw)) cam_yaw = (float)h * 2.0f * (float)M_PI / 1024.0f;
+        int moving = lm > 0.25f;
+        int firing = !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST));
+        int lock_hold = (p->lt > 0.35f);
+        int entering_car = !moving && !firing && !lock_hold && (MEM32(ped + 0x70u) == 7u);
+        int fwd = 0, back = 0;
+
+        if (!joyride_wheel_open() && !entering_car) {
+            if (firing || lock_hold) {
+                float ang = joyride_lockon_gta1(id, (int32_t)MEM32(ped + 0x90), (int32_t)MEM32(ped + 0x94),
+                                                cam_yaw, lock_hold ? 1 : 0);
+                int target = (int)lrintf(ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+                if (moving) {
+                    if (p->ly > 0.30f) back = 3;
+                    else if (p->ly < -0.25f || fabsf(p->lx) > 0.35f) fwd = 3;
+                }
+            } else if (moving) {
+                if (joyride_cfg.view3d == JOYRIDE_VIEW_FIRST && p->ly > 0.45f && fabsf(p->lx) < 0.45f) {
+                    int target = (int)lrintf(cam_yaw * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                    if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+                    back = 3;
+                } else {
+                    float move_ang = cam_yaw - atan2f(p->lx, -p->ly);
+                    int target = (int)lrintf(move_ang * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                    if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+                    fwd = 3;
+                }
+            } else if (joyride_cfg.view3d == JOYRIDE_VIEW_FIRST) {
+                int target = (int)lrintf(cam_yaw * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
+                if (target != h) MEM16(ped + 0xA8) = (uint16_t)target, h = target;
+            }
+        }
+        steer(0);
+        throttle(fwd, back);
+        hold(C_FIRE, firing);
+        hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));
+        hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
+        hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)));
+        if (!joyride_cfg.combat_hud && joyride_net_driveby() >= 0) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));
+        if (joyride_net_driveby() >= 0) hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+        else hold(C_NEXT, 0);
+        return;
+    }
+
     int moving = lm > 0.3f, aiming = rm > 0.4f;
     if (aiming) g_aim_x = p->rx, g_aim_y = p->ry, g_aim_set = 1;
     else if (moving) g_aim_x = p->lx, g_aim_y = p->ly, g_aim_set = 1;
 
     /* the turn is instant: the ped faces the stick's direction this step
      * (its heading written, the game's turning left alone) */
-    uint32_t ped = 0x7284E0 + id * 256;
     int diff = 0, s = 0;
     int snap_hold = !aiming && ((p->lt > 0.35f) || !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
     int entering_car = !moving && !aiming && !snap_hold && (MEM32(ped + 0x70u) == 7u);
@@ -292,7 +341,14 @@ static void on_foot_modern(const pad_t *p, uint32_t rec) {
  * steers again. Returns 1 while it is turning the turret. */
 static int turret(const pad_t *p, uint32_t car) {
     if (MEM16(car + 0x22) != 0x25 || hypotf(p->rx, p->ry) < 0.4f) return 0;
-    int target = (int)lrintf(atan2f(p->rx, p->ry) * 1024.0f / (2.0f * (float)M_PI));
+    int target;
+    if (joyride_view3d_active()) {
+        float cy = 0.0f;
+        if (!joyride_view3d_yaw(&cy)) return 0;
+        target = (int)lrintf(cy * 1024.0f / (2.0f * (float)M_PI));
+    } else {
+        target = (int)lrintf(atan2f(p->rx, p->ry) * 1024.0f / (2.0f * (float)M_PI));
+    }
     int want = (target - (int)MEM16(car + 0x268)) & 0x3FF;
     int diff = ((want - (int)(MEM16(car + 0xF0) & 0x3FF) + 512) & 0x3FF) - 512;
     if (diff > -16 && diff < 16) return 0;
@@ -553,7 +609,7 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
             int pad_steer = 0;
             int rev_steer = (v_fwd < -0.40f) || (g_l2_state == L2_REVERSE && v_fwd <= 0.25f);
 
-            if (joyride_cfg.steer_mode) {
+            if (joyride_cfg.steer_mode && !joyride_view3d_active()) {
                 float sm = hypotf(p->lx, p->ly);
                 float sm_eff = (sm <= 0.18f) ? 0.0f : (sm >= 1.0f ? 1.0f : (sm - 0.18f) / 0.82f);
                 if (sm_eff > 0.0f) {
@@ -612,7 +668,7 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
         if (!aiming) {
             int car_h = MEM16(car + 0x268u) & 0x3FF;
             int s = 0;
-            if (joyride_cfg.steer_mode && !reversing) {
+            if (joyride_cfg.steer_mode && !reversing && !joyride_view3d_active()) {
                 float sm = hypotf(p->lx, p->ly);
                 if (sm > 0.24f) {
                     int want = (int)lrintf(atan2f(p->lx, p->ly) * 1024.0f / (2.0f * (float)M_PI)) & 0x3FF;
@@ -655,7 +711,7 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
     hold(C_FIRE, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_WEST)));
     hold(C_JUMP, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_SOUTH)));     /* handbrake */
     hold(C_ENTER, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)));
-    int horn_l3 = (p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK));
+    int horn_l3 = g_l3_long_hold && (p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && !(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK));
     if (!aiming) hold(C_SPECIAL, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_EAST)) || horn_l3);
     if (!joyride_cfg.combat_hud) hold(C_PREV, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)));    /* the weapon, for drive-bys */
     hold(C_NEXT, !!(p->buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
@@ -959,8 +1015,8 @@ void joyride_pad_shutdown(void) {
 
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
-    static uint64_t r3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms, ddn_spray_ms;
-    static int r3_fired, share_fired, l1_tap_steps, tri_retry_fired, ddn_spray_fired;
+    static uint64_t r3_down_ms, l3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms, ddn_spray_ms;
+    static int r3_fired, l3_combo, share_fired, l1_tap_steps, tri_retry_fired, ddn_spray_fired;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
@@ -978,7 +1034,7 @@ void joyride_pad_input(uint32_t word) {
     g_last_pad = p;
     if (!p.present) {
         joyride_gta1_plus_post_input(word);
-        prev = 0; r3_down_ms = share_down_ms = 0; return;
+        prev = 0; r3_down_ms = l3_down_ms = share_down_ms = 0; l3_combo = g_l3_long_hold = 0; return;
     }
     if (joyride_quit_asking()) {                            /* the game's "Ya want out?": A Enter, B Esc */
         uint32_t pr = p.buttons & ~prev, rl = prev & ~p.buttons;
@@ -1022,7 +1078,7 @@ void joyride_pad_input(uint32_t word) {
             joyride_map_toggle();
             joyride_pause_toggle();
         }
-        r3_down_ms = share_down_ms = 0;
+        r3_down_ms = l3_down_ms = share_down_ms = 0; l3_combo = g_l3_long_hold = 0;
         prev = p.buttons;
         return;
     }
@@ -1041,7 +1097,7 @@ void joyride_pad_input(uint32_t word) {
             joyride_pager_close();
             joyride_pause_toggle();
         }
-        r3_down_ms = share_down_ms = tri_retry_ms = 0;
+        r3_down_ms = l3_down_ms = share_down_ms = tri_retry_ms = 0; l3_combo = g_l3_long_hold = 0;
         prev = p.buttons;
         return;
     }
@@ -1086,6 +1142,36 @@ void joyride_pad_input(uint32_t word) {
             MEM8(0x5135F0u) = 0;
         }
     }
+    /* L3 tap (<400ms, without R3) = cycle 3D Perspective (Classic / 3rd-Person / 1st-Person);
+     * L3 hold (>=400ms, without R3) in car = horn; L3+R3 stays F1 Settings. */
+    if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
+        l3_combo = 1;
+        g_l3_long_hold = 0;
+    }
+    if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
+        l3_down_ms = now;
+        l3_combo = !!(p.buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK));
+        g_l3_long_hold = 0;
+    }
+    if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) && l3_down_ms && !l3_combo && now - l3_down_ms >= 400u) {
+        g_l3_long_hold = 1;
+    }
+    if (released & BTN(SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
+        if (l3_down_ms && !l3_combo && now - l3_down_ms < 400u) {
+            joyride_view3d_cycle();
+            ds4_rumble(8000, 14000, 35);
+        }
+        l3_down_ms = 0; l3_combo = 0; g_l3_long_hold = 0;
+    }
+
+    /* Right stick drives smooth 3D camera orbit / look when 3D view is active */
+    if (joyride_view3d_active() && !joyride_wheel_open() && pstate <= 2u) {
+        float rx_l = dead(p.rx, 0.12f);
+        float ry_l = dead(p.ry, 0.12f);
+        if (rx_l != 0.0f || ry_l != 0.0f)
+            joyride_view3d_look(-rx_l * 0.075f, -ry_l * 0.055f, 0);
+    }
+
     if (pstate > 2u) {
         steer(0);
         throttle(0, 0);
@@ -1142,6 +1228,7 @@ void joyride_pad_input(uint32_t word) {
         if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) && r3_down_ms && !r3_fired && now - r3_down_ms >= 400u) {
             r3_fired = 1;
             joyride_camera_zoom_reset();
+            if (joyride_view3d_active()) joyride_view3d_look(0.0f, 0.0f, 1);
             ds4_rumble(10000, 16000, 45);
         }
         if (released & BTN(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {

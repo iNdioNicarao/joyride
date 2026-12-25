@@ -69,6 +69,8 @@ void joyride_gbuf_done(void);
 void joyride_gbuf_stats(int *pages, int *pals, int *resets, int *mid, int *midpal);
 extern int joyride_tex_gpu_pages;           /* layers of the GPU's page texture */
 void joyride_gbuf_forget(void);
+uint32_t joyride_tex_page_slot(uint32_t page);
+uint32_t joyride_tex_pal_slot(uint32_t pal);
 
 /* the screen size in play (display.c): setup after boot, before run, with
  * the size wanted (0 x 0: the game's own); request from the overlay; apply
@@ -209,6 +211,7 @@ uint32_t joyride_zoom_height(uint32_t z);
 void joyride_smooth_offset(float *x, float *y);
 int  joyride_smooth_frame_kind(void);     /* the camera's rounding (smooth.c) */
 int  joyride_smooth_sprite_drawn(uint32_t sprite_va, float out_xyz[3]);
+int  joyride_smooth_sprite_pose(uint32_t sprite_va, float out_xyz[3], float *out_ang_rad);
 int  joyride_camera_drawn_view(float out[8]);        /* vcx, vcy, vw, vh, cam_x, cam_y, cam_z_st, scale */
 int  joyride_map_has_roof_above(int bx, int by, int player_z_px);
 int  joyride_map_is_solid_wall(int bx, int by, int z_px);
@@ -346,6 +349,12 @@ enum {
     JOYRIDE_LIGHT_COUNT = 3
 };
 enum {
+    JOYRIDE_VIEW_CLASSIC = 0,
+    JOYRIDE_VIEW_CHASE   = 1,
+    JOYRIDE_VIEW_FIRST   = 2,
+    JOYRIDE_VIEW_COUNT   = 3
+};
+enum {
     JOYRIDE_RES_AUTO    = 0,   /* Auto Full Screen: matches active display (16:10 laptop or 16:9 HDMI TV) */
     JOYRIDE_RES_SCALE1X = 1,   /* 1x Base (~480p full-screen widescreen at active display aspect) */
     JOYRIDE_RES_SCALE2X = 2,   /* 2x Render (~720p/800p full-screen widescreen at active display aspect) */
@@ -398,6 +407,7 @@ typedef struct {
     int hearts;             /* 5-heart on-foot health buffer + Stop, Drop & Roll fire extinguish (GTA1/London) */
     int smash_props;        /* drive-through thin street furniture: poles/signs/hydrants (GTA1/London) */
     int trams;              /* restore DMA Design's cut San Andreas streetcars/trams (GTA1) */
+    int view3d;             /* 3dSen-style 3D perspective camera (0 classic, 1 3rd-person chase, 2 1st-person) */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_quit_to_os(int to_desktop);        /* save cfg, stop pad/dplay, exit cleanly */
@@ -415,6 +425,47 @@ const char *joyride_autozoom_key(int mode);
 const char *joyride_autozoom_label(int mode);
 const char *joyride_lighting_key(int mode);
 const char *joyride_lighting_label(int mode);
+const char *joyride_view3d_key(int mode);
+const char *joyride_view3d_label(int mode);
+
+/* 3dSen-style 3D perspective world & voxel-sprite renderer (src/platform/view3d.c) */
+#define JOYRIDE_V3D_KEYED    2u
+#define JOYRIDE_V3D_BLEND    4u
+#define JOYRIDE_V3D_EMISSIVE 64u
+#define JOYRIDE_V3D_UNTEX    128u
+typedef struct {
+    float x, y, z;          /* world position (wx, wy, z_up) */
+    float u, v;             /* page texel coordinates (0..256) */
+    uint16_t tlo_x, tlo_y;  /* texel clamp min inside 256x256 page */
+    uint16_t thi_x, thi_y;  /* texel clamp max inside 256x256 page */
+    uint32_t page, pal;     /* g_pages layer, g_pals row (or packed RGBA8 when UNTEX) */
+    uint32_t mode;          /* JOYRIDE_V3D_* flags */
+    float shade, alpha;     /* directional 3D face shading & alpha */
+} joyride_v3d_vert_t;       /* 48 bytes exact */
+
+typedef struct {
+    float pos_rad[4];       /* wx, wy, z_up, radius */
+    float col_int[4];       /* r, g, b, intensity */
+} joyride_v3d_light_t;
+#define JOYRIDE_V3D_MAX_LIGHTS 16
+
+typedef struct {
+    float sky_top[4];       /* zenith RGB + lighting mode (0 day, 1 dusk, 2 night) */
+    float sky_hor[4];       /* horizon/fog RGB + time_s */
+    float fog_prm[4];       /* fog_start, fog_end, filter_mode, n_lights */
+    float cam_pos[4];       /* cam_x, cam_y, cam_z_up, ambient_scale */
+    joyride_v3d_light_t lights[JOYRIDE_V3D_MAX_LIGHTS];
+} joyride_v3d_fs_ubo_t;
+
+int  joyride_view3d_active(void);
+void joyride_view3d_cycle(void);
+void joyride_view3d_look(float dyaw_rad, float dpitch_rad, int reset_behind);
+int  joyride_view3d_yaw(float *yaw_rad_out);
+int  joyride_view3d_project(float wx, float wy, float wz_guest, int sw, int sh, float *sx_out, float *sy_out);
+int  joyride_view3d_build(int sw, int sh,
+                          const joyride_v3d_vert_t **opaque_out, int *n_opaque_out,
+                          const joyride_v3d_vert_t **blend_out,  int *n_blend_out,
+                          float mvp_col_major[16], joyride_v3d_fs_ubo_t *fs_ubo);
 void joyride_toast(const char *fmt, ...);
 int  joyride_toast_active(void);
 const char *joyride_toast_text(uint8_t *alpha_out);

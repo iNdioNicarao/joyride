@@ -171,6 +171,7 @@ static void grow(joyride_quad *q) {
 /* 0x496CF0's entry: 1 = captured (the fill is skipped) */
 int joyride_hw_polygon(void) {
     if (!g_drawing) return 0;
+    if (joyride_view3d_active()) return 1;
     uint32_t p = MEM32(0x78E8C0);
     uint32_t type = MEM16(p + 2), n = MEM16(p + 6), tex = MEM32(p + 8);
     if (n < 3 || n > 4) return 0;
@@ -214,6 +215,7 @@ static joyride_quad *wall(uint32_t axis) {
 /* 0x49A78C's entry: horizontal spans */
 int joyride_hw_hwall(void) {
     if (!g_drawing) return 0;
+    if (joyride_view3d_active()) return 1;
     joyride_quad *q = wall(0);
     if (!q) return 0;
     int32_t c60 = (int32_t)MEM32(0x4B8C60), c64 = (int32_t)MEM32(0x4B8C64), c68 = (int32_t)MEM32(0x4B8C68),
@@ -232,6 +234,7 @@ int joyride_hw_hwall(void) {
 /* 0x49ABDC's entry: vertical spans */
 int joyride_hw_vwall(void) {
     if (!g_drawing) return 0;
+    if (joyride_view3d_active()) return 1;
     joyride_quad *q = wall(JOYRIDE_QUAD_VERTICAL);
     if (!q) return 0;
     int32_t c60 = (int32_t)MEM32(0x4B8C60), c64 = (int32_t)MEM32(0x4B8C64), c70 = (int32_t)MEM32(0x4B8C70),

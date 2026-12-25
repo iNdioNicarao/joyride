@@ -87,6 +87,7 @@ joyride_settings joyride_cfg = {
     .hearts = 1,
     .smash_props = 1,
     .trams = 1,
+    .view3d = JOYRIDE_VIEW_CLASSIC,
 };
 static char g_path[4096];
 
@@ -226,6 +227,27 @@ static int parse_lighting(const char *val) {
         return JOYRIDE_LIGHT_NIGHT;
     int n = atoi(val);
     return (n >= 0 && n < JOYRIDE_LIGHT_COUNT) ? n : JOYRIDE_LIGHT_DAY;
+}
+
+static const char *const k_view3d_keys[JOYRIDE_VIEW_COUNT]   = { "classic", "chase", "first" };
+static const char *const k_view3d_labels[JOYRIDE_VIEW_COUNT] = { "Classic Top-Down", "3dSen 3rd-Person", "3dSen 1st-Person" };
+
+const char *joyride_view3d_key(int mode) {
+    return (mode >= 0 && mode < JOYRIDE_VIEW_COUNT) ? k_view3d_keys[mode] : "classic";
+}
+const char *joyride_view3d_label(int mode) {
+    return (mode >= 0 && mode < JOYRIDE_VIEW_COUNT) ? k_view3d_labels[mode] : "Classic Top-Down";
+}
+static int parse_view3d(const char *val) {
+    if (!val || !*val) return JOYRIDE_VIEW_CLASSIC;
+    if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "classic") || !strcmp(val, "topdown") || !strcmp(val, "2d"))
+        return JOYRIDE_VIEW_CLASSIC;
+    if (!strcmp(val, "1") || !strcmp(val, "chase") || !strcmp(val, "3rd") || !strcmp(val, "tps") || !strcmp(val, "third"))
+        return JOYRIDE_VIEW_CHASE;
+    if (!strcmp(val, "2") || !strcmp(val, "first") || !strcmp(val, "1st") || !strcmp(val, "fps") || !strcmp(val, "hood"))
+        return JOYRIDE_VIEW_FIRST;
+    int n = atoi(val);
+    return (n >= 0 && n < JOYRIDE_VIEW_COUNT) ? n : JOYRIDE_VIEW_CLASSIC;
 }
 
 static const char *const k_res_mode_keys[] = {
@@ -521,6 +543,7 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "hearts")) joyride_cfg.hearts = atoi(val) != 0;
         else if (!strcmp(key, "smash_props")) joyride_cfg.smash_props = atoi(val) != 0;
         else if (!strcmp(key, "trams")) joyride_cfg.trams = atoi(val) != 0;
+        else if (!strcmp(key, "view3d")) joyride_cfg.view3d = parse_view3d(val);
         else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
         else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
         else if (!strcmp(key, "gta1_cheats")) joyride_cfg.gta1_cheats = gta1_cheat_bits(val);
@@ -594,6 +617,7 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_HEARTS")) && *e) joyride_cfg.hearts = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_SMASH_PROPS")) && *e) joyride_cfg.smash_props = *e != '0' && strcmp(e, "off") != 0;
     if ((e = getenv("JOYRIDE_TRAMS")) && *e) joyride_cfg.trams = *e != '0' && strcmp(e, "off") != 0;
+    if ((e = getenv("JOYRIDE_VIEW3D")) && *e) joyride_cfg.view3d = parse_view3d(e);
     if ((e = getenv("JOYRIDE_GTA1_CHEATS"))) joyride_cfg.gta1_cheats = gta1_cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
@@ -653,6 +677,7 @@ void joyride_config_save(void) {
     fprintf(f, "hearts=%d\n", joyride_cfg.hearts);
     fprintf(f, "smash_props=%d\n", joyride_cfg.smash_props);
     fprintf(f, "trams=%d\n", joyride_cfg.trams);
+    fprintf(f, "view3d=%s\n", joyride_view3d_key(joyride_cfg.view3d));
     fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
     fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
     fprintf(f, "gta1_cheats=");
@@ -670,7 +695,7 @@ void joyride_config_save(void) {
 /* ---- the menu ------------------------------------------------------------ */
 
 /* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
+enum { ITEM_RES, ITEM_VIEW3D, ITEM_FOV, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_CRT, ITEM_VOODOO, ITEM_LIGHTING, ITEM_AIRPLAY, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
        ITEM_CONTROLS, ITEM_HANDLING, ITEM_STEER_MODE, ITEM_STEER_ASSIST, ITEM_RUMBLE, ITEM_RADAR, ITEM_GUIDANCE, ITEM_PITCH, ITEM_LOOKAHEAD, ITEM_AUTOZOOM, ITEM_AIMASSIST, ITEM_COMBAT_HUD, ITEM_TAKEDOWNS, ITEM_AUDIO_CUES, ITEM_TAME_ALARMS, ITEM_MODS,
        ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY, ITEM_TIMERS, ITEM_FORGIVING, ITEM_HEARTS, ITEM_SMASH_PROPS, ITEM_TRAMS,
        ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA1/London or GTA2 cheats */
@@ -711,7 +736,7 @@ static int item_on(int i) {
     if (i == ITEM_QUIT_LAUNCHER) return from_launcher();
     if (i == ITEM_RESUME || i == ITEM_EXIT_OS) return 1;
     if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
-    return !(i == ITEM_LIGHTING || i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
+    return !(i == ITEM_VIEW3D || i == ITEM_LIGHTING || i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY || i == ITEM_TIMERS || i == ITEM_FORGIVING || i == ITEM_HEARTS || i == ITEM_SMASH_PROPS || i == ITEM_TRAMS || i == ITEM_PITCH || i == ITEM_TAKEDOWNS || i == ITEM_AUDIO_CUES || i == ITEM_TAME_ALARMS);
 }
 static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
 static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
@@ -871,6 +896,11 @@ static void change(int dir) {
     case ITEM_RES:
         g_size_i = (g_size_i + dir + g_nmodes) % g_nmodes;
         apply_size();
+        break;
+    case ITEM_VIEW3D:
+        joyride_cfg.view3d = (joyride_cfg.view3d + dir + JOYRIDE_VIEW_COUNT) % JOYRIDE_VIEW_COUNT;
+        joyride_config_save();
+        g_need_world_redraw = 1;
         break;
     case ITEM_FOV: {
         int n = (int)(sizeof k_fov_steps / sizeof *k_fov_steps), cur = 1;
@@ -1263,6 +1293,10 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             snprintf(label, 32, "Resolution");
             size_name(g_size_i, val, 64);
             break;
+        case ITEM_VIEW3D:
+            snprintf(label, 32, "3D perspective");
+            snprintf(val, 64, "%s", joyride_view3d_label(joyride_cfg.view3d));
+            break;
         case ITEM_FOV:
             snprintf(label, 32, "View area (FOV)");
             snprintf(val, 64, "%s", fov_label(joyride_zoom_get_index()));
@@ -1570,7 +1604,9 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
     int ps = joyride_pad_is_playstation();
     SDL_RenderDebugText(r, x, y,
-        (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS)
+        (g_sel == ITEM_VIEW3D)
+            ? (ps ? "L3 / V: cycle Classic, 3dSen 3rd-Person & 1st-Person" : "V / L3: cycle Classic, 3dSen 3rd-Person & 1st-Person")
+        : (g_sel == ITEM_QUIT_LAUNCHER || g_sel == ITEM_EXIT_OS)
             ? (ps ? "Cross/Enter: quit now  Circle/Esc: close" : "Enter/A: quit now  Esc/B: close")
             : (ps ? "D-Pad/Arrows: change live  Circle/Esc: close" : "Arrows: change live  Esc/B: close"));
 

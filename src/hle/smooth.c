@@ -153,6 +153,26 @@ int joyride_smooth_sprite_drawn(uint32_t sprite_va, float out_xyz[3]) {
     return 0;
 }
 
+int joyride_smooth_sprite_pose(uint32_t sprite_va, float out_xyz[3], float *out_ang_rad) {
+    if (!sprite_va || !out_xyz || !joyride_smooth) return 0;
+    uint32_t h = (sprite_va * 2654435761u) >> 19;
+    for (int i = 0; i < 16; i++) {
+        const obj_t *o = &g_obj[(h + (uint32_t)i) & (NOBJ - 1)];
+        if (o->addr == sprite_va && o->has_prev && o->stamp + 1 >= g_step) {
+            for (int k = 0; k < 3; k++)
+                out_xyz[k] = (float)lerp(o->prev[k], o->cur[k], g_t_drawn) / 65536.0f;
+            if (out_ang_rad) {
+                int d = ((int)o->ca - (int)o->pa) & 0x3FF;
+                if (d >= 0x200) d -= 0x400;
+                float ang = (float)o->pa + (float)d * ((float)g_t_drawn / 65536.0f);
+                *out_ang_rad = ang * (6.28318530718f / 1024.0f);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* 0x47C050 entry and exit: one sprite object (and what is attached to it) */
 #define SDEPTH 64
 static uint32_t g_saddr[SDEPTH];

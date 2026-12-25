@@ -276,6 +276,7 @@ static float live_spawn_margin(void) {
     else if (joyride_cfg.pitch == 1) m += 0.22f;
     if (joyride_cfg.lookahead) m += 0.14f;
     if (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_STEADY) m += 0.08f;
+    if (joyride_game == 1 && joyride_cfg.view3d > JOYRIDE_VIEW_CLASSIC && m < 2.15f) m = 2.15f;
     return m;
 }
 

@@ -896,6 +896,8 @@ int joyride_osk_pad(uint32_t buttons, uint32_t pressed, float lx, float ly) {
 /* ---- full-frame HUD overlay drawing (beacons, map HUD, recall, OSK, toast) */
 
 static int project_world(float wx, float wy, float wz_offset, int w, int h, float *vx_out, float *vy_out) {
+    if (joyride_game == 1 && joyride_view3d_active())
+        return joyride_view3d_project(wx, wy, 255.0f + wz_offset, w, h, vx_out, vy_out);
     if (joyride_game == 2) {
         uint32_t cam = MEM32(0x5E3CC4u);
         if (!valid_guest_ptr(cam)) return 0;
@@ -1416,6 +1418,7 @@ static int player_is_under_roof(float *wx_out, float *wy_out, int *on_foot_out, 
 }
 
 static void draw_underpass_xray(SDL_Renderer *r, int w, int h) {
+    if (joyride_view3d_active()) return;
     float wx = 0, wy = 0, head = 0, corners[4][2];
     int on_foot = 0;
     if (!player_is_under_roof(&wx, &wy, &on_foot, &head, corners)) return;
@@ -1499,7 +1502,22 @@ static void draw_beacons(SDL_Renderer *r, int w, int h) {
 
     for (int i = 0; i < n; i++) {
         float vx, vy;
-        if (!project_objective(obj[i], w, h, &vx, &vy)) continue;
+        if (!project_objective(obj[i], w, h, &vx, &vy)) {
+            if (joyride_game == 1 && joyride_view3d_active()) {
+                float cyaw = 0.0f;
+                joyride_view3d_yaw(&cyaw);
+                float rgt_x = -cosf(cyaw), rgt_y = sinf(cyaw);
+                float dxw = (obj[i][0] - pl[0]) * 16384.0f, dyw = (obj[i][1] - pl[1]) * 16384.0f;
+                float sr = dxw * rgt_x + dyw * rgt_y;
+                float d = hypotf(dxw, dyw);
+                float s = d > 1.0f ? (sr / d) : (sr >= 0.0f ? 1.0f : -1.0f);
+                if (fabsf(s) < 0.25f) s = (s >= 0.0f) ? 0.25f : -0.25f;
+                vx = (float)w * 0.5f + s * (float)w * 1.4f;
+                vy = (float)h * 1.35f;
+            } else {
+                continue;
+            }
+        }
         float dist_m = hypotf(obj[i][0] - pl[0], obj[i][1] - pl[1]) * 256.0f * 5.0f;
         char dbuf[20];
         if (dist_m < 6.0f) snprintf(dbuf, sizeof dbuf, "HERE");
@@ -2094,6 +2112,28 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
         }
     }
 
+    int is_v3d = joyride_view3d_active();
+    int is_fps = is_v3d && (joyride_cfg.view3d == JOYRIDE_VIEW_FIRST);
+    if (is_v3d && (on_foot || is_tank)) {
+        float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
+        float gap = 3.5f, arm = 7.5f;
+        int locked = (now < g_lock_until_ms);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 210);
+        draw_thick_line(r, cx - arm - 1.0f, cy, cx - gap + 1.0f, cy);
+        draw_thick_line(r, cx + gap - 1.0f, cy, cx + arm + 1.0f, cy);
+        draw_thick_line(r, cx, cy - arm - 1.0f, cx, cy - gap + 1.0f);
+        draw_thick_line(r, cx, cy + gap - 1.0f, cx, cy + arm + 1.0f);
+        if (locked) SDL_SetRenderDrawColor(r, 255, 65, 55, 250);
+        else if (wpn == 3u || is_tank) SDL_SetRenderDrawColor(r, 255, 195, 55, 240);
+        else SDL_SetRenderDrawColor(r, 245, 250, 255, 235);
+        SDL_RenderLine(r, cx - arm, cy, cx - gap, cy);
+        SDL_RenderLine(r, cx + gap, cy, cx + arm, cy);
+        SDL_RenderLine(r, cx, cy - arm, cx, cy - gap);
+        SDL_RenderLine(r, cx, cy + gap, cx, cy + arm);
+        SDL_FRect dot = { cx - 1.0f, cy - 1.0f, 2.0f, 2.0f };
+        SDL_RenderFillRect(r, &dot);
+    }
+
     if ((on_foot && wpn >= 1u && ammo > 0u) || is_tank) {
         float dx = sinf(aim_ang), dy = cosf(aim_ang);
         if (on_foot && wpn == JOYRIDE_WPN_FIREBOMB && !is_tank) {
@@ -2143,7 +2183,8 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
             float ld = hypotf(g_lock_wx - ox, g_lock_wy - oy);
             if (ld > 16.0f && ld < hit) hit = ld;
         }
-        /* Dotted Hotline-Miami laser sight + crisp reticle */
+        /* Dotted Hotline-Miami laser sight + crisp reticle (omitted in 1st-person where crosshair aims) */
+        if (!is_fps) {
         for (float t = 18.0f; t < hit; t += 24.0f) {
             float t2 = t + 11.0f < hit ? t + 11.0f : hit;
             float sx0, sy0, sx1, sy1;
@@ -2155,6 +2196,7 @@ static void draw_combat_hud(SDL_Renderer *r, int w, int h) {
                 SDL_SetRenderDrawColor(r, lr, lg, lb, 165);
                 SDL_RenderLine(r, sx0, sy0, sx1, sy1);
             }
+        }
         }
         float hx, hy;
         if (project_world(ox + dx * hit, oy + dy * hit, 0.0f, w, h, &hx, &hy)) {
@@ -2416,6 +2458,8 @@ static void draw_street_turn_arrows(SDL_Renderer *r, int w, int h) {
             if (!project_world(cx - fx * (step_len * 0.45f) + rx * half_w, cy - fy * (step_len * 0.45f) + ry * half_w, 0.0f, w, h, &l_x, &l_y)) continue;
             if (!project_world(cx - fx * (step_len * 0.45f) - rx * half_w, cy - fy * (step_len * 0.45f) - ry * half_w, 0.0f, w, h, &r_x, &r_y)) continue;
             if (!project_world(cx + fx * (step_len * 0.08f), cy + fy * (step_len * 0.08f), 0.0f, w, h, &mid_x, &mid_y)) continue;
+            if (joyride_view3d_active() && (hypotf(tip_x - l_x, tip_y - l_y) > (float)w * 0.45f ||
+                                            hypotf(tip_x - r_x, tip_y - r_y) > (float)w * 0.45f)) continue;
             float al = (c == 1 ? 0.58f : 0.42f) + pulse * 0.22f;
             SDL_Vertex v1[3] = {
                 { { tip_x, tip_y }, { 1.0f, 0.86f, 0.22f, al }, { 0, 0 } },
@@ -3546,7 +3590,7 @@ int joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_p
             } else {
                 draw_street_turn_arrows(r, w, h);
                 draw_underpass_xray(r, w, h);
-                draw_flying_firebombs(r, w, h);
+                if (!joyride_view3d_active()) draw_flying_firebombs(r, w, h);
                 draw_combat_hud(r, w, h);
                 draw_threat_cues(r, w, h);
                 if (joyride_cfg.guidance) draw_beacons(r, w, h);
