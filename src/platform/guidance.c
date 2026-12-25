@@ -673,7 +673,7 @@ void joyride_guidance_step(void) {
             if (cid == prev_car_id && dsteps > 0 && dsteps <= 6) {
                 float dist = hypotf(cx - prev_cx1, cy - prev_cy1) / (float)dsteps;
                 if (dist < 180.0f) {
-                    float norm = (dist - 3.5f) / 22.0f;
+                    float norm = (dist - 3.5f) / 19.5f;
                     joyride_autozoom_step_speed(norm);
                 }
             }

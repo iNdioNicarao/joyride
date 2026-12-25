@@ -169,17 +169,49 @@ static int gta1_player_z_px(int *on_foot_out, uint32_t *id_out) {
     return pz;
 }
 
+/* Tunable asymmetric high-speed zoom-out ceiling & rate constants.
+ * MAX_PULLBACK = 0.26 -> 1 / 0.74 = 1.351x (+35% viewable span at top speed);
+ * STEADY_PULLBACK = 0.22 -> 1 / 0.78 = 1.282x (+28% span, without 1997 Z-pump). */
+#define AUTOZOOM_MAX_PULLBACK_STEADY 0.22f
+#define AUTOZOOM_MAX_PULLBACK_SUBTLE 0.26f
+#define AUTOZOOM_ACCEL_RATE          3.2f   /* brisk zoom-out under acceleration (1/s) */
+#define AUTOZOOM_BRAKE_RATE          0.85f  /* gradual zoom-in when braking/stopped (1/s) */
+#define AUTOZOOM_PEAK_HOLD_MS        320u   /* hold high-speed zoom briefly across quick brake taps */
+
+static uint64_t g_az_prev_ms;
+static uint64_t g_az_hold_until_ms;
+
 void joyride_autozoom_step_speed(float speed_norm) {
     if (speed_norm < 0.0f) speed_norm = 0.0f;
     if (speed_norm > 1.0f) speed_norm = 1.0f;
-    float target = (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_SUBTLE) ? (1.0f - 0.14f * speed_norm) : 1.0f;
-    float alpha = target < g_autozoom ? 0.045f : 0.018f;      /* gentle pull-back, ultra-steady hold */
-    g_autozoom += (target - g_autozoom) * alpha;
-    if (fabsf(g_autozoom - target) < 0.002f) g_autozoom = target;
+    /* Smooth S-curve so low-speed city maneuvering stays tight while high speeds open wide */
+    float shaped = speed_norm * speed_norm * (3.0f - 2.0f * speed_norm);
+    float max_pull = (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_SUBTLE) ? AUTOZOOM_MAX_PULLBACK_SUBTLE
+                   : (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_STEADY) ? AUTOZOOM_MAX_PULLBACK_STEADY
+                   : 0.0f;
+    float target = 1.0f - max_pull * shaped;
+    uint64_t now = (uint64_t)hle_ticks_ms();
+    float dt = (g_az_prev_ms && now > g_az_prev_ms) ? (float)(now - g_az_prev_ms) * 0.001f : (1.0f / 23.333f);
+    if (dt > 0.12f) dt = 0.043f;
+    g_az_prev_ms = now;
+
+    if (target < g_autozoom) {
+        /* Accelerating: zoom out briskly and refresh brief peak hold */
+        float a = 1.0f - expf(-AUTOZOOM_ACCEL_RATE * dt);
+        g_autozoom += (target - g_autozoom) * a;
+        if (speed_norm > 0.35f) g_az_hold_until_ms = now + AUTOZOOM_PEAK_HOLD_MS;
+    } else if (target > g_autozoom) {
+        /* Braking / slowing: hold briefly, then ease back in gradually */
+        if (now >= g_az_hold_until_ms) {
+            float a = 1.0f - expf(-AUTOZOOM_BRAKE_RATE * dt);
+            g_autozoom += (target - g_autozoom) * a;
+        }
+    }
+    if (fabsf(g_autozoom - target) < 0.0015f) g_autozoom = target;
 }
 
 float joyride_autozoom_factor(void) {
-    return (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_SUBTLE) ? g_autozoom : 1.0f;
+    return (joyride_cfg.autozoom == JOYRIDE_AUTOZOOM_CLASSIC) ? 1.0f : g_autozoom;
 }
 
 uint32_t joyride_view_scale(uint32_t view_h, uint32_t zoom, uint32_t scale) {

@@ -204,6 +204,13 @@ void joyride_smooth_sprite_out(void) {
 
 /* ---- the camera ------------------------------------------------------- */
 
+/* Tunable camera look-ahead critically damped spring & deadzone constants */
+#define CAMERA_LOOKAHEAD_SPRING_OMEGA 5.5   /* rad/s critically damped spring frequency */
+#define CAMERA_LOOKAHEAD_DEADZONE_DEG 4.5   /* deg straightaway angular deadzone */
+#define CAMERA_LOOKAHEAD_LAT_DEADZONE 1.25  /* px/step lateral velocity deadzone */
+#define CAMERA_LOOKAHEAD_MIN_SPEED    4.5   /* px/step minimum speed to engage look-ahead */
+#define CAMERA_LOOKAHEAD_MAX_OFFSET   148.0 /* max world-pixel look-ahead displacement */
+
 static const int k_cam[] = { 0x18, 0x1C, 0x20, 0x24, 0x28 };
 #define NCAM (int)(sizeof k_cam / sizeof *k_cam)
 static int32_t g_cprev[NCAM], g_ccur[NCAM], g_csave[NCAM];
@@ -212,7 +219,13 @@ static int g_cam_modified;
 static uint32_t g_cstamp = ~0u;
 static int g_chas;
 static double g_look_x, g_look_y;
-static double g_pitch_scale = 1.0;
+static double g_look_prev_x, g_look_prev_y;
+static double g_look_vx, g_look_vy;
+static double g_axis_x, g_axis_y;
+static int g_axis_valid;
+static uint32_t g_vel_cid = 0xFFFFFFFFu;
+static double g_vel_cx, g_vel_cy;
+static double g_pitch_scale = 1.0, g_pitch_prev = 1.0;
 static float g_drawn_view[8];
 static int g_drawn_valid;
 
@@ -237,32 +250,102 @@ static void camera_apply(void) {
         g_cstamp = g_step;
         if (g_chas && (abs(g_ccur[1] - g_cprev[1]) > 64 * 8 || abs(g_ccur[2] - g_cprev[2]) > 64 * 8)) {
             g_chas = 0;
-            g_look_x = g_look_y = 0.0;
+            g_look_x = g_look_y = g_look_prev_x = g_look_prev_y = 0.0;
+            g_look_vx = g_look_vy = 0.0;
+            g_axis_valid = 0;
+            g_vel_cid = 0xFFFFFFFFu;
         }
-        /* Smoothed high-speed velocity look-ahead when driving */
-        int driving = MEM32(v + 0xA4u) != 2u;
-        if (joyride_cfg.lookahead && driving && g_chas) {
-            double dx = (double)(g_ccur[1] - g_cprev[1]);
-            double dy = (double)(g_ccur[2] - g_cprev[2]);
-            double sp = hypot(dx, dy);
-            if (sp < 160.0) {
-                double tx = dx * 5.2, ty = dy * 5.2;
-                double mag = hypot(tx, ty);
-                if (mag > 140.0) { tx *= 140.0 / mag; ty *= 140.0 / mag; }
-                g_look_x += (tx - g_look_x) * 0.12;
-                g_look_y += (ty - g_look_y) * 0.12;
+        g_look_prev_x = g_look_x;
+        g_look_prev_y = g_look_y;
+        g_pitch_prev = g_pitch_scale;
+
+        /* Decouple camera look-ahead from raw vehicle yaw / steering inputs:
+         * compute true world-space linear velocity from the vehicle CoM and
+         * filter through a straightaway deadzone + critically damped spring. */
+        int driving = MEM32(v + 0xA4u) == 0u;
+        double tx = 0.0, ty = 0.0;
+        double car_spd = 0.0;
+        if (joyride_game == 1 && driving && g_chas) {
+            uint32_t cid = MEM32(v + 0xA8u) & 0xFFFFu;
+            if (cid < 1024u) {
+                uint32_t car = 0x4BE248u + cid * 688u;
+                double cx = (double)(int32_t)MEM32(car + 0x48u) / 65536.0;
+                double cy = (double)(int32_t)MEM32(car + 0x5Cu) / 65536.0;
+                if (cid == g_vel_cid) {
+                    double vx = cx - g_vel_cx;
+                    double vy = cy - g_vel_cy;
+                    double sp = hypot(vx, vy);
+                    if (sp < 160.0) {
+                        car_spd = sp;
+                        if (joyride_cfg.lookahead && sp > CAMERA_LOOKAHEAD_MIN_SPEED) {
+                            double ux = vx / sp, uy = vy / sp;
+                            if (!g_axis_valid) {
+                                g_axis_x = ux; g_axis_y = uy; g_axis_valid = 1;
+                            } else {
+                                double dot = g_axis_x * ux + g_axis_y * uy;
+                                double blend = (dot < 0.35) ? 0.30 : 0.09;
+                                g_axis_x += (ux - g_axis_x) * blend;
+                                g_axis_y += (uy - g_axis_y) * blend;
+                                double al = hypot(g_axis_x, g_axis_y);
+                                if (al > 1e-6) { g_axis_x /= al; g_axis_y /= al; }
+                            }
+                            /* Decompose velocity relative to smoothed travel axis & apply deadzone */
+                            double v_long = vx * g_axis_x + vy * g_axis_y;
+                            double px_axis = -g_axis_y, py_axis = g_axis_x;
+                            double v_lat = vx * px_axis + vy * py_axis;
+                            double sin_dz = sin(CAMERA_LOOKAHEAD_DEADZONE_DEG * (3.141592653589793 / 180.0));
+                            double lat_dz = fabs(v_long) * sin_dz;
+                            if (lat_dz < CAMERA_LOOKAHEAD_LAT_DEADZONE) lat_dz = CAMERA_LOOKAHEAD_LAT_DEADZONE;
+                            if (fabs(v_lat) <= lat_dz) {
+                                v_lat = 0.0;
+                            } else {
+                                v_lat = (v_lat > 0.0) ? (v_lat - lat_dz) : (v_lat + lat_dz);
+                            }
+                            double fvx = g_axis_x * v_long + px_axis * v_lat;
+                            double fvy = g_axis_y * v_long + py_axis * v_lat;
+                            double sp_eff = sp - CAMERA_LOOKAHEAD_MIN_SPEED;
+                            double gain = 5.4 * (sp_eff / sp);
+                            tx = fvx * gain;
+                            ty = fvy * gain;
+                            double mag = hypot(tx, ty);
+                            if (mag > CAMERA_LOOKAHEAD_MAX_OFFSET) {
+                                tx *= CAMERA_LOOKAHEAD_MAX_OFFSET / mag;
+                                ty *= CAMERA_LOOKAHEAD_MAX_OFFSET / mag;
+                            }
+                        } else if (sp < 1.5) {
+                            g_axis_valid = 0;
+                        }
+                    }
+                } else {
+                    g_axis_valid = 0;
+                }
+                g_vel_cid = cid;
+                g_vel_cx = cx;
+                g_vel_cy = cy;
             }
         } else {
-            g_look_x *= 0.85;
-            g_look_y *= 0.85;
-            if (fabs(g_look_x) < 0.25) g_look_x = 0.0;
-            if (fabs(g_look_y) < 0.25) g_look_y = 0.0;
+            g_vel_cid = 0xFFFFFFFFu;
+            g_axis_valid = 0;
+        }
+        /* Frame-rate-independent analytical critically damped 2nd-order spring */
+        {
+            const double dt = (double)STEP_NS * 1e-9;
+            const double w = CAMERA_LOOKAHEAD_SPRING_OMEGA;
+            const double e = exp(-w * dt);
+            double ex = g_look_x - tx;
+            double ey = g_look_y - ty;
+            g_look_x  = tx + (ex + (g_look_vx + w * ex) * dt) * e;
+            g_look_vx = (g_look_vx - w * (g_look_vx + w * ex) * dt) * e;
+            g_look_y  = ty + (ey + (g_look_vy + w * ey) * dt) * e;
+            g_look_vy = (g_look_vy - w * (g_look_vy + w * ey) * dt) * e;
+            if (tx == 0.0 && ty == 0.0 && hypot(g_look_x, g_look_y) < 0.15 && hypot(g_look_vx, g_look_vy) < 0.5) {
+                g_look_x = g_look_y = g_look_vx = g_look_vy = 0.0;
+            }
         }
         /* Gentle oblique pitch easing when creeping/parking near south buildings */
         double want_ps = 1.0;
         if (joyride_game == 1 && joyride_cfg.pitch > 0 && driving && MEM8(0x502F34u) != 0) {
-            double sp = g_chas ? hypot((double)(g_ccur[1] - g_cprev[1]), (double)(g_ccur[2] - g_cprev[2])) : 0.0;
-            if (sp < 11.0) {
+            if (car_spd < 11.0) {
                 uint32_t cid = MEM32(v + 0xA8u) & 0xFFFFu;
                 uint32_t car = 0x4BE248u + cid * 688u;
                 int bx = ((int32_t)MEM32(car + 0x48u) >> 16) / 64;
@@ -283,9 +366,11 @@ static void camera_apply(void) {
     g_cam_modified = 0;
 
     int use_lerp = joyride_smooth && g_chas;
-    double pitch_wy = (joyride_cfg.pitch == 2 ? 176.0 : (joyride_cfg.pitch == 1 ? 112.0 : 0.0)) * g_pitch_scale;
-    double lx = joyride_cfg.lookahead ? g_look_x : 0.0;
-    double ly = joyride_cfg.lookahead ? g_look_y : 0.0;
+    double tf = use_lerp ? ((double)g_t / 65536.0) : 1.0;
+    double ps_interp = g_pitch_prev + (g_pitch_scale - g_pitch_prev) * tf;
+    double pitch_wy = (joyride_cfg.pitch == 2 ? 176.0 : (joyride_cfg.pitch == 1 ? 112.0 : 0.0)) * ps_interp;
+    double lx = joyride_cfg.lookahead ? (g_look_prev_x + (g_look_x - g_look_prev_x) * tf) : 0.0;
+    double ly = joyride_cfg.lookahead ? (g_look_prev_y + (g_look_y - g_look_prev_y) * tf) : 0.0;
     if (joyride_cfg.pitch > 0 && ly > 0.0) ly *= 0.42;
 
     double fx = use_lerp ? (g_cprev[1] + (double)(g_ccur[1] - g_cprev[1]) * g_t / 65536.0) : (double)now[1];

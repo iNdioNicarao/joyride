@@ -545,9 +545,15 @@ void joyride_pad_throttle(uint32_t car) {
     }
 }
 
+/* Tunable steering auto-centering assist deadzone (2-4 deg) & derivative damping */
+#define STEER_ASSIST_DEADZONE_DEG 3.0f
+#define STEER_ASSIST_DEADZONE_RAD (STEER_ASSIST_DEADZONE_DEG * ((float)M_PI / 180.0f))
+#define STEER_ASSIST_KD           0.38f
+
 static void driving_modern(const pad_t *p, uint32_t rec) {
     static uint32_t prev_cid = 0xFFFFFFFFu;
     static float prev_cx, prev_cy;
+    static int prev_car_h = -1;
     uint32_t cid = MEM32(rec + 0xA8) & 0xFFFFu;
     uint32_t car = 0x4BE248u + cid * 688u;
     float cx = (float)(int32_t)MEM32(car + 0x250u) / 65536.0f;
@@ -645,10 +651,15 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
             if (joyride_cfg.steer_assist && !pad_steer && !rev_steer && !handbrake && (tf > 0.10f || v_fwd > 1.8f)) {
                 float card_ang = roundf(straight / (float)M_PI_2) * (float)M_PI_2;
                 float card_err = wrap_pi(card_ang - straight);
-                if (fabsf(card_err) > 0.010f && fabsf(card_err) < 0.24f) {
-                    float assist = card_err * 0.42f - omega * 1.40f;
-                    if (assist < -0.11f) assist = -0.11f;
-                    if (assist >  0.11f) assist =  0.11f;
+                float abs_err = fabsf(card_err);
+                if (abs_err > STEER_ASSIST_DEADZONE_RAD && abs_err < 0.26f) {
+                    /* Smooth proportional ramp outside 3 deg deadzone + strong kd yaw-rate damping */
+                    float excess = copysignf(abs_err - STEER_ASSIST_DEADZONE_RAD, card_err);
+                    float assist = excess * 0.44f - omega * (1.85f + STEER_ASSIST_KD * 2.0f);
+                    /* Never push away from the target cardinal axis due to derivative kick */
+                    if (assist * card_err < 0.0f && fabsf(omega) < 0.04f) assist = 0.0f;
+                    if (assist < -0.10f) assist = -0.10f;
+                    if (assist >  0.10f) assist =  0.10f;
                     want_rel = assist;
                     pad_steer = 1;
                 }
@@ -683,11 +694,16 @@ static void driving_modern(const pad_t *p, uint32_t rec) {
             } else {
                 s = (int)lrintf(dead(p->lx, 0.10f) * 7.0f);
             }
-            /* Road-grid cardinal auto-centering assist (N/S/E/W: 0, 256, 512, 768) */
+            /* Road-grid cardinal auto-centering assist (N/S/E/W: 0, 256, 512, 768)
+             * with 3.16 deg deadzone (9/1024) and yaw-rate derivative damping. */
+            int yaw_delta = (prev_car_h >= 0) ? (((car_h - prev_car_h + 512) & 0x3FF) - 512) : 0;
+            prev_car_h = car_h;
             if (joyride_cfg.steer_assist && s == 0 && !reversing && !handbrake && (tf > 0.10f || spd > 3.0f)) {
                 int rem = ((car_h + 128) & 0xFF) - 128;
-                if (rem >= 4 && rem <= 38) s = rem > 16 ? 2 : 1;
-                else if (rem <= -4 && rem >= -38) s = rem < -16 ? -2 : -1;
+                /* Derivative check: if already turning toward the cardinal axis fast enough, coast */
+                int damped = rem + (int)lrintf((float)yaw_delta * (2.5f + STEER_ASSIST_KD * 4.0f));
+                if (rem >= 9 && rem <= 40 && damped >= 5) s = damped > 20 ? 2 : 1;
+                else if (rem <= -9 && rem >= -40 && damped <= -5) s = damped < -20 ? -2 : -1;
             }
             steer(s);
         }
