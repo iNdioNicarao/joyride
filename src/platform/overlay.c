@@ -532,6 +532,8 @@ static uint32_t gta1_cheat_bits(const char *list) {
 }
 
 static int from_launcher(void) {
+    const char *rl = getenv("RECOMPLAUNCHER");
+    if (rl && *rl && strcmp(rl, "0") != 0) return 0;
     const char *e = getenv("JOYRIDE_FROM_LAUNCHER");
     return e && atoi(e) != 0;
 }
@@ -686,6 +688,8 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
     if ((e = getenv("JOYRIDE_GTA2_LANGUAGE")) && *e >= 'a' && *e <= 'z') joyride_cfg.language = *e;
     if ((e = getenv("JOYRIDE_HUD")) && *e) joyride_cfg.hud = !strcmp(e, "auto") ? 0 : atoi(e) < 1 ? 1 : atoi(e) > 4 ? 4 : atoi(e);
+    if ((e = getenv("JOYRIDE_FULLSCREEN")) && *e) joyride_cfg.fullscreen = (*e != '0' && strcasecmp(e, "off") != 0 && strcasecmp(e, "false") != 0);
+    if ((e = getenv("JOYRIDE_FOV")) && *e) joyride_zoom_set_index(atoi(e), 1);
     if ((e = getenv("JOYRIDE_CONTROLLER")) && *e) joyride_cfg.controls_modern = strcmp(e, "classic") != 0;
     if ((e = getenv("JOYRIDE_SCALE")) && *e)
         for (int i = 0; joyride_screen_scaling_name(i); i++)

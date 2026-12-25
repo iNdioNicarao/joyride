@@ -13,6 +13,8 @@
  * the user's data dir.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <limits.h>
@@ -24,6 +26,7 @@
 #include <unistd.h>
 
 #include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_messagebox.h>
 
 #include "win32hle.h"
 #include "host.h"
@@ -37,6 +40,93 @@ int joyride_game = 1;
 static int is_dir(const char *p) {
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int find_entry_ci(const char *dir, const char *want, int want_dir, char *out, size_t out_n) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcasecmp(de->d_name, want)) {
+            char cand[PATH_MAX];
+            snprintf(cand, sizeof cand, "%s/%s", dir, de->d_name);
+            struct stat st;
+            if (stat(cand, &st) == 0 && (want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode))) {
+                if (out && out_n) snprintf(out, out_n, "%s", cand);
+                closedir(d);
+                return 1;
+            }
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static int is_valid_gta1_dir(const char *dir) {
+    char wino[PATH_MAX];
+    if (!dir || !*dir || !is_dir(dir)) return 0;
+    if (!find_entry_ci(dir, "WINO", 1, wino, sizeof wino)) return 0;
+    if (!find_entry_ci(wino, EXE_NAME, 0, NULL, 0)) return 0;
+    return find_entry_ci(dir, "GTADATA", 1, NULL, 0);
+}
+
+static int is_valid_gta2_dir(const char *dir) {
+    if (!dir || !*dir || !is_dir(dir)) return 0;
+    return find_entry_ci(dir, GTA2_EXE, 0, NULL, 0) && find_entry_ci(dir, "data", 1, NULL, 0);
+}
+
+static int read_trimmed_line(const char *path, char *out, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (!fgets(out, (int)n, f)) { fclose(f); return 0; }
+    fclose(f);
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r' || isspace((unsigned char)out[len - 1])))
+        out[--len] = '\0';
+    return len > 0;
+}
+
+static int resolve_game_install_dir(const char *datadir, const char *profile, int is_gta2, char *out, size_t n) {
+    char cand[PATH_MAX], loc[PATH_MAX];
+    if (is_gta2 || !strcmp(profile, "gta2")) {
+        snprintf(loc, sizeof loc, "%s/games/gta2/location", datadir);
+        if (read_trimmed_line(loc, cand, sizeof cand) && is_valid_gta2_dir(cand)) {
+            snprintf(out, n, "%s", cand);
+            return 1;
+        }
+        snprintf(cand, sizeof cand, "%s/games/gta2/install", datadir);
+        if (is_valid_gta2_dir(cand)) { snprintf(out, n, "%s", cand); return 1; }
+        snprintf(cand, sizeof cand, "%s/games/gta2", datadir);
+        if (is_valid_gta2_dir(cand)) { snprintf(out, n, "%s", cand); return 1; }
+        return 0;
+    }
+    if (!strcmp(profile, "london1969") || !strcmp(profile, "london1961")) {
+        snprintf(cand, sizeof cand, "%s/games/%s/play", datadir, profile);
+        if (is_valid_gta1_dir(cand)) { snprintf(out, n, "%s", cand); return 1; }
+        return 0;
+    }
+    snprintf(cand, sizeof cand, "%s/games/gta1/install", datadir);
+    if (is_valid_gta1_dir(cand)) { snprintf(out, n, "%s", cand); return 1; }
+    snprintf(loc, sizeof loc, "%s/games/gta1/location", datadir);
+    if (read_trimmed_line(loc, cand, sizeof cand) && is_valid_gta1_dir(cand)) {
+        snprintf(out, n, "%s", cand);
+        return 1;
+    }
+    return 0;
+}
+
+static void print_usage(const char *argv0) {
+    fprintf(stderr,
+        "usage: %s [options] [<game install dir>]\n"
+        "options:\n"
+        "  --game <gta1|london1969|london1961|gta2>  Select game profile\n"
+        "  --data-dir <path>                         Override Enhanced Joyride data directory\n"
+        "  --config <path>                           Override enhanced-joyride.cfg path\n"
+        "  --fullscreen | --windowed                 Override fullscreen mode for this run\n"
+        "  --no-intro                                Skip intro movie\n"
+        "  --strict                                  Strict guest boot checks\n"
+        "  -h, --help                                Show this help\n",
+        argv0);
 }
 
 static void mkdirs(const char *path) {
@@ -427,35 +517,88 @@ int main(int argc, char **argv) {
     int strict = 0;
     const char *pos_arg = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--strict")) {
+        const char *arg = argv[i];
+        if (!strncmp(arg, "-psn_", 5)) {
+            continue; /* macOS LaunchServices process serial number */
+        } else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (!strcmp(arg, "--strict")) {
             strict = 1;
-        } else if (!strcmp(argv[i], "--data-dir") && i + 1 < argc) {
-            snprintf(g_cli_data_dir, sizeof g_cli_data_dir, "%s", argv[++i]);
-        } else if (!strncmp(argv[i], "--data-dir=", 11)) {
-            snprintf(g_cli_data_dir, sizeof g_cli_data_dir, "%s", argv[i] + 11);
-        } else if (!strcmp(argv[i], "--config") && i + 1 < argc) {
-            snprintf(g_cli_config_path, sizeof g_cli_config_path, "%s", argv[++i]);
-        } else if (!strncmp(argv[i], "--config=", 9)) {
-            snprintf(g_cli_config_path, sizeof g_cli_config_path, "%s", argv[i] + 9);
+        } else if (!strcmp(arg, "--fullscreen")) {
+            setenv("JOYRIDE_FULLSCREEN", "1", 1);
+        } else if (!strcmp(arg, "--windowed")) {
+            setenv("JOYRIDE_FULLSCREEN", "0", 1);
+        } else if (!strcmp(arg, "--no-intro")) {
+            setenv("JOYRIDE_NO_INTRO", "1", 1);
+        } else if ((!strcmp(arg, "--game") && i + 1 < argc) || !strncmp(arg, "--game=", 7)) {
+            const char *g = !strcmp(arg, "--game") ? argv[++i] : arg + 7;
+            if (!strcmp(g, "gta1")) {
+                unsetenv("JOYRIDE_PROFILE");
+            } else if (!strcmp(g, "london1969") || !strcmp(g, "london1961") || !strcmp(g, "gta2")) {
+                setenv("JOYRIDE_PROFILE", g, 1);
+            } else {
+                fprintf(stderr, "enhanced-joyride: unknown --game value '%s' (expected gta1, london1969, london1961, or gta2)\n", g);
+                return 64;
+            }
+        } else if ((!strcmp(arg, "--data-dir") && i + 1 < argc) || !strncmp(arg, "--data-dir=", 11)) {
+            const char *d = !strcmp(arg, "--data-dir") ? argv[++i] : arg + 11;
+            snprintf(g_cli_data_dir, sizeof g_cli_data_dir, "%s", d);
+            setenv("JOYRIDE_DATA_DIR", d, 1);
+        } else if ((!strcmp(arg, "--config") && i + 1 < argc) || !strncmp(arg, "--config=", 9)) {
+            const char *c = !strcmp(arg, "--config") ? argv[++i] : arg + 9;
+            snprintf(g_cli_config_path, sizeof g_cli_config_path, "%s", c);
+            setenv("JOYRIDE_CONFIG", c, 1);
+        } else if (arg[0] == '-') {
+            fprintf(stderr, "enhanced-joyride: unknown option '%s'\n", arg);
+            print_usage(argv[0]);
+            return 64;
         } else if (!pos_arg) {
-            pos_arg = argv[i];
+            pos_arg = arg;
         } else {
-            fprintf(stderr, "usage: %s [--strict] [--data-dir <path>] [--config <path>] <game install dir>\n", argv[0]);
+            print_usage(argv[0]);
             return 64;
         }
     }
+
+    joyride_game = recomp_lookup(0x00E01000u) ? 2 : 1;                 /* d3ddll.dll's code is GTA2's */
+
+    char auto_dir[PATH_MAX] = "";
     if (!pos_arg) {
-        fprintf(stderr, "usage: %s [--strict] [--data-dir <path>] [--config <path>] <game install dir>\n", argv[0]);
-        return 64;
+        char datadir[PATH_MAX];
+        joyride_data_dir(datadir, sizeof datadir);
+        const char *prof = getenv("JOYRIDE_PROFILE");
+        if (!prof || !*prof) prof = (joyride_game == 2) ? "gta2" : "gta1";
+        if (!resolve_game_install_dir(datadir, prof, joyride_game == 2, auto_dir, sizeof auto_dir)) {
+            char msg[1024];
+            snprintf(msg, sizeof msg,
+                "No prepared game data for '%s' was found in:\n  %s/games/%s/\n\n"
+                "To set up your copy of Grand Theft Auto:\n"
+                "  1. Use Easy Setup in Quiver Launcher, OR\n"
+                "  2. Run from Terminal:\n"
+                "     \"Enhanced Joyride.app/Contents/MacOS/enhanced-joyride-setup\" prepare --source <GTAINSTALLER.exe or Steam GTA folder>",
+                prof, datadir, prof);
+            fprintf(stderr, "enhanced-joyride: %s\n", msg);
+            int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
+            if (!headless) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
+                    "Enhanced Joyride for Mac — Game Data Required", msg, NULL);
+                return 0;
+            }
+            return 66;
+        }
+        pos_arg = auto_dir;
     }
 
     char root[PATH_MAX], wino[PATH_MAX], exe[PATH_MAX + 32], overlay[PATH_MAX];
     if (!realpath(pos_arg, root)) { perror(pos_arg); return 66; }
-    joyride_game = recomp_lookup(0x00E01000u) ? 2 : 1;                 /* d3ddll.dll's code is GTA2's */
     if (joyride_game == 2) return gta2_main(root, strict);
-    snprintf(wino, sizeof wino, "%s/WINO", root);
-    if (!is_dir(wino)) { fprintf(stderr, "joyride: %s has no WINO folder\n", root); return 66; }
-    snprintf(exe, sizeof exe, "%s/%s", wino, EXE_NAME);
+    if (!find_entry_ci(root, "WINO", 1, wino, sizeof wino)) {
+        fprintf(stderr, "joyride: %s has no WINO folder\n", root);
+        return 66;
+    }
+    if (!find_entry_ci(wino, EXE_NAME, 0, exe, sizeof exe))
+        snprintf(exe, sizeof exe, "%s/%s", wino, EXE_NAME);
 
     overlay_dir(overlay, sizeof overlay);
     mkdirs(overlay);
