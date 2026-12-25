@@ -847,7 +847,7 @@ int joyride_overlay_open(void) { return g_open; }
  * level, Esc (B) goes on playing. Esc itself in play opens this menu: the
  * game's question comes only from Quit. */
 enum { P_CONTINUE, P_SAVE, P_END_LEVEL, P_QUIT_LAUNCHER, P_EXIT_OS, P_COUNT };
-static int g_pause, g_psel, g_quit, g_pconfirm;
+static int g_pause, g_psel, g_quit, g_pconfirm, g_plog_idx;
 static int g_asking;                 /* the game's "Ya want out?" is up, from Quit */
 int joyride_quit_asking(void) { return g_asking; }
 int joyride_pause_open(void) { return g_open && g_pause; }
@@ -857,7 +857,7 @@ void joyride_pause_toggle(void) {
     if (g_open && g_pause) { g_open = g_pause = 0; request_redraw(); return; }
     if (g_open || !(joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play())) return;
     joyride_pager_close();
-    g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0;
+    g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0, g_plog_idx = 0;
     request_redraw();
 }
 
@@ -885,6 +885,16 @@ static int pause_key(int sc) {
         g_pconfirm = 0, g_pmsg[0] = 0;
         do g_psel = (g_psel + 1) % P_COUNT; while (!pause_item_on(g_psel));
         break;
+    case SDL_SCANCODE_LEFT: case SDL_SCANCODE_LEFTBRACKET: {
+        int cnt = joyride_guidance_brief_count();
+        if (cnt > 1) g_plog_idx = (g_plog_idx - 1 + cnt) % cnt;
+        break;
+    }
+    case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_RIGHTBRACKET: {
+        int cnt = joyride_guidance_brief_count();
+        if (cnt > 1) g_plog_idx = (g_plog_idx + 1) % cnt;
+        break;
+    }
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
         if (g_psel == P_CONTINUE) g_open = g_pause = 0;
         else if (g_psel == P_SAVE) {
@@ -1249,18 +1259,26 @@ static int wrap_brief_lines(const char *src, int max_cols, char out[][48], int m
 static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     int rows = 0;
     for (int i = 0; i < P_COUNT; i++) rows += pause_item_visible(i);
+
+    /* Dedicated top pinned slot for active mission objective (immune to ambient pager tips) */
+    const char *pinned = (joyride_game == 2 || joyride_savegame_mission_secs() >= 0)
+        ? joyride_guidance_pinned_brief() : NULL;
+    char pin_lines[4][48];
+    int n_pin = pinned ? wrap_brief_lines(pinned, 45, pin_lines, 4) : 0;
+
+    /* Scrollable session pager history */
     int bcnt = joyride_guidance_brief_count();
-    char blines[8][48];
-    int bcolor[8];
-    int bn = 0;
-    for (int bi = 0; bi < bcnt && bi < 2 && bn < 8; bi++) {
-        const char *txt = joyride_guidance_brief(bi);
-        int cap = bi == 0 ? 5 : 3;
-        if (bn + cap > 8) cap = 8 - bn;
-        int added = wrap_brief_lines(txt, 42, blines + bn, cap);
-        for (int k = 0; k < added; k++) bcolor[bn + k] = bi;
-        bn += added;
+    if (g_plog_idx >= bcnt) g_plog_idx = bcnt > 0 ? bcnt - 1 : 0;
+    if (g_plog_idx < 0) g_plog_idx = 0;
+    char hlines[5][48];
+    int n_hist = 0;
+    int hkind = JOYRIDE_BRIEF_MISSION;
+    if (bcnt > 0) {
+        const char *htxt = joyride_guidance_brief(g_plog_idx);
+        hkind = joyride_guidance_brief_kind(g_plog_idx);
+        n_hist = wrap_brief_lines(htxt, 45, hlines, 5);
     }
+
     int msg_lines = 0;
     if (g_pmsg[0]) {
         msg_lines = 1;
@@ -1269,17 +1287,22 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     int32_t ch_score = 0, ch_goal = 0;
     int ch_mleft = 0, ch_mtot = 0;
     int has_ch_goal = (joyride_game == 1 && joyride_savegame_chapter_progress(&ch_score, &ch_goal, &ch_mleft, &ch_mtot) && ch_goal > 0);
-    const float pw = (bn > 0 || has_ch_goal ? 45 : 32) * 8.0f;
-    float ph = (float)(rows * 14 + 48 + (has_ch_goal ? 16 : 0) + (msg_lines ? msg_lines * 11 + 10 : 0) + (bn ? bn * 11 + 26 : 0));
-    if (ph > vh - 12.0f) ph = vh - 12.0f;
+    int wide = (n_pin > 0 || n_hist > 0 || has_ch_goal);
+    const float pw = (wide ? 49 : 34) * 8.0f;
+    float ph = (float)(rows * 14 + 44
+                       + (has_ch_goal ? 16 : 0)
+                       + (msg_lines ? msg_lines * 11 + 10 : 0)
+                       + (n_pin ? n_pin * 11 + 24 : 0)
+                       + (n_hist ? n_hist * 11 + 28 : 0));
+    if (ph > vh - 10.0f) ph = vh - 10.0f;
     SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
-    SDL_SetRenderDrawColor(r, 14, 16, 24, 240);
+    SDL_SetRenderDrawColor(r, 14, 16, 24, 242);
     SDL_RenderFillRect(r, &panel);
     SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
     SDL_RenderRect(r, &panel);
     float x = panel.x + 12, y = panel.y + 10;
     SDL_RenderDebugText(r, x, y, "PAUSED");
-    y += 16;
+    y += 15;
     if (has_ch_goal) {
         int pct = ch_score >= ch_goal ? 100 : (int)((int64_t)(ch_score > 0 ? ch_score : 0) * 100 / ch_goal);
         char gline[64];
@@ -1291,7 +1314,7 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
         SDL_RenderDebugText(r, x, y, gline);
         y += 14;
     } else {
-        y += 4;
+        y += 3;
     }
     static const char *const label[P_COUNT] = { "Continue", "Save game", "End level", "Quit to Launcher", "Exit to Desktop" };
     int can = joyride_savegame_can_save();
@@ -1308,24 +1331,52 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
                                      i == P_SAVE && g_pconfirm ? "Save anyway" : label[i]);
     }
     if (g_pmsg[0]) {
-        y += 8;
+        y += 6;
         SDL_SetRenderDrawColor(r, 235, 200, 45, 255);
         char lines[sizeof g_pmsg];                         /* the message, a line at a time */
         snprintf(lines, sizeof lines, "%s", g_pmsg);
         for (char *l = strtok(lines, "\n"); l; l = strtok(NULL, "\n"), y += 11) SDL_RenderDebugText(r, x, y, l);
     }
-    if (bn > 0 && y + 22 < panel.y + panel.h) {
-        y += 8;
-        SDL_SetRenderDrawColor(r, 90, 82, 40, 255);
-        SDL_RenderLine(r, panel.x + 10, y, panel.x + pw - 10, y);
+    /* Pinned Active Mission slot (top of brief panel) */
+    if (n_pin > 0 && y + 22 < panel.y + panel.h) {
         y += 6;
-        SDL_SetRenderDrawColor(r, 235, 200, 50, 255);
-        SDL_RenderDebugText(r, x, y, "Recent Mission Briefs");
-        y += 13;
-        for (int i = 0; i < bn && y + 9 < panel.y + panel.h; i++, y += 11) {
-            if (bcolor[i] == 0) SDL_SetRenderDrawColor(r, 250, 248, 240, 255);
-            else SDL_SetRenderDrawColor(r, 175, 180, 190, 255);
-            SDL_RenderDebugText(r, x, y, blines[i]);
+        float box_h = (float)(n_pin * 11 + 16);
+        if (y + box_h > panel.y + panel.h - 4.0f) box_h = panel.y + panel.h - 4.0f - y;
+        SDL_FRect pbox = { panel.x + 8, y, pw - 16, box_h };
+        SDL_SetRenderDrawColor(r, 36, 30, 12, 235);
+        SDL_RenderFillRect(r, &pbox);
+        SDL_SetRenderDrawColor(r, 235, 195, 50, 230);
+        SDL_RenderRect(r, &pbox);
+        SDL_SetRenderDrawColor(r, 255, 220, 75, 255);
+        SDL_RenderDebugText(r, x, y + 3, "[MISSION] ACTIVE OBJECTIVE (PINNED)");
+        float py = y + 14;
+        for (int i = 0; i < n_pin && py + 8 < pbox.y + pbox.h; i++, py += 11) {
+            SDL_SetRenderDrawColor(r, 252, 250, 240, 255);
+            SDL_RenderDebugText(r, x, py, pin_lines[i]);
+        }
+        y = pbox.y + pbox.h + 2;
+    }
+    /* Scrollable Session Pager & Brief History */
+    if (n_hist > 0 && y + 22 < panel.y + panel.h) {
+        y += 5;
+        SDL_SetRenderDrawColor(r, 75, 82, 105, 255);
+        SDL_RenderLine(r, panel.x + 10, y, panel.x + pw - 10, y);
+        y += 5;
+        char hdr[64];
+        const char *tag = (hkind == JOYRIDE_BRIEF_PAGER_TIP) ? "[PAGER TIP]" : "[MISSION]";
+        if (bcnt > 1)
+            snprintf(hdr, sizeof hdr, "%s  %d/%d  (</>: Scroll Log)", tag, g_plog_idx + 1, bcnt);
+        else
+            snprintf(hdr, sizeof hdr, "%s  Session Pager Log (1/1)", tag);
+        if (hkind == JOYRIDE_BRIEF_PAGER_TIP)
+            SDL_SetRenderDrawColor(r, 110, 235, 155, 255);
+        else
+            SDL_SetRenderDrawColor(r, 235, 200, 65, 255);
+        SDL_RenderDebugText(r, x, y, hdr);
+        y += 12;
+        for (int i = 0; i < n_hist && y + 8 < panel.y + panel.h; i++, y += 11) {
+            SDL_SetRenderDrawColor(r, 220, 226, 236, 255);
+            SDL_RenderDebugText(r, x, y, hlines[i]);
         }
     }
 }
@@ -1339,9 +1390,9 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     if (g_pause) {
-        float fk = (float)h / 270.0f;
+        float fk = (float)h / 300.0f;
         if (fk < 1.0f) fk = 1.0f;
-        if (380.0f * fk > (float)w) fk = (float)w / 380.0f;
+        if (420.0f * fk > (float)w) fk = (float)w / 420.0f;
         if (fk < 1.0f) fk = 1.0f;
         float vw = (float)w / fk, vh = (float)h / fk;
         SDL_SetRenderScale(r, fk, fk);

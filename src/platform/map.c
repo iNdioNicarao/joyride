@@ -687,7 +687,11 @@ int joyride_map_dots(float player[2], float obj[][2], int max) {
         int ok = 1;
         if (kind == 0) ok = pos_car(oid, &x, &y);
         else if (kind == 3) ok = pos_ped(oid, &x, &y);
-        else if (kind == 1) x = (float)(int32_t)MEM32(0x78474C) / 65536.0f, y = (float)(int32_t)MEM32(0x784750) / 65536.0f;
+        else if (kind == 1) {
+            x = (float)(int32_t)MEM32(0x78474C) / 65536.0f;
+            y = (float)(int32_t)MEM32(0x784750) / 65536.0f;
+            joyride_savegame_resolve_idle_phone(&x, &y);
+        }
         else ok = 0;
         if (ok) obj[n][0] = x / 16384.0f, obj[n][1] = y / 16384.0f, n++;
     }

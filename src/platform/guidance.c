@@ -85,10 +85,13 @@ static void read_guest_utf16(uint32_t va, char *out, size_t cap) {
 
 /* ---- persistent mission briefing / pager history log --------------------- */
 
-#define MAX_BRIEFS 16
+#define MAX_BRIEFS 48
 static char g_briefs[MAX_BRIEFS][240];
+static uint8_t g_brief_kind[MAX_BRIEFS]; /* JOYRIDE_BRIEF_MISSION or JOYRIDE_BRIEF_PAGER_TIP */
 static uint64_t g_brief_ms[MAX_BRIEFS];
 static int g_nbriefs;
+static char g_pinned_mission_brief[240]; /* dedicated active mission objective slot (never overwritten by pager tips) */
+static int g_was_mission_active;
 static uint64_t g_recall_until_ms;
 static uint64_t g_recall_dur_ms;
 static uint64_t g_boost_until_ms;
@@ -100,19 +103,38 @@ static int g_cur_timer_total;
 static uint64_t g_timer_flash_until_ms;
 static char g_timer_brief[160];
 
-static void brief_push(const char *txt) {
+static int is_mission_status_banner(const char *txt) {
+    if (!txt || !*txt) return 0;
+    return starts_with_ci(txt, "MISSION COMPLETE") || starts_with_ci(txt, "MISSION FAILED") ||
+           starts_with_ci(txt, "JOB COMPLETE") || starts_with_ci(txt, "FRENZY FAILED") ||
+           starts_with_ci(txt, "KILL FRENZY PASSED") || starts_with_ci(txt, "KILL FRENZY FAILED") ||
+           starts_with_ci(txt, "BUSTED") || starts_with_ci(txt, "WASTED");
+}
+
+static void brief_push(const char *txt, int kind) {
     if (!txt || strlen(txt) < 4) return;
-    if (g_nbriefs > 0 && !strcmp(g_briefs[0], txt)) return;
-    if (g_nbriefs > 1 && !strcmp(g_briefs[1], txt)) return;
+    int dup_lim = g_nbriefs < 3 ? g_nbriefs : 3;
+    for (int d = 0; d < dup_lim; d++) {
+        if (!strcmp(g_briefs[d], txt)) return;
+    }
     uint64_t now = SDL_GetTicks();
     int top = g_nbriefs < MAX_BRIEFS ? g_nbriefs : MAX_BRIEFS - 1;
     for (int i = top; i > 0; i--) {
         memcpy(g_briefs[i], g_briefs[i - 1], sizeof g_briefs[0]);
+        g_brief_kind[i] = g_brief_kind[i - 1];
         g_brief_ms[i] = g_brief_ms[i - 1];
     }
     snprintf(g_briefs[0], sizeof g_briefs[0], "%s", txt);
+    g_brief_kind[0] = (uint8_t)(kind == JOYRIDE_BRIEF_PAGER_TIP ? JOYRIDE_BRIEF_PAGER_TIP : JOYRIDE_BRIEF_MISSION);
     g_brief_ms[0] = now;
     if (g_nbriefs < MAX_BRIEFS) g_nbriefs++;
+
+    /* Pin only real mission objectives; ambient pager tips/blurbs never overwrite the pinned brief */
+    if (is_mission_status_banner(txt)) {
+        g_pinned_mission_brief[0] = 0;
+    } else if (kind == JOYRIDE_BRIEF_MISSION) {
+        snprintf(g_pinned_mission_brief, sizeof g_pinned_mission_brief, "%s", txt);
+    }
 
     /* Auto-display large readable Mission Briefing Card for 12..22 seconds */
     uint64_t dur = 11500u + (uint64_t)strlen(txt) * 75u;
@@ -129,6 +151,12 @@ static void brief_push(const char *txt) {
 int joyride_guidance_brief_count(void) { return g_nbriefs; }
 const char *joyride_guidance_brief(int idx) {
     return (idx >= 0 && idx < g_nbriefs) ? g_briefs[idx] : NULL;
+}
+int joyride_guidance_brief_kind(int idx) {
+    return (idx >= 0 && idx < g_nbriefs) ? (int)g_brief_kind[idx] : JOYRIDE_BRIEF_MISSION;
+}
+const char *joyride_guidance_pinned_brief(void) {
+    return g_pinned_mission_brief[0] ? g_pinned_mission_brief : NULL;
 }
 
 void joyride_guidance_recall(void) {
@@ -538,11 +566,11 @@ void joyride_guidance_step(void) {
             char buf[240];
             if (MEM32(hud + 0xE4u + 0x6F8u) != 0) {
                 read_guest_utf16(hud + 0xE4u, buf, sizeof buf);
-                brief_push(buf);
+                brief_push(buf, JOYRIDE_BRIEF_MISSION);
             }
             if (MEM8(hud + 0x4Cu) != 0) {
                 read_guest_utf16(hud + 0x4Cu + 2u, buf, sizeof buf);
-                brief_push(buf);
+                brief_push(buf, JOYRIDE_BRIEF_PAGER_TIP);
             }
         }
         /* GTA2 speed-adaptive auto-zoom */
@@ -579,6 +607,15 @@ void joyride_guidance_step(void) {
     }
 
     /* GTA 1 / London 1969 / London 1961 */
+    {
+        int msec = joyride_savegame_mission_secs();
+        if (msec >= 0) {
+            g_was_mission_active = 1;
+        } else if (g_was_mission_active) {
+            g_was_mission_active = 0;
+            g_pinned_mission_brief[0] = 0;
+        }
+    }
     char buf[240];
     if (MEM8(0x77E7A4u) != 0) {
         char combined[240] = "", part[120];
@@ -593,20 +630,20 @@ void joyride_guidance_step(void) {
                 }
             }
         }
-        if (combined[0]) brief_push(combined);
+        if (combined[0]) brief_push(combined, JOYRIDE_BRIEF_MISSION);
     }
     if (MEM8(0x784740u) != 0) {
         read_guest_cstr(0x784868u, buf, sizeof buf);
-        if (buf[0]) brief_push(buf);
+        if (buf[0]) brief_push(buf, JOYRIDE_BRIEF_MISSION);
     }
     if (MEM8(0x7846B8u) != 0) {
         uint32_t hp = MEM32(0x77ED3Cu);
         if (valid_guest_ptr(hp)) {
             read_guest_cstr(hp, buf, sizeof buf);
-            if (buf[0]) brief_push(buf);
+            if (buf[0]) brief_push(buf, JOYRIDE_BRIEF_PAGER_TIP);
         }
     }
-    /* Capture scrolling GTA 1 native belt-pager messages (state == 0) into brief log */
+    /* Capture scrolling GTA 1 native belt-pager messages (state == 0) as [PAGER TIP] so they never overwrite active mission briefs */
     if (MEM8(0x7850F4u) != 0) {
         uint32_t slot = MEM32(0x78425Cu);
         if (slot < 10u) {
@@ -617,7 +654,7 @@ void joyride_guidance_step(void) {
                 for (const char *q = buf; *q; q++)
                     if (isalpha((unsigned char)*q)) { has_alpha = 1; break; }
                 if (has_alpha && !starts_with_ci(buf, "Time left")) {
-                    brief_push(buf);
+                    brief_push(buf, JOYRIDE_BRIEF_PAGER_TIP);
                 }
             }
         }
@@ -3916,15 +3953,16 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
     if (g_pager_tab == PAGER_TAB_MSGS) {
         int row = g_pager_row[PAGER_TAB_MSGS];
         if (row >= g_nbriefs) row = 0;
-        char hdr[56];
+        char hdr[64];
         int msec = (joyride_game == 1) ? joyride_savegame_mission_secs() : -1;
+        const char *ktag = (g_nbriefs > 0 && g_brief_kind[row] == JOYRIDE_BRIEF_PAGER_TIP) ? "[PAGER TIP]" : "[MISSION]";
         if (g_tinfo.active)
-            snprintf(hdr, sizeof hdr, "MSG %02d/%02d   TIMER %d:%02d%s",
-                     g_nbriefs ? row + 1 : 0, g_nbriefs,
+            snprintf(hdr, sizeof hdr, "%s %02d/%02d  TMR %d:%02d%s",
+                     g_nbriefs ? ktag : "INBOX", g_nbriefs ? row + 1 : 0, g_nbriefs,
                      g_tinfo.secs_left / 60, g_tinfo.secs_left % 60,
-                     g_tinfo.doubled ? " [2X]" : "");
-        else if (msec >= 0) snprintf(hdr, sizeof hdr, "MSG %02d/%02d   CONTRACT %02d:%02d", g_nbriefs ? row + 1 : 0, g_nbriefs, msec / 60, msec % 60);
-        else snprintf(hdr, sizeof hdr, "INBOX %02d/%02d   FREE ROAM", g_nbriefs ? row + 1 : 0, g_nbriefs);
+                     g_tinfo.doubled ? "[2X]" : "");
+        else if (msec >= 0) snprintf(hdr, sizeof hdr, "%s %02d/%02d  JOB %02d:%02d", g_nbriefs ? ktag : "INBOX", g_nbriefs ? row + 1 : 0, g_nbriefs, msec / 60, msec % 60);
+        else snprintf(hdr, sizeof hdr, "%s %02d/%02d  FREE ROAM", g_nbriefs ? ktag : "INBOX", g_nbriefs ? row + 1 : 0, g_nbriefs);
         SDL_SetRenderDrawColor(r, 48, 98, 48, 255);
         SDL_RenderDebugText(r, cx0, cy0, hdr);
         if (g_nbriefs <= 0) {
@@ -4138,6 +4176,14 @@ static void draw_pager(SDL_Renderer *r, int w, int h) {
     SDL_SetRenderDrawColor(r, 175, 185, 200, 255);
     SDL_RenderDebugText(r, px + (pw - fw) * 0.5f, py + ph - 16.0f, foot);
     SDL_SetRenderScale(r, 1.0f, 1.0f);
+}
+
+void joyride_guidance_on_mission_reset(void) {
+    g_pinned_mission_brief[0] = 0;
+    g_was_mission_active = 0;
+    g_recall_until_ms = 0;
+    g_tinfo.active = 0;
+    joyride_retry_prompt_dismiss();
 }
 
 int joyride_hud_overlay_active(int in_play) {

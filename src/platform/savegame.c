@@ -1427,6 +1427,125 @@ int joyride_savegame_inspect_waypoint(int slot, float obj_wx, float obj_wy, joyr
     return out->tag[0] != 0 || out->has_z || out->has_apron;
 }
 
+/* ---- Task 8.3: Idle Payphone Waypoint Snap (Active Ringing Sidewalk) ----- */
+
+static int phone_has_active_trigger(int phone_idx, int32_t pwx, int32_t pwy) {
+    int32_t pl = g_pline[phone_idx];
+    int32_t po = (pl >= 0 && (uint32_t)pl < NLINES) ? (int16_t)MEM16(LINES + 2u * (uint32_t)pl) : -1;
+    int pbx = pwx >> 6, pby = pwy >> 6;
+    for (uint32_t tid = 0; tid < NTRIG; tid++) {
+        uint32_t tva = TRIG_BASE + tid * 32u;
+        if (MEM32(tva + 4u) != 12u) continue; /* MPHONES */
+        uint32_t st = MEM32(tva);
+        if (st == 3u || st == 4u) continue;   /* consumed / disabled */
+        int32_t mphone_ln = (int32_t)MEM32(tva + 8u);
+        int32_t mc = cmd_of_line(mphone_ln);
+        if (mc >= 0 && MEM16(CMDS + (uint32_t)mc * 24u) == OP_MPHONE) {
+            int32_t first_ln = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 4u);
+            int32_t cnt      = (int32_t)MEM32(CMDS + (uint32_t)mc * 24u + 12u);
+            if (cnt >= 1 && cnt <= 16) {
+                if (pl >= first_ln && pl < first_ln + cnt) return 1;
+                int32_t first_obj = (first_ln >= 0 && (uint32_t)first_ln < NLINES)
+                                    ? (int16_t)MEM16(LINES + 2u * (uint32_t)first_ln) : -1;
+                if (first_obj >= 0 && po >= first_obj && po < first_obj + cnt) return 1;
+            }
+        }
+        int32_t tx = (int32_t)MEM8(tva + 0x10u);
+        int32_t ty = (int32_t)MEM8(tva + 0x11u);
+        int32_t rad = (int32_t)MEM32(tva + 0x14u);
+        int32_t lim = (rad + 2 > 5) ? (rad + 2) : 5;
+        if (abs(pbx - tx) <= lim && abs(pby - ty) <= lim) return 1;
+    }
+    return 0;
+}
+
+static void snap_phone_to_sidewalk(int32_t pwx, int32_t pwy, float *wx_out, float *wy_out) {
+    int bx = pwx >> 6, by = pwy >> 6;
+    if (!joyride_map_is_solid_wall(bx, by, 255)) {
+        *wx_out = (float)pwx;
+        *wy_out = (float)pwy;
+        return;
+    }
+    /* Phone prop sits inside a wall/courtyard tile: shift 1 tile onto adjacent accessible sidewalk */
+    static const int kdx[4] = { 0, 1, 0, -1 };
+    static const int kdy[4] = { -1, 0, 1, 0 };
+    for (int d = 0; d < 4; d++) {
+        int nx = bx + kdx[d], ny = by + kdy[d];
+        if (!joyride_map_is_solid_wall(nx, ny, 255)) {
+            *wx_out = (float)nx * 64.0f + 32.0f;
+            *wy_out = (float)ny * 64.0f + 32.0f;
+            return;
+        }
+    }
+    int cwx = pwx, cwy = pwy, cwz = 255;
+    if (joyride_map_nearest_safe_curb(bx, by, &cwx, &cwy, &cwz)) {
+        *wx_out = (float)cwx;
+        *wy_out = (float)cwy;
+    } else {
+        *wx_out = (float)pwx;
+        *wy_out = (float)pwy;
+    }
+}
+
+int joyride_savegame_resolve_idle_phone(float *wx_io, float *wy_io) {
+    if (joyride_game != 1 || g_menus || !MEM8(0x502F34u) || g_started != 0u || !wx_io || !wy_io)
+        return 0;
+    if (MEM32(0x784234u) == 0u || MEM32(0x784744u) != 1u || g_np <= 0)
+        return 0;
+
+    float ax = *wx_io, ay = *wy_io;
+    int32_t best_act_x = 0, best_act_y = 0;
+    float best_act_d = 1e9f;
+    int32_t best_any_x = 0, best_any_y = 0;
+    float best_any_d = 1e9f;
+    int have_act = 0, have_any = 0;
+
+    for (int i = 0; i < g_np; i++) {
+        if (phone_gone(i)) continue;
+        int32_t wo = (int32_t)MEM32(g_pobj[i] + 4u);
+        if (wo < 0 || wo >= 0xDAC) continue;
+        uint32_t wobj = 0x6B40D0u + (uint32_t)wo * 0x88u;
+        if (MEM16(wobj + 0x0Cu) == 0u) continue; /* world object inactive/despawned */
+
+        int32_t pwx = (int32_t)MEM32(wobj + 0x2Cu) >> 16;
+        int32_t pwy = (int32_t)MEM32(wobj + 0x30u) >> 16;
+        if (pwx <= 0 || pwx >= 16384 || pwy <= 0 || pwy >= 16384) {
+            if (!obj_where_ro(g_pline[i], &pwx, &pwy)) continue;
+        }
+        float d = hypotf((float)pwx - ax, (float)pwy - ay);
+        if (d < best_any_d) { best_any_d = d; best_any_x = pwx; best_any_y = pwy; have_any = 1; }
+        if (phone_has_active_trigger(i, pwx, pwy) && d < best_act_d) {
+            best_act_d = d; best_act_x = pwx; best_act_y = pwy; have_act = 1;
+        }
+    }
+
+    if (!have_act && !have_any) return 0;
+    int32_t tx = have_act ? best_act_x : best_any_x;
+    int32_t ty = have_act ? best_act_y : best_any_y;
+    float td   = have_act ? best_act_d : best_any_d;
+
+    /* Already cleanly targeting a live ringing phone on open sidewalk? Leave untouched */
+    if (td <= 36.0f && !joyride_map_is_solid_wall((int)(ax / 64.0f), (int)(ay / 64.0f), 255))
+        return 0;
+
+    /* Snap dead-phone / building-center idle arrow onto the live ringing phone's accessible sidewalk */
+    int target_in_wall = joyride_map_is_solid_wall((int)(ax / 64.0f), (int)(ay / 64.0f), 255);
+    int on_dead_phone = 0;
+    for (int i = 0; i < g_np; i++) {
+        if (!phone_gone(i)) continue;
+        int32_t dwx = 0, dwy = 0;
+        if (obj_where_ro(g_pline[i], &dwx, &dwy) && hypotf((float)dwx - ax, (float)dwy - ay) <= 72.0f) {
+            on_dead_phone = 1;
+            break;
+        }
+    }
+    if (td <= 512.0f || target_in_wall || on_dead_phone) {
+        snap_phone_to_sidewalk(tx, ty, wx_io, wy_io);
+        return 1;
+    }
+    return 0;
+}
+
 static void city_free(city_t *c) {
     free(c->cmds), free(c->objs), free(c->cars);
     c->cmds = c->objs = NULL, c->cars = NULL;

@@ -196,6 +196,7 @@ typedef struct {
     int     door_ok;            /* 1 if player state/vehicle satisfies the door, 0 if rejected/on-foot */
 } joyride_waypoint_info_t;
 int  joyride_savegame_inspect_waypoint(int slot, float obj_wx, float obj_wy, joyride_waypoint_info_t *out);
+int  joyride_savegame_resolve_idle_phone(float *wx_io, float *wy_io);
 /* the pause menu (overlay.c) */
 void joyride_pause_toggle(void);
 int  joyride_pause_open(void);
@@ -285,8 +286,12 @@ int      joyride_lockon_target_pos(float *wx_out, float *wy_out);
 int  joyride_brief_card_active(void);
 int  joyride_brief_dismiss(void);
 float joyride_guidance_pulse_boost(void);
+enum { JOYRIDE_BRIEF_MISSION = 0, JOYRIDE_BRIEF_PAGER_TIP = 1 };
 int  joyride_guidance_brief_count(void);
 const char *joyride_guidance_brief(int idx);
+int  joyride_guidance_brief_kind(int idx);
+const char *joyride_guidance_pinned_brief(void);
+void joyride_guidance_on_mission_reset(void);
 int  joyride_hud_overlay_active(int in_play);
 int  joyride_hud_overlay_draw(uint32_t *bgra, int w, int h, int src_pw, int src_ph, int in_play);
 void joyride_guidance_cutaway(int w, int h, float cut0[4], float cut1[4]);

@@ -1408,6 +1408,16 @@ void joyride_pad_poll(void) {
         prev = p.buttons;
         return;
     }
+    if (ovl_open) {
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+            joyride_screen_key(SDL_SCANCODE_LEFTBRACKET, 1);
+            joyride_screen_key(SDL_SCANCODE_LEFTBRACKET, 0);
+        }
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
+            joyride_screen_key(SDL_SCANCODE_RIGHTBRACKET, 1);
+            joyride_screen_key(SDL_SCANCODE_RIGHTBRACKET, 0);
+        }
+    }
     static const struct { int button; SDL_Scancode key; } k_keys[] = {
         { SDL_GAMEPAD_BUTTON_SOUTH, SDL_SCANCODE_RETURN },                   /* Cross: accept */
         { SDL_GAMEPAD_BUTTON_START, SDL_SCANCODE_RETURN },
