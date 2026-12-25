@@ -80,7 +80,7 @@ def main(argv):
             del args[i:i + 2]
     if len(args) != 1:
         sys.exit(__doc__)
-    rt = os.path.abspath(args[0])
+    rt = os.path.realpath(args[0])
     with open(os.path.join(rt, 'link.json')) as f:
         how = json.load(f)
     cc = opt.get('--cc') or os.environ.get('CC')
@@ -96,16 +96,16 @@ def main(argv):
     game = opt.get('--game', 'gta1')
     if game not in ('gta1', 'gta2'):
         sys.exit(__doc__)
-    gen = os.path.abspath(opt['--gen']) if '--gen' in opt else os.path.join(ROOT, 'gen', 'wino' if game == 'gta1' else 'gta2', 'recomp')
+    gen = os.path.realpath(opt['--gen']) if '--gen' in opt else os.path.join(ROOT, 'gen', 'wino' if game == 'gta1' else 'gta2', 'recomp')
     srcs = sorted(os.path.join(gen, f) for f in os.listdir(gen) if f.endswith('.c')) if os.path.isdir(gen) else []
     if not srcs:
         sys.exit(f'no generated code in {gen}: run tools/lift.py first')
-    objdir = os.path.abspath(opt['--objdir']) if '--objdir' in opt else os.path.join(ROOT, 'build', 'gen' if game == 'gta1' else 'gen-gta2')
+    objdir = os.path.realpath(opt['--objdir']) if '--objdir' in opt else os.path.join(ROOT, 'build', 'gen' if game == 'gta1' else 'gen-gta2')
     os.makedirs(objdir, exist_ok=True)
     exe = how.get('exe', 'joyride')
     if game == 'gta2':
         exe = exe.replace('joyride', 'joyride-gta2')
-    out = os.path.abspath(opt['-o']) if '-o' in opt else os.path.join(ROOT, 'build', exe)
+    out = os.path.realpath(opt['-o']) if '-o' in opt else os.path.join(ROOT, 'build', exe)
     pcr = os.path.join(ROOT, 'external', 'pcrecomp')
 
     env = dict(os.environ)
@@ -118,7 +118,9 @@ def main(argv):
             env.update(TMP=tmp, TEMP=tmp)
         rt, cc = ascii_runtime(rt, cc)
 
-    def rel(p):                                          # from objdir, where it can be (not across drives)
+    def rel(p):                                          # Windows binutils needs relative paths for non-ASCII dirs; POSIX uses canonical absolute paths
+        if os.name != 'nt':
+            return os.path.realpath(p)
         try:
             return os.path.relpath(p, objdir)
         except ValueError:
