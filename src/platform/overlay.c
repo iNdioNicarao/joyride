@@ -394,35 +394,87 @@ static void resolve_res_mode(int mode, int custom_w, int custom_h, int *out_w, i
     }
 }
 
-static char g_toast_msg[128];
+/* Sequential FIFO toast queue so status/pager notifications never overwrite
+ * or render on top of one another. */
+#define TOAST_QUEUE_CAP 12
+typedef struct {
+    char text[128];
+} toast_item_t;
+static toast_item_t g_toast_q[TOAST_QUEUE_CAP];
+static int g_toast_head;
+static int g_toast_count;
 static uint64_t g_toast_until_ms;
 
+static uint64_t toast_duration_ms(int backlog) {
+    return backlog >= 3 ? 1600u : (backlog == 2 ? 2000u : 2400u);
+}
+
+static void toast_pump(void) {
+    if (g_toast_count <= 0) return;
+    uint64_t now = SDL_GetTicks();
+    while (g_toast_count > 0 && now >= g_toast_until_ms) {
+        g_toast_head = (g_toast_head + 1) % TOAST_QUEUE_CAP;
+        g_toast_count--;
+        if (g_toast_count > 0)
+            g_toast_until_ms = now + toast_duration_ms(g_toast_count);
+        else
+            g_toast_until_ms = 0;
+    }
+}
+
 void joyride_toast(const char *fmt, ...) {
+    char msg[128];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_toast_msg, sizeof g_toast_msg, fmt, ap);
+    vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    g_toast_until_ms = SDL_GetTicks() + 2200u;
+    if (!msg[0]) return;
+    toast_pump();
+    /* Coalesce identical back-to-back messages instead of spamming the queue. */
+    if (g_toast_count > 0) {
+        int last = (g_toast_head + g_toast_count - 1) % TOAST_QUEUE_CAP;
+        if (!strcmp(g_toast_q[last].text, msg)) {
+            if (g_toast_count == 1) g_toast_until_ms = SDL_GetTicks() + toast_duration_ms(1);
+            return;
+        }
+    }
+    if (g_toast_count >= TOAST_QUEUE_CAP) {
+        /* Drop oldest queued (non-active) slot if saturated. */
+        int drop = (g_toast_head + 1) % TOAST_QUEUE_CAP;
+        for (int i = 1; i < g_toast_count - 1; i++) {
+            int cur = (g_toast_head + i) % TOAST_QUEUE_CAP;
+            int nxt = (g_toast_head + i + 1) % TOAST_QUEUE_CAP;
+            g_toast_q[cur] = g_toast_q[nxt];
+        }
+        (void)drop;
+        g_toast_count--;
+    }
+    int slot = (g_toast_head + g_toast_count) % TOAST_QUEUE_CAP;
+    snprintf(g_toast_q[slot].text, sizeof g_toast_q[slot].text, "%s", msg);
+    g_toast_count++;
+    if (g_toast_count == 1)
+        g_toast_until_ms = SDL_GetTicks() + toast_duration_ms(1);
 }
 int joyride_toast_active(void) {
-    return g_toast_msg[0] && SDL_GetTicks() < g_toast_until_ms;
+    toast_pump();
+    return g_toast_count > 0 && SDL_GetTicks() < g_toast_until_ms;
 }
 const char *joyride_toast_text(uint8_t *alpha_out) {
     if (!joyride_toast_active()) return NULL;
     uint64_t left = g_toast_until_ms - SDL_GetTicks();
     if (alpha_out) *alpha_out = left < 350 ? (uint8_t)(left * 255 / 350) : 255;
-    return g_toast_msg;
+    return g_toast_q[g_toast_head].text;
 }
 int joyride_toast_draw(uint32_t *bgra, int w, int h) {
-    if (!joyride_toast_active() || w < 120 || h < 24) return 0;
-    uint64_t left = g_toast_until_ms - SDL_GetTicks();
-    uint8_t alpha = left < 350 ? (uint8_t)(left * 255 / 350) : 255;
+    uint8_t alpha = 255;
+    const char *msg = joyride_toast_text(&alpha);
+    if (!msg || !*msg || w < 120 || h < 24) return 0;
     SDL_Surface *s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, bgra, w * 4);
     if (!s) return 0;
     SDL_Renderer *r = SDL_CreateSoftwareRenderer(s);
     if (!r) { SDL_DestroySurface(s); return 0; }
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    int len = (int)strlen(g_toast_msg);
+    int len = (int)strlen(msg);
     float pw = (float)(len * 8 + 20);
     if (pw > (float)(w - 16)) pw = (float)(w - 16);
     float ph = 22.0f;
@@ -432,7 +484,7 @@ int joyride_toast_draw(uint32_t *bgra, int w, int h) {
     SDL_SetRenderDrawColor(r, 235, 200, 45, alpha);
     SDL_RenderRect(r, &box);
     SDL_SetRenderDrawColor(r, 255, 255, 255, alpha);
-    SDL_RenderDebugText(r, box.x + 10.0f, box.y + 7.0f, g_toast_msg);
+    SDL_RenderDebugText(r, box.x + 10.0f, box.y + 7.0f, msg);
     SDL_RenderPresent(r);
     SDL_DestroyRenderer(r);
     SDL_DestroySurface(s);

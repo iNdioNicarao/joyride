@@ -1013,10 +1013,14 @@ void joyride_pad_shutdown(void) {
     if (g_pad) SDL_RumbleGamepad(g_pad, 0, 0, 0);
 }
 
+int joyride_pad_north_held(void) {
+    return g_pad ? (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_NORTH) ? 1 : 0) : 0;
+}
+
 void joyride_pad_input(uint32_t word) {
     static uint32_t prev;
-    static uint64_t r3_down_ms, l3_down_ms, share_down_ms, l1_down_ms, tri_retry_ms, ddn_spray_ms;
-    static int r3_fired, l3_combo, share_fired, l1_tap_steps, tri_retry_fired, ddn_spray_fired;
+    static uint64_t r3_down_ms, l3_down_ms, share_down_ms, l1_down_ms, tri_down_ms, ddn_spray_ms;
+    static int r3_fired, l3_combo, share_fired, l1_tap_steps, tri_enter_tap_steps, ddn_spray_fired;
     joyride_debug_step(word);                               /* debug.c's record */
     g_play_ms = SDL_GetTicks() ? (uint32_t)SDL_GetTicks() : 1;
     joyride_savegame_step();                                /* a level just started: its save (savegame.c) */
@@ -1097,7 +1101,7 @@ void joyride_pad_input(uint32_t word) {
             joyride_pager_close();
             joyride_pause_toggle();
         }
-        r3_down_ms = l3_down_ms = share_down_ms = tri_retry_ms = 0; l3_combo = g_l3_long_hold = 0;
+        r3_down_ms = l3_down_ms = share_down_ms = tri_down_ms = 0; l3_combo = g_l3_long_hold = 0;
         prev = p.buttons;
         return;
     }
@@ -1206,18 +1210,23 @@ void joyride_pad_input(uint32_t word) {
         if (share_down_ms && !share_fired) joyride_map_toggle();
         share_down_ms = 0; share_fired = 0;
     }
-    /* Post-fail Instant Taxi Retry: hold Triangle >= 380ms while prompt banner is active */
+    /* While the post-fail Taxi Retry banner is active, Triangle hold is polled
+     * continuously inside guidance.c (0.90s hold with radial progress ring).
+     * Suppress C_ENTER while holding Triangle so the player is not ejected
+     * from their car mid-hold; a quick tap (<220ms) still enters/exits cars. */
     if (joyride_retry_prompt_active()) {
-        if (pressed & BTN(SDL_GAMEPAD_BUTTON_NORTH)) { tri_retry_ms = now; tri_retry_fired = 0; }
-        if ((p.buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)) && tri_retry_ms && !tri_retry_fired && now - tri_retry_ms >= 380u) {
-            tri_retry_fired = 1;
-            hold(C_ENTER, 0);
-            joyride_retry_prompt_trigger();
-            ds4_rumble(18000, 24000, 90);
+        if (pressed & BTN(SDL_GAMEPAD_BUTTON_NORTH)) tri_down_ms = now;
+        if (p.buttons & BTN(SDL_GAMEPAD_BUTTON_NORTH)) hold(C_ENTER, 0);
+        if (released & BTN(SDL_GAMEPAD_BUTTON_NORTH)) {
+            if (tri_down_ms && now - tri_down_ms < 220u) tri_enter_tap_steps = 2;
+            tri_down_ms = 0;
         }
-        if (released & BTN(SDL_GAMEPAD_BUTTON_NORTH)) { tri_retry_ms = 0; tri_retry_fired = 0; }
     } else {
-        tri_retry_ms = 0; tri_retry_fired = 0;
+        tri_down_ms = 0;
+    }
+    if (tri_enter_tap_steps > 0) {
+        hold(C_ENTER, 1);
+        tri_enter_tap_steps--;
     }
 
     /* R3 tap (<400ms, without L3) = 1997 Belt Pager Hub; R3 hold (>=400ms) = reset zoom */

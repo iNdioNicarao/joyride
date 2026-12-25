@@ -2133,7 +2133,8 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
     }
     if (sc == SDL_SCANCODE_BACKSPACE && down && !repeat && !joyride_overlay_open() &&
         !joyride_pager_open() && !joyride_map_open() && !joyride_osk_open()) {
-        if ((joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) && joyride_brief_dismiss()) {
+        if ((joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play()) &&
+            (joyride_brief_dismiss() || joyride_retry_prompt_dismiss())) {
             joyride_screen_refresh();
             return;
         }
@@ -2143,9 +2144,11 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
             return;
         }
     }
-    if (sc == SDL_SCANCODE_R && down && !repeat && !joyride_overlay_open() &&
+    /* Keyboard R retry hold is polled continuously in guidance.c (0.90s hold
+     * with radial fill ring); swallow R while the retry prompt is active so
+     * it does not leak to the guest. */
+    if (sc == SDL_SCANCODE_R && !joyride_overlay_open() &&
         !joyride_map_open() && !joyride_pager_open() && joyride_retry_prompt_active()) {
-        joyride_retry_prompt_trigger();
         return;
     }
     if (sc == SDL_SCANCODE_G && down && !repeat && joyride_game == 1 && !joyride_overlay_open() &&

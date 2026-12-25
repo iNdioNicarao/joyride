@@ -334,6 +334,7 @@ static void car_alarm_step_gta1(uint64_t now) {
 
 /* ---- per-step guidance polling (briefings + speed auto-zoom) ------------- */
 
+static void retry_poll_hold(uint64_t now);
 void joyride_guidance_step(void) {
     static uint64_t last_ms;
     uint64_t now = SDL_GetTicks();
@@ -493,6 +494,7 @@ void joyride_guidance_step(void) {
     }
     takedown_step_gta1(now);
     car_alarm_step_gta1(now);
+    retry_poll_hold(now);
     /* Forgiving Wasted / Busted penalties (GTA 1 / London) */
     if (joyride_net_driveby() < 0) {
         static int fg_have;
@@ -1767,7 +1769,8 @@ static void draw_takedown_hud(SDL_Renderer *r, int w, int h) {
         uint64_t left = g_td_banner_until_ms - now;
         uint8_t a = left < 400u ? (uint8_t)(left * 255u / 400u) : 255u;
         float pw = (float)((int)strlen(g_td_banner) * 8 + 22);
-        SDL_FRect bx = { ((float)w - pw) * 0.5f, 38.0f, pw, 20.0f };
+        float tdy = joyride_retry_prompt_active() ? 68.0f : 38.0f;
+        SDL_FRect bx = { ((float)w - pw) * 0.5f, tdy, pw, 20.0f };
         SDL_SetRenderDrawColor(r, 26, 10, 12, (Uint8)((232u * a) / 255u));
         SDL_RenderFillRect(r, &bx);
         SDL_SetRenderDrawColor(r, 255, 205, 45, a);
@@ -2809,6 +2812,7 @@ static void draw_active_timer_hud(SDL_Renderer *r, int w, int h, int src_ph) {
 static void draw_recall_banner(SDL_Renderer *r, int w, int h) {
     uint64_t now = SDL_GetTicks();
     if (g_nbriefs <= 0 || now >= g_recall_until_ms || joyride_pager_open()) return;
+    if (joyride_game == 1 && MEM8(0x785102u) != 0) return; /* never overlap big MISSION FAILED! / WASTED! banner */
     uint64_t left = g_recall_until_ms - now;
     uint8_t alpha = left < 700u ? (uint8_t)(left * 255u / 700u) : 255u;
 
@@ -2959,57 +2963,174 @@ static void draw_osk(SDL_Renderer *r, int w, int h) {
 
 /* ---- Post-Fail Instant Taxi Retry Prompt & 1997 DMA PAGE-97 Belt Pager ---- */
 
+/* Tunable retry prompt window & continuous hold duration */
+#define RETRY_PROMPT_TIMEOUT_MS 10000u  /* 10.0s window after contract restored */
+#define RETRY_HOLD_DURATION_MS  900u    /* 0.90s continuous Triangle / R hold */
+
 static int32_t g_retry_wx, g_retry_wy;
 static uint64_t g_retry_until_ms;
+static uint32_t g_retry_hold_ms;
+static uint64_t g_retry_poll_ms;
 
 void joyride_retry_ready_notify(int32_t wx, int32_t wy, int32_t wz) {
     (void)wz;
+    g_retry_hold_ms = 0;
+    g_retry_poll_ms = SDL_GetTicks();
     if (wx > 0 && wy > 0) {
         g_retry_wx = wx;
         g_retry_wy = wy;
-        g_retry_until_ms = SDL_GetTicks() + 12000u;
-        joyride_toast(joyride_pad_is_playstation()
-            ? "Contract restored! Hold Triangle for Taxi"
-            : "Contract restored! Press R for Taxi");
+        g_retry_until_ms = SDL_GetTicks() + RETRY_PROMPT_TIMEOUT_MS;
+        /* Retry banner has its own dedicated non-overlapping HUD layer; do not
+         * push a duplicate toast over it. */
     } else {
+        g_retry_wx = g_retry_wy = 0;
         g_retry_until_ms = 0;
         joyride_toast("Contract restored! Ready to retry");
     }
 }
 
 int joyride_retry_prompt_active(void) {
-    return joyride_game == 1 && g_retry_wx > 0 && g_retry_wy > 0 &&
-           SDL_GetTicks() < g_retry_until_ms &&
-           !joyride_pager_open() && !joyride_map_open() && !joyride_overlay_open();
+    if (joyride_game != 1 || g_retry_wx <= 0 || g_retry_wy <= 0) return 0;
+    if (joyride_savegame_mission_secs() >= 0) {
+        /* Entering a new payphone contract dismisses the retry prompt cleanly. */
+        g_retry_until_ms = 0;
+        g_retry_hold_ms = 0;
+        return 0;
+    }
+    return SDL_GetTicks() < g_retry_until_ms &&
+           !joyride_pager_open() && !joyride_map_open() && !joyride_overlay_open() && !joyride_osk_open();
+}
+
+int joyride_retry_prompt_dismiss(void) {
+    if (!joyride_retry_prompt_active()) return 0;
+    g_retry_until_ms = 0;
+    g_retry_hold_ms = 0;
+    return 1;
 }
 
 int joyride_retry_prompt_trigger(void) {
     if (!joyride_retry_prompt_active()) return 0;
     int ok = joyride_taxi_warp_gta1(g_retry_wx, g_retry_wy);
     g_retry_until_ms = 0;
-    if (ok) joyride_toast("Taxi Express: back at contract payphone!");
-    else joyride_toast("Taxi unavailable right now");
+    g_retry_hold_ms = 0;
+    if (ok) {
+        if (joyride_cfg.rumble) joyride_pad_rumble(18000, 24000, 90);
+        joyride_toast("Taxi Express: back at contract payphone!");
+    } else {
+        joyride_toast("Taxi unavailable right now");
+    }
     return ok;
+}
+
+static void retry_poll_hold(uint64_t now) {
+    if (!joyride_retry_prompt_active()) {
+        g_retry_hold_ms = 0;
+        g_retry_poll_ms = now;
+        return;
+    }
+    uint64_t dt = (g_retry_poll_ms && now > g_retry_poll_ms) ? (now - g_retry_poll_ms) : 0u;
+    if (dt > 100u) dt = 100u;
+    g_retry_poll_ms = now;
+
+    /* Poll raw hardware held state directly so incoming pager/HUD events never
+     * consume or reset the continuous hold accumulator. */
+    int held = joyride_pad_north_held();
+    if (!held) {
+        int nkeys = 0;
+        const bool *ks = SDL_GetKeyboardState(&nkeys);
+        if (ks && SDL_SCANCODE_R < nkeys && ks[SDL_SCANCODE_R]) held = 1;
+    }
+    if (held) {
+        g_retry_hold_ms += (uint32_t)dt;
+        /* Never expire the banner mid-hold while the player is filling the ring. */
+        if (g_retry_until_ms < now + 1500u) g_retry_until_ms = now + 1500u;
+        if (g_retry_hold_ms >= RETRY_HOLD_DURATION_MS) {
+            joyride_retry_prompt_trigger();
+        }
+    } else if (g_retry_hold_ms > 0u) {
+        uint32_t dec = (uint32_t)(dt * 3u);
+        g_retry_hold_ms = (g_retry_hold_ms > dec) ? (g_retry_hold_ms - dec) : 0u;
+    }
 }
 
 static void draw_retry_banner(SDL_Renderer *r, int w, int h) {
     (void)h;
+    uint64_t now = SDL_GetTicks();
+    retry_poll_hold(now);
     if (!joyride_retry_prompt_active()) return;
-    uint64_t left = g_retry_until_ms - SDL_GetTicks();
+    uint64_t left = g_retry_until_ms - now;
     uint8_t a = left < 500u ? (uint8_t)(left * 255u / 500u) : 255u;
-    const char *msg = joyride_pad_is_playstation()
-        ? "[Hold Triangle] Taxi Back to Contract Payphone"
-        : "[Press R] Taxi Back to Contract Payphone";
-    float pw = (float)((int)strlen(msg) * 8 + 22);
+    float hold_frac = (float)g_retry_hold_ms / (float)RETRY_HOLD_DURATION_MS;
+    if (hold_frac < 0.0f) hold_frac = 0.0f;
+    if (hold_frac > 1.0f) hold_frac = 1.0f;
+
+    char msg[96];
+    int secs_up = (int)((left + 999u) / 1000u);
+    if (joyride_pad_is_playstation())
+        snprintf(msg, sizeof msg, "MISSION RESTORED  |  Hold Triangle: Taxi Retry  (%ds)", secs_up);
+    else
+        snprintf(msg, sizeof msg, "MISSION RESTORED  |  Hold R: Taxi Retry  (%ds)", secs_up);
+
+    float ring_pad = 28.0f;
+    float pw = ring_pad + (float)((int)strlen(msg) * 8) + 18.0f;
     if (pw > (float)(w - 16)) pw = (float)(w - 16);
-    float by = (g_td_banner[0] && SDL_GetTicks() < g_td_banner_until_ms) ? 64.0f : 36.0f;
-    SDL_FRect box = { ((float)w - pw) * 0.5f, by, pw, 20.0f };
-    SDL_SetRenderDrawColor(r, 15, 28, 16, (Uint8)((232u * a) / 255u));
+    float ph = 28.0f;
+    /* Dedicated UI layer cleanly below top FIFO toast slot (y=8..28) */
+    float by = 34.0f;
+    SDL_FRect shad = { ((float)w - pw) * 0.5f + 2.0f, by + 2.0f, pw, ph };
+    SDL_SetRenderDrawColor(r, 0, 0, 0, (Uint8)((150u * a) / 255u));
+    SDL_RenderFillRect(r, &shad);
+
+    SDL_FRect box = { ((float)w - pw) * 0.5f, by, pw, ph };
+    SDL_SetRenderDrawColor(r, hold_frac > 0.01f ? 22 : 14, hold_frac > 0.01f ? 38 : 26, 16, (Uint8)((240u * a) / 255u));
     SDL_RenderFillRect(r, &box);
-    SDL_SetRenderDrawColor(r, 155, 220, 45, a);
+    SDL_SetRenderDrawColor(r, hold_frac > 0.01f ? 245 : 155, hold_frac > 0.01f ? 235 : 225, 48, a);
     SDL_RenderRect(r, &box);
-    SDL_SetRenderDrawColor(r, 230, 255, 165, a);
-    SDL_RenderDebugText(r, box.x + 11.0f, box.y + 6.0f, msg);
+
+    /* Radial fill ring around [▲] / [R] icon on the left side */
+    float rcx = box.x + 15.0f, rcy = box.y + 13.0f, rrad = 8.5f;
+    const int segs = 16;
+    for (int i = 0; i < segs; i++) {
+        float a0 = -1.5707963f + (float)i * (6.2831853f / (float)segs);
+        float a1 = -1.5707963f + (float)(i + 1) * (6.2831853f / (float)segs);
+        float x0 = rcx + cosf(a0) * rrad, y0 = rcy + sinf(a0) * rrad;
+        float x1 = rcx + cosf(a1) * rrad, y1 = rcy + sinf(a1) * rrad;
+        int filled = ((float)(i + 1) / (float)segs) <= hold_frac + 0.001f;
+        if (filled) SDL_SetRenderDrawColor(r, 255, 232, 65, a);
+        else SDL_SetRenderDrawColor(r, 55, 86, 55, (Uint8)((180u * a) / 255u));
+        draw_thick_line(r, x0, y0, x1, y1);
+    }
+    if (joyride_pad_is_playstation()) {
+        /* Crisp upward triangle glyph inside the radial ring */
+        SDL_SetRenderDrawColor(r, 120, 245, 195, a);
+        SDL_RenderLine(r, rcx, rcy - 4.0f, rcx + 4.0f, rcy + 3.0f);
+        SDL_RenderLine(r, rcx + 4.0f, rcy + 3.0f, rcx - 4.0f, rcy + 3.0f);
+        SDL_RenderLine(r, rcx - 4.0f, rcy + 3.0f, rcx, rcy - 4.0f);
+    } else {
+        SDL_SetRenderDrawColor(r, 230, 255, 165, a);
+        SDL_RenderDebugText(r, rcx - 3.5f, rcy - 3.5f, "R");
+    }
+
+    SDL_SetRenderDrawColor(r, 0, 0, 0, a);
+    SDL_RenderDebugText(r, box.x + ring_pad + 3.0f, box.y + 8.0f, msg);
+    SDL_SetRenderDrawColor(r, 236, 255, 185, a);
+    SDL_RenderDebugText(r, box.x + ring_pad + 2.0f, box.y + 7.0f, msg);
+
+    /* Bottom progress bar: tracks continuous hold when pressed, else remaining timeout */
+    SDL_FRect track = { box.x + 4.0f, box.y + ph - 5.0f, box.w - 8.0f, 3.0f };
+    SDL_SetRenderDrawColor(r, 30, 48, 32, (Uint8)((215u * a) / 255u));
+    SDL_RenderFillRect(r, &track);
+    if (hold_frac > 0.01f) {
+        SDL_FRect fill = { track.x, track.y, track.w * hold_frac, track.h };
+        SDL_SetRenderDrawColor(r, 255, 225, 48, a);
+        SDL_RenderFillRect(r, &fill);
+    } else {
+        float time_frac = (float)left / (float)RETRY_PROMPT_TIMEOUT_MS;
+        if (time_frac > 1.0f) time_frac = 1.0f;
+        SDL_FRect fill = { track.x, track.y, track.w * time_frac, track.h };
+        SDL_SetRenderDrawColor(r, 120, 200, 65, (Uint8)((185u * a) / 255u));
+        SDL_RenderFillRect(r, &fill);
+    }
 }
 
 enum { PAGER_TAB_MSGS = 0, PAGER_TAB_GPS = 1, PAGER_TAB_FM = 2, PAGER_TAB_TAXI = 3, PAGER_TABS = 4 };

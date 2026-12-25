@@ -113,6 +113,7 @@ void joyride_pad_shutdown(void);                /* silence rumble before exit */
 void joyride_pad_event(const void *sdl_event);
 int  joyride_pad_is_playstation(void);          /* 1: DualShock / DualSense prompts */
 int  joyride_pad_connected(void);               /* 1: gamepad attached */
+int  joyride_pad_north_held(void);              /* raw SDL gamepad NORTH (Triangle/Y) held state */
 void joyride_pad_rumble(uint16_t lo, uint16_t hi, uint32_t ms);
 void joyride_radio_step(int dir);
 int  joyride_radio_current(void);
@@ -305,6 +306,7 @@ void joyride_quicksave_trigger(void);
 void joyride_retry_ready_notify(int32_t wx, int32_t wy, int32_t wz);
 int  joyride_retry_prompt_active(void);
 int  joyride_retry_prompt_trigger(void);
+int  joyride_retry_prompt_dismiss(void);
 int  joyride_pager_open(void);
 void joyride_pager_toggle(void);
 void joyride_pager_close(void);
