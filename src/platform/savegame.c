@@ -1690,6 +1690,42 @@ static void heal_phone_triggers(int32_t trig_line[NTRIG], int32_t arrow_phones[6
     }
 }
 
+/* one-shot dump of what the load did and the phone/trigger state, for
+ * diagnosing a phone that still does not ring; written to the saves folder */
+static void dump_save_debug(void) {
+    char path[4200];
+    snprintf(path, sizeof path, "%s/save-debug.log", g_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "=== save-debug ===\n");
+    fprintf(f, "JRTR saved: %s\n", g_pend_have_trig ? "yes" : "no");
+    fprintf(f, "counters: %u\n", g_pend_ncount);
+    for (uint32_t k = 0; k < g_pend_ncount; k++)
+        fprintf(f, "  counter[%u] line=%ld a=%ld b=%ld\n", k,
+                (long)g_pend_count[k].line, (long)g_pend_count[k].a, (long)g_pend_count[k].b);
+    fprintf(f, "phones taken (ngone): %u ->", g_pend_ngone);
+    for (uint32_t k = 0; k < g_pend_ngone; k++) fprintf(f, " %ld", (long)g_pend_gone[k]);
+    fprintf(f, "\nrecent slog:\n");
+    for (unsigned k = 0; k < NLOG; k++)
+        if (g_log[k][0]) fprintf(f, "  %s\n", g_log[k]);
+    fprintf(f, "MPHONES triggers (post-heal):\n");
+    for (uint32_t tid = 0; tid < NTRIG; tid++) {
+        uint32_t tva = TRIG_BASE + tid * 32u;
+        if (MEM32(tva + 4u) != 12u) continue;             /* MPHONES */
+        int32_t pl = (int32_t)MEM32(tva + 8u);
+        int taken = 0;
+        for (uint32_t k = 0; k < g_pend_ngone; k++) if (g_pend_gone[k] == pl) taken = 1;
+        long objplus4 = -999;
+        if (pl >= 0 && (uint32_t)pl < NLINES) {
+            int32_t o = (int16_t)MEM16(LINES + 2u * (uint32_t)pl);
+            if (o >= 0 && (uint32_t)o < MAXOBJ) objplus4 = (long)MEM32(OBJS + (uint32_t)o * 32u + 4u);
+        }
+        fprintf(f, "  tid=%u state=%u phone_line=%ld taken(ngone)=%d obj_plus4=%ld\n",
+                tid, MEM32(tva), (long)pl, taken, objplus4);
+    }
+    fclose(f);
+}
+
 static void restore_or_heal_triggers(void) {
     int32_t trig_line[NTRIG];
     build_trig_lines(trig_line);
@@ -1797,6 +1833,7 @@ static void restore_or_heal_triggers(void) {
 
     if (!any_arrow && MEM32(0x784234u) != 0u)
         hle_call_guest(0x481A00u, 0, NULL);
+    dump_save_debug();
 }
 
 /* the save for this character and level, put back over the level just
