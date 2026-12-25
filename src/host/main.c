@@ -310,6 +310,7 @@ static int gta2_main(const char *root, int strict) {
 
     joyride_lifted_dll("dmavideo.dll");
     joyride_lifted_dll("d3ddll.dll");
+    win32hle_register(joyride_mem_guard); /* first registration of a name wins */
     win32hle_register(joyride_modules);   /* first registration of a name wins */
     win32hle_register(joyride_mss);       /* Miles, as GTA's, with GTA2's ADPCM streams */
     win32hle_register(joyride_dplay);
@@ -422,6 +423,7 @@ int main(int argc, char **argv) {
     if (chdir(wino) != 0) { perror(wino); return 66; }
     hle_set_command_line("\"C:\\WINO\\" EXE_NAME "\"");
 
+    win32hle_register(joyride_mem_guard); /* first registration of a name wins */
     win32hle_register(joyride_mss);     /* first registration of a name wins */
     win32hle_register(joyride_smack);
     win32hle_register(joyride_ddraw);

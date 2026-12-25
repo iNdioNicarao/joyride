@@ -4,6 +4,7 @@
 
 #include "win32hle.h"
 
+extern const win32hle_shim joyride_mem_guard[]; /* guarded Heap/Local/Global/VirtualAlloc aprons */
 extern const win32hle_shim joyride_mss[];     /* mss32.dll (Miles) */
 extern const win32hle_shim joyride_smack[];   /* smackw32.dll (Smacker), by ordinal */
 extern const win32hle_shim joyride_ddraw[];   /* ddraw.dll exports win32hle lacks, Flip */

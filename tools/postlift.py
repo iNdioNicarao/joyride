@@ -171,6 +171,37 @@ for _a in (0x00483636, 0x00483653):
     TEXAFTER[_a] = "{ extern void joyride_hw_arrow(int); joyride_hw_arrow(1); }"
 for _a in (0x0048363B, 0x00483658):
     TEXAFTER[_a] = "{ extern void joyride_hw_arrow(int); joyride_hw_arrow(0); }"
+# .CMP 256x256 column-offset table ([0x5C1C1C]) bounds clamping: unlike the
+# renderer sub_004389F0 (which clamps bx, by to 0..255), sub_00438900 (and its
+# tail-inlined copy in sub_00471940), sub_00438950, and sibling column readers
+# index [0x5C1C1C] without clamping. With modern expanded live-traffic radii,
+# a car bounding box at y = 0 can query by = -1, stepping -0x400 bytes before
+# the .CMP buffer base and faulting. Clamp bx, by to [0, 255] and validate bz.
+TEXAFTER[0x0043890D] = (
+    "{ extern int joyride_game; (void)joyride_game; "
+    "int32_t _bx = (int32_t)MEM32(esp + 4), _by = (int32_t)MEM32(esp + 8), _bz = (int32_t)MEM32(esp + 0xC); "
+    "if ((uint32_t)_bz >= 6u) goto L_00438947; "
+    "if (_bx < 0) _bx = 0; else if (_bx > 255) _bx = 255; "
+    "if (_by < 0) _by = 0; else if (_by > 255) _by = 255; "
+    "eax = (uint32_t)((_by << 8) + _bx); }"
+)
+TEXAFTER[0x00438962] = (
+    "{ extern int joyride_game; (void)joyride_game; "
+    "int32_t _bx = (int32_t)MEM32(esp + 8), _by = (int32_t)MEM32(esp + 0xC), _bz = (int32_t)MEM32(esp + 0x10); "
+    "if ((uint32_t)_bz >= 6u) { SET_LO8(eax, 0); ebx = POP32_VAL(esp); RECOMP_FLAGS_OUT(); esp += 4; return; } "
+    "if (_bx < 0) _bx = 0; else if (_bx > 255) _bx = 255; "
+    "if (_by < 0) _by = 0; else if (_by > 255) _by = 255; "
+    "eax = (uint32_t)((_by << 8) + _bx); }"
+)
+for _a, _r in (
+    (0x00437B16, "eax"),
+    (0x0043865D, "eax"),
+    (0x004387C6, "ecx"),
+    (0x00438819, "ecx"),
+    (0x004388B6, "ecx"),
+    (0x00439586, "eax"),
+):
+    TEXAFTER[_a] = f"{{ extern int joyride_game; (void)joyride_game; {_r} &= 0xFFFFu; }}"
 ADDR = re.compile(r"/\* 0x([0-9A-F]{8}): ")
 
 GOTO = re.compile(r"goto L_([0-9A-F]{8});.*/\* 0x([0-9A-F]{8}): (j\w*|loop\w*) ")
@@ -239,7 +270,7 @@ def process(path: str, gta1: bool = True, wraps=()) -> int:
         out.append(line)
         a = ADDR.search(line)
         if gta1 and a and int(a.group(1), 16) in TEXAFTER and line.lstrip().startswith(("SET_HI8", "SET_LO8(eax, MEM8(0x503224))", "SET_LO8(eax, MEM8(0x502F34))", "RECOMP_CALL(sub_00430B20)", "RECOMP_CALL(sub_004749C0)", "RECOMP_CALL(sub_0047BC00)", "PUSH32(esp, 0x00784770u)", "PUSH32(esp, 0x00784658u)", "RECOMP_CALL(sub_004067C0)", "ebp = MEM32(ecx);", "RECOMP_CALL(sub_00430D40)",
-        "esp = esp - 0x10u", "esp = esp + 0x10u", "PUSH32(esp, esi)", "eax = MEM32(0x775580)", "edi = MEM32(0x4B8C58)", "eax = MEM32(esp + 0xC)", "esp = esp + 0x10u", "MEM32(ecx) = ebx", "MEM32(ecx + 0x24) = edx", "MEM8(ecx + 0x74F18C)", "edx =", "esi =", "PUSH32(esp, ebp)", "/* cmp MEM16(esi + 0x22), 0x25u */", "ecx = MEM32(eax + 0x18)", "edi = MEM32(ecx + 0x18)")):
+        "esp = esp - 0x10u", "esp = esp + 0x10u", "PUSH32(esp, esi)", "eax = MEM32(0x775580)", "edi = MEM32(0x4B8C58)", "eax = MEM32(esp + 0xC)", "esp = esp + 0x10u", "MEM32(ecx) = ebx", "MEM32(ecx + 0x24) = edx", "MEM8(ecx + 0x74F18C)", "edx =", "esi =", "PUSH32(esp, ebp)", "/* cmp MEM16(esi + 0x22), 0x25u */", "ecx = MEM32(eax + 0x18)", "edi = MEM32(ecx + 0x18)", "ecx = MEM32(0x5C1C1C)", "eax = MEM32(0x5C1C1C)", "eax = eax + edx;")):
             if True:
                 indent = line[:len(line) - len(line.lstrip())]
                 out.append(f"{indent}{TEXAFTER[int(a.group(1), 16)]}\n")

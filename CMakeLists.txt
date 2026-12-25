@@ -189,6 +189,7 @@ endif()
 # --- joyride itself: its runtime, then the game linked to it ------------------
 add_library(joyride_runtime STATIC
     src/host/main.c
+    src/hle/mem_guard.c
     src/hle/mss.c
     src/hle/smack.c
     src/hle/ddraw_extra.c
