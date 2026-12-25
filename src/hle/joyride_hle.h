@@ -232,7 +232,7 @@ int  joyride_map_has_roof_above(int bx, int by, int player_z_px);
 int  joyride_map_is_solid_wall(int bx, int by, int z_px);
 typedef struct { float u, v; int kind; int discovered; } joyride_shop_t;   /* 0 spray, 1 bomb, 2 crane */
 typedef struct { float u, v, uw, vh; char name[32]; } joyride_district_t;
-typedef struct { float bx, by, in_x, in_y, out_x, out_y, dist_blk; } joyride_turn_t;
+typedef struct { float bx, by, in_x, in_y, out_x, out_y, dist_blk, wz; } joyride_turn_t;
 int  joyride_map_districts(const joyride_district_t **out);
 int  joyride_map_shops(const joyride_shop_t **out);
 void joyride_map_reveal_all_shops(void);

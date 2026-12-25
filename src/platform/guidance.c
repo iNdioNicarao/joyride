@@ -2908,6 +2908,19 @@ static void draw_street_turn_arrows(SDL_Renderer *r, int w, int h) {
     joyride_turn_t turns[2];
     int nt = joyride_gps_turns(turns, 2);
     if (nt <= 0) return;
+    float player_wz = 255.0f;
+    if (joyride_game == 1 && MEM8(0x502F34u) != 0u) {
+        uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+        uint32_t st = MEM32(rec + 0xA4u), id = MEM32(rec + 0xA8u) & 0xFFFFu;
+        if (st == 2u && id < 512u) {
+            player_wz = (float)(int32_t)MEM32(0x7284E0u + id * 256u + 0x98u) / 65536.0f;
+        } else if (id < 1024u) {
+            uint32_t c = 0x4BE248u + id * 688u;
+            player_wz = (float)(int32_t)MEM32(c + 0x258u) / 65536.0f;
+            if (player_wz < 1.0f || player_wz > 448.0f) player_wz = (float)(int32_t)MEM32(c + 0x70u) / 65536.0f;
+        }
+        if (player_wz < 1.0f || player_wz > 448.0f) player_wz = 255.0f;
+    }
     float pulse = 0.5f + 0.5f * sinf((float)SDL_GetTicks() * 0.008f);
     float scale_u = (joyride_game == 2) ? 1.0f : 64.0f;
     for (int i = 0; i < nt; i++) {
@@ -2916,20 +2929,26 @@ static void draw_street_turn_arrows(SDL_Renderer *r, int w, int h) {
         float fx = turns[i].out_x, fy = turns[i].out_y;
         float fl = hypotf(fx, fy);
         if (fl < 1e-3f) continue;
+        float zoff = 0.0f;
+        if (joyride_game == 1 && turns[i].wz >= 1.0f && turns[i].wz <= 448.0f) {
+            /* Do not ghost a turn from an underpass/overpass directly stacked on another deck */
+            if (fabsf(turns[i].wz - player_wz) > 84.0f && turns[i].dist_blk < 3.5f) continue;
+            zoff = turns[i].wz - 255.0f;
+        }
         fx /= fl; fy /= fl;
         float rx = -fy, ry = fx;
         float step_len = 0.42f * scale_u;
         float half_w   = 0.34f * scale_u;
-        /* Draw two staggered translucent neon-gold chevrons painted onto the intersection */
+        /* Draw two staggered translucent neon-gold chevrons painted onto the intersection at its true 3D deck */
         for (int c = 0; c < 2; c++) {
             float off = ((float)c - 0.35f) * (0.42f * scale_u);
             float cx = wx + fx * off, cy = wy + fy * off;
             float tip_x, tip_y, l_x, l_y, r_x, r_y, mid_x, mid_y;
-            if (!project_world(cx + fx * step_len, cy + fy * step_len, 0.0f, w, h, &tip_x, &tip_y)) continue;
+            if (!project_world(cx + fx * step_len, cy + fy * step_len, zoff, w, h, &tip_x, &tip_y)) continue;
             if (tip_x < 18.0f || tip_x > (float)w - 18.0f || tip_y < 18.0f || tip_y > (float)h - 18.0f) continue;
-            if (!project_world(cx - fx * (step_len * 0.45f) + rx * half_w, cy - fy * (step_len * 0.45f) + ry * half_w, 0.0f, w, h, &l_x, &l_y)) continue;
-            if (!project_world(cx - fx * (step_len * 0.45f) - rx * half_w, cy - fy * (step_len * 0.45f) - ry * half_w, 0.0f, w, h, &r_x, &r_y)) continue;
-            if (!project_world(cx + fx * (step_len * 0.08f), cy + fy * (step_len * 0.08f), 0.0f, w, h, &mid_x, &mid_y)) continue;
+            if (!project_world(cx - fx * (step_len * 0.45f) + rx * half_w, cy - fy * (step_len * 0.45f) + ry * half_w, zoff, w, h, &l_x, &l_y)) continue;
+            if (!project_world(cx - fx * (step_len * 0.45f) - rx * half_w, cy - fy * (step_len * 0.45f) - ry * half_w, zoff, w, h, &r_x, &r_y)) continue;
+            if (!project_world(cx + fx * (step_len * 0.08f), cy + fy * (step_len * 0.08f), zoff, w, h, &mid_x, &mid_y)) continue;
             if (joyride_view3d_active() && (hypotf(tip_x - l_x, tip_y - l_y) > (float)w * 0.45f ||
                                             hypotf(tip_x - r_x, tip_y - r_y) > (float)w * 0.45f)) continue;
             float al = (c == 1 ? 0.58f : 0.42f) + pulse * 0.22f;

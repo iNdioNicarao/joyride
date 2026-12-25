@@ -709,8 +709,15 @@ int joyride_map_dots(float player[2], float obj[][2], int max) {
 static char g_geom_city[64];
 static uint8_t g_col_lidmask[256][256];   /* GTA1: bit L (0=top..5=bot) has opaque lid; GTA2: bit z (0..7) */
 static uint8_t g_col_wallmask[256][256];  /* bit L/z is a solid wall/building block */
-static uint8_t g_road[256][256];          /* 0 impassable, 1 pavement/connector, 2 primary drivable road */
+static uint8_t g_road[256][256];          /* 0 impassable, 1 pavement/connector, 2 primary drivable road (2D summary) */
 static uint8_t g_road_z[256][256];        /* GTA1 top-down level L (0..5) of road; GTA2 block z */
+/* Task 7: 3D elevation-aware road graph indexed by (Z, Y, X) */
+static uint8_t g_road3d[8][256][256];     /* 0 impassable, 1 pavement/connector, 2 primary road */
+static uint8_t g_slope_dir[8][256][256];  /* 0 flat, 1=N(-Y) high, 2=S(+Y) high, 3=W(-X) high, 4=E(+X) high */
+static uint8_t g_slope_top[8][256][256];  /* 1 if slope block is the high k==0 end transitioning to adjacent Z */
+static uint8_t g_face_wall[8][256][256];  /* bit 0=N(-Y), 1=E(+X), 2=S(+Y), 3=W(-X) blocking wall/railing face */
+static uint8_t g_edge_mask[8][256][256];  /* bit d (0=N,1=E,2=S,3=W) set if valid drivable 3D edge */
+static uint8_t g_edge_dz[8][256][256][4]; /* destination Z level (0..7) for valid edge d */
 static joyride_district_t g_districts[MAX_DISTRICTS];
 static int g_ndistricts;
 static joyride_shop_t g_shops[MAX_SHOPS];
@@ -798,6 +805,93 @@ static void load_shops_for_section(void) {
     load_shop_discovery();
 }
 
+static int sdir_to_cardinal(int sdir) {
+    /* Map GTA1/GTA2 slope direction (1=N, 2=S, 3=W, 4=E) to A* cardinal index (0=N, 1=E, 2=S, 3=W) */
+    switch (sdir) {
+    case 1: return 0; /* N (-Y) */
+    case 2: return 2; /* S (+Y) */
+    case 3: return 3; /* W (-X) */
+    case 4: return 1; /* E (+X) */
+    default: return -1;
+    }
+}
+
+static void build_road3d_edges(int is_gta2) {
+    static const int kdx[4] = { 0, 1, 0, -1 };
+    static const int kdy[4] = { -1, 0, 1, 0 };
+    static const int kopp[4] = { 2, 3, 0, 1 };
+    int max_z = is_gta2 ? 8 : 6;
+    int up_dz = is_gta2 ? +1 : -1; /* GTA1: smaller L is higher; GTA2: larger z is higher */
+
+    memset(g_edge_mask, 0, sizeof g_edge_mask);
+    memset(g_edge_dz, 0, sizeof g_edge_dz);
+
+    for (int z = 0; z < max_z; z++) {
+        for (int y = 0; y < 256; y++) {
+            for (int x = 0; x < 256; x++) {
+                if (g_road3d[z][y][x] == 0) continue;
+                int sd = g_slope_dir[z][y][x];
+                int stop = g_slope_top[z][y][x];
+                int high_d = sdir_to_cardinal(sd);
+                int low_d  = (high_d >= 0) ? kopp[high_d] : -1;
+                uint8_t fw = g_face_wall[z][y][x];
+
+                for (int d = 0; d < 4; d++) {
+                    int nx = x + kdx[d], ny = y + kdy[d];
+                    if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
+
+                    /* Case 1: High end (k==0) of a ramp transitions to upper deck (z + up_dz) */
+                    if (stop && d == high_d) {
+                        int uz = z + up_dz;
+                        if (uz >= 0 && uz < max_z && g_road3d[uz][ny][nx] > 0) {
+                            if (!(g_face_wall[uz][ny][nx] & (1u << kopp[d]))) {
+                                g_edge_mask[z][y][x] |= (uint8_t)(1u << d);
+                                g_edge_dz[z][y][x][d] = (uint8_t)uz;
+                                /* Bidirectional return edge descending from upper deck onto ramp */
+                                g_edge_mask[uz][ny][nx] |= (uint8_t)(1u << kopp[d]);
+                                g_edge_dz[uz][ny][nx][kopp[d]] = (uint8_t)z;
+                            }
+                        }
+                        continue;
+                    }
+
+                    /* Case 2: Same-level connection on deck z (must clear walls/railings and ramp sides) */
+                    if (g_road3d[z][ny][nx] == 0) continue;
+                    if ((fw & (1u << d)) || (g_face_wall[z][ny][nx] & (1u << kopp[d]))) continue;
+
+                    int nsd = g_slope_dir[z][ny][nx];
+                    int nstop = g_slope_top[z][ny][nx];
+                    if (sd != 0) {
+                        if (d != high_d && d != low_d) {
+                            /* Sideways step off a ramp: only allowed onto parallel lane of same ramp */
+                            if (nsd != sd) continue;
+                        } else if (d == high_d) {
+                            /* Mid-ramp climbing step: must stay on matching ramp */
+                            if (nsd != sd) continue;
+                        }
+                    }
+                    if (nsd != 0) {
+                        int nhigh = sdir_to_cardinal(nsd);
+                        int nlow  = kopp[nhigh];
+                        int enter_face = kopp[d];
+                        if (enter_face != nhigh && enter_face != nlow) {
+                            /* Sideways entry into a ramp embankment: only allowed from parallel ramp lane */
+                            if (sd != nsd) continue;
+                        }
+                        if (nstop && enter_face == nhigh) {
+                            /* Do not tunnel through the vertical back wall under a ramp's high lip */
+                            continue;
+                        }
+                    }
+
+                    g_edge_mask[z][y][x] |= (uint8_t)(1u << d);
+                    g_edge_dz[z][y][x][d] = (uint8_t)z;
+                }
+            }
+        }
+    }
+}
+
 static void ensure_city_geom(void) {
     char raw_name[64] = { 0 }, key[64] = { 0 };
     uint32_t at = joyride_game == 2 ? 0x5EC070u : 0x6B3E88u;
@@ -820,6 +914,10 @@ static void ensure_city_geom(void) {
     memset(g_col_wallmask, 0, sizeof g_col_wallmask);
     memset(g_road, 0, sizeof g_road);
     memset(g_road_z, 4, sizeof g_road_z);
+    memset(g_road3d, 0, sizeof g_road3d);
+    memset(g_slope_dir, 0, sizeof g_slope_dir);
+    memset(g_slope_top, 0, sizeof g_slope_top);
+    memset(g_face_wall, 0, sizeof g_face_wall);
     g_ndistricts = 0;
     g_nshops = 0;
     g_shops_section = -999;
@@ -853,10 +951,46 @@ static void ensure_city_geom(void) {
                                 uint16_t lid = u16(b + 8);
                                 if ((lid & 0x3FFu) && !(lid & 0x1000u)) lm |= (uint8_t)(1u << z);
                                 int slope = (b[11] >> 2) & 0x3F;
-                                int wall_any = (u16(b) & 0x3FFu) || (u16(b + 2) & 0x3FFu) || (u16(b + 4) & 0x3FFu) || (u16(b + 6) & 0x3FFu);
-                                if (b[10] & 0xFu) { rd = 2; rz = (uint8_t)z; }
-                                else if (wall_any && !slope) wm |= (uint8_t)(1u << z);
-                                else if (!rd && (lid & 0x3FFu) && z <= 3 && !wall_any) { rd = 1; rz = (uint8_t)z; }
+                                int wl = (u16(b + 0) & 0x3FFu) != 0;
+                                int wr = (u16(b + 2) & 0x3FFu) != 0;
+                                int wt = (u16(b + 4) & 0x3FFu) != 0;
+                                int wb = (u16(b + 6) & 0x3FFu) != 0;
+                                int wall_any = wl || wr || wt || wb;
+                                int sdir = 0, stop = 0;
+                                if (slope >= 1 && slope <= 8) {
+                                    sdir = (slope - 1) / 2 + 1;
+                                    stop = ((slope & 1) == 0);
+                                } else if (slope >= 9 && slope <= 40) {
+                                    sdir = (slope - 9) / 8 + 1;
+                                    stop = (((slope - 9) & 7) == 7);
+                                } else if (slope >= 41 && slope <= 44) {
+                                    sdir = slope - 40;
+                                    stop = 1;
+                                }
+                                uint8_t fw = 0;
+                                if (!sdir) {
+                                    if (wt) fw |= 1u << 0;
+                                    if (wr) fw |= 1u << 1;
+                                    if (wb) fw |= 1u << 2;
+                                    if (wl) fw |= 1u << 3;
+                                }
+                                g_face_wall[z][cy][cx] = fw;
+                                if (b[10] & 0xFu) {
+                                    rd = 2; rz = (uint8_t)z;
+                                    g_road3d[z][cy][cx] = 2;
+                                    g_slope_dir[z][cy][cx] = (uint8_t)sdir;
+                                    g_slope_top[z][cy][cx] = (uint8_t)stop;
+                                } else if (sdir && (lid & 0x3FFu)) {
+                                    g_road3d[z][cy][cx] = 2;
+                                    g_slope_dir[z][cy][cx] = (uint8_t)sdir;
+                                    g_slope_top[z][cy][cx] = (uint8_t)stop;
+                                    if (!rd) { rd = 2; rz = (uint8_t)z; }
+                                } else if (wall_any && !slope) {
+                                    wm |= (uint8_t)(1u << z);
+                                } else if ((lid & 0x3FFu) && z <= 5 && !wall_any) {
+                                    g_road3d[z][cy][cx] = 1;
+                                    if (!rd && z <= 3) { rd = 1; rz = (uint8_t)z; }
+                                }
                             }
                             g_col_lidmask[cy][cx] = lm;
                             g_col_wallmask[cy][cx] = wm;
@@ -867,6 +1001,7 @@ static void ensure_city_geom(void) {
             }
         }
         free(gmp);
+        build_road3d_edges(1);
         return;
     }
 
@@ -875,6 +1010,7 @@ static void ensure_city_geom(void) {
     if (!cmp || cn < 28 + 262144) { free(cmp); return; }
     uint32_t col_size = u32(cmp + 16), blk_size = u32(cmp + 20), nav_size = u32(cmp + 24);
     const uint8_t *base = cmp + 28, *cols = base + 262144, *blks = cols + col_size;
+    int have_slope_tbl = (MEM8(0x4B0C88u + 3u) >= 1u && MEM8(0x4B0C88u + 3u) <= 4u);
     if ((size_t)(blks - cmp) + blk_size <= cn) {
         for (int cy = 0; cy < 256; cy++)
             for (int cx = 0; cx < 256; cx++) {
@@ -883,7 +1019,7 @@ static void ensure_city_geom(void) {
                 const uint8_t *c = cols + off;
                 int empty = u16(c), n = 6 - empty;
                 uint8_t lm = 0, wm = 0, fm = 0, rd = 0, rz = 4;
-                struct { int L, btype, arr, sides, lid; } cb[6];
+                struct { int L, btype, arr, sides, lid, sdir, stop; uint8_t fw; } cb[6];
                 int nb = 0;
                 for (int k = 0; k < n && k < 6; k++) {
                     if ((size_t)(c + 2 + 2 * k + 2 - cols) > col_size) break;
@@ -895,24 +1031,60 @@ static void ensure_city_geom(void) {
                     uint16_t tm = u16(b);
                     int btype = (tm >> 4) & 7;
                     int arr = tm & 0xF;
+                    int sid = (tm >> 8) & 0x3F;
+                    int sdir = 0, stop = 0;
+                    if (sid >= 1 && sid <= 52 && have_slope_tbl) {
+                        int d0 = (int)(int8_t)MEM8(0x4B0C88u + (uint32_t)sid * 3u);
+                        int n0 = (int)(int8_t)MEM8(0x4B0C89u + (uint32_t)sid * 3u);
+                        int k0 = (int)(int8_t)MEM8(0x4B0C8Au + (uint32_t)sid * 3u);
+                        if (d0 >= 1 && d0 <= 4 && n0 > 0) {
+                            sdir = d0;
+                            stop = (k0 == 0);
+                        }
+                    }
+                    uint8_t fw = 0;
+                    if (b[5] && sdir != 2) fw |= 1u << 0; /* N (-Y) */
+                    if (b[4] && sdir != 3) fw |= 1u << 1; /* E (+X) */
+                    if (b[6] && sdir != 1) fw |= 1u << 2; /* S (+Y) */
+                    if (b[3] && sdir != 4) fw |= 1u << 3; /* W (-X) */
+                    g_face_wall[L][cy][cx] = fw;
+
                     int sides = (b[3] || b[4] || b[5] || b[6]);
                     if (b[7] != 0) lm |= (uint8_t)(1u << L);
-                    if (btype == 5 || sides) wm |= (uint8_t)(1u << L);
+                    if (btype == 5 || (sides && !sdir)) wm |= (uint8_t)(1u << L);
                     if (btype == 4 || btype == 1) fm |= (uint8_t)(1u << L);
-                    cb[nb].L = L; cb[nb].btype = btype; cb[nb].arr = arr; cb[nb].sides = sides; cb[nb].lid = b[7];
+                    cb[nb].L = L; cb[nb].btype = btype; cb[nb].arr = arr;
+                    cb[nb].sides = sides; cb[nb].lid = b[7];
+                    cb[nb].sdir = sdir; cb[nb].stop = stop; cb[nb].fw = fw;
                     nb++;
                 }
                 for (int j = 0; j < nb; j++) {
                     int L = cb[j].L, btype = cb[j].btype;
                     if ((btype == 2 || cb[j].arr != 0) && btype != 1 && btype != 4 && btype != 5) {
+                        /* Populate 3D road deck directly at driving air level L (preserves stacked overpasses/underpasses!) */
+                        g_road3d[L][cy][cx] = 2;
+                        g_slope_dir[L][cy][cx] = (uint8_t)cb[j].sdir;
+                        g_slope_top[L][cy][cx] = (uint8_t)cb[j].stop;
                         rd = 2;
                         rz = (uint8_t)(L < 5 ? L + 1 : 5);
-                    } else if (!rd && btype == 3 && !cb[j].sides && !(wm & (1u << L)) && !(fm & (1u << L))) {
-                        rd = 1;
-                        rz = (uint8_t)(L < 5 ? L + 1 : 5);
-                    } else if (!rd && btype == 0 && cb[j].lid != 0 && L >= 3 && L == empty) {
-                        rd = 1;
-                        rz = (uint8_t)L;
+                    } else if (btype == 3 && !(fm & (1u << L)) && (!cb[j].sides || cb[j].sdir)) {
+                        if (g_road3d[L][cy][cx] < 1) {
+                            g_road3d[L][cy][cx] = 1;
+                            g_slope_dir[L][cy][cx] = (uint8_t)cb[j].sdir;
+                            g_slope_top[L][cy][cx] = (uint8_t)cb[j].stop;
+                        }
+                        if (!rd && !cb[j].sides && !(wm & (1u << L))) {
+                            rd = 1;
+                            rz = (uint8_t)(L < 5 ? L + 1 : 5);
+                        }
+                    } else if (btype == 0 && cb[j].lid != 0 && L >= 3 && L == empty) {
+                        int al = L > 0 ? L - 1 : 0;
+                        if (g_road3d[al][cy][cx] < 1 && !(wm & (1u << al)) && !(fm & (1u << al)))
+                            g_road3d[al][cy][cx] = 1;
+                        if (!rd) {
+                            rd = 1;
+                            rz = (uint8_t)L;
+                        }
                     }
                 }
                 g_col_lidmask[cy][cx] = lm;
@@ -921,6 +1093,7 @@ static void ensure_city_geom(void) {
                 g_road_z[cy][cx] = rz;
             }
     }
+    build_road3d_edges(0);
     /* Parse 35-byte .CMP nav district records at end of file */
     if (nav_size >= 35u && nav_size <= cn) {
         const uint8_t *nav = cmp + (cn - nav_size);
@@ -1056,7 +1229,8 @@ static float g_route[MAX_GPS_PTS][2];
 static int g_nroute;
 static joyride_turn_t g_turns[4];
 static int g_nturns;
-static int g_gps_last_sx = -1, g_gps_last_sy = -1, g_gps_last_gx = -1, g_gps_last_gy = -1;
+static int g_gps_last_sx = -1, g_gps_last_sy = -1, g_gps_last_sz = -1;
+static int g_gps_last_gx = -1, g_gps_last_gy = -1, g_gps_last_gz = -1;
 static uint64_t g_gps_last_ms;
 static int g_gps_dirty = 1;
 
@@ -1104,44 +1278,141 @@ int joyride_gps_turns(joyride_turn_t *out, int max_turns) {
     return n;
 }
 
-static int snap_to_road(int bx, int by, int *ox, int *oy) {
-    if (bx < 0) bx = 0; if (bx > 255) bx = 255;
-    if (by < 0) by = 0; if (by > 255) by = 255;
-    if (g_road[by][bx] == 2) { *ox = bx; *oy = by; return 1; }
-    int best_r = -1, best_x = bx, best_y = by;
-    for (int rad = 1; rad <= 12; rad++) {
-        for (int dy = -rad; dy <= rad; dy++) {
-            for (int dx = -rad; dx <= rad; dx++) {
-                if (abs(dx) != rad && abs(dy) != rad) continue;
-                int nx = bx + dx, ny = by + dy;
-                if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
-                int r = g_road[ny][nx];
-                if (r == 2) { *ox = nx; *oy = ny; return 1; }
-                if (r == 1 && best_r < 1) { best_r = 1; best_x = nx; best_y = ny; }
-            }
-        }
-        if (best_r == 1 && rad >= 3) break;
-    }
-    *ox = best_x; *oy = best_y;
-    return best_r >= 1 || g_road[by][bx] >= 1;
+static int gta1_wz_to_deck_z(float wz) {
+    /* GTA1 street wz=255 -> driving air level L=3, overpass wz=191 -> L=2, trench wz=319 -> L=4 */
+    if (wz < 1.0f || wz > 448.0f) return 3;
+    int z = ((int)wz - 1) >> 6;
+    if (z < 0) z = 0;
+    if (z > 5) z = 5;
+    return z;
 }
 
-/* Generation-stamped 256x256 A* workspace (zero memset per run) */
-static uint32_t g_ast_seen[65536];
-static uint32_t g_ast_closed[65536];
-static uint32_t g_ast_g[65536];
-static uint16_t g_ast_par[65536];
-static uint8_t  g_ast_dir[65536];
+static int current_player_deck_z(void) {
+    if (joyride_game == 2) {
+        uint32_t pl = joyride_gta2_player();
+        uint32_t ped = pl >= 0x10000u ? MEM32(pl + 0x168u) : 0u;
+        uint32_t spr = ped >= 0x10000u ? MEM32(ped + 0x80u) : 0u;
+        int z = 2;
+        if (spr >= 0x10000u && MEM32(spr + 8u) == ped) z = (int32_t)MEM32(spr + 0x1Cu) >> 14;
+        else {
+            uint32_t car = ped >= 0x10000u ? MEM32(ped + 0x16Cu) : 0u;
+            uint32_t cspr = car >= 0x10000u ? MEM32(car + 0x50u) : 0u;
+            if (cspr >= 0x10000u) z = (int32_t)MEM32(cspr + 0x1Cu) >> 14;
+        }
+        return z < 0 ? 0 : z > 7 ? 7 : z;
+    }
+    uint32_t rec = 0x74F160u + (MEM32(0x74F83Cu) & 3u) * 444u;
+    uint32_t st = MEM32(rec + 0xA4u), id = MEM32(rec + 0xA8u) & 0xFFFFu;
+    float wz = 255.0f;
+    if (st == 2u && id < 512u) {
+        wz = (float)(int32_t)MEM32(0x7284E0u + id * 256u + 0x98u) / 65536.0f;
+    } else if (id < 1024u) {
+        uint32_t c = 0x4BE248u + id * 688u;
+        wz = (float)(int32_t)MEM32(c + 0x258u) / 65536.0f;
+        if (wz < 1.0f || wz > 448.0f) wz = (float)(int32_t)MEM32(c + 0x70u) / 65536.0f;
+    }
+    return gta1_wz_to_deck_z(wz);
+}
+
+static int current_target_deck_z(int gx, int gy, int is_custom_wp) {
+    int def_z = (joyride_game == 2) ? 2 : 3;
+    if (joyride_game == 1 && !is_custom_wp) {
+        float wz = 0.0f;
+        if (MEM32(0x784234u) != 0u) {
+            uint32_t k = MEM32(0x784744u), oid = MEM16(0x784748u);
+            if (k == 0u && oid < 1024u) {
+                uint32_t c = 0x4BE248u + oid * 688u;
+                wz = (float)(int32_t)MEM32(c + 0x258u) / 65536.0f;
+                if (wz < 1.0f || wz > 448.0f) wz = (float)(int32_t)MEM32(c + 0x70u) / 65536.0f;
+            } else if (k == 3u && oid < 512u) {
+                wz = (float)(int32_t)MEM32(0x7284E0u + oid * 256u + 0x98u) / 65536.0f;
+            } else if (k == 1u) {
+                wz = (float)(int32_t)MEM32(0x784754u) / 65536.0f;
+            }
+        } else if (MEM32(0x78472Cu) != 0u) {
+            wz = (float)(int32_t)MEM32(0x785118u) / 65536.0f;
+        }
+        if (wz >= 1.0f && wz <= 448.0f) return gta1_wz_to_deck_z(wz);
+    }
+    if (gx >= 0 && gx <= 255 && gy >= 0 && gy <= 255) {
+        int max_z = joyride_game == 2 ? 8 : 6;
+        int best_z = -1, best_sc = 9999;
+        for (int z = 0; z < max_z; z++) {
+            uint8_t r = g_road3d[z][gy][gx];
+            if (!r) continue;
+            int sc = (r == 2 ? 0 : 20) + abs(z - def_z) * 4;
+            if (sc < best_sc) { best_sc = sc; best_z = z; }
+        }
+        if (best_z >= 0) return best_z;
+    }
+    return def_z;
+}
+
+static int snap_to_road_3d(int bx, int by, int pref_z, int *ox, int *oy, int *oz) {
+    int max_z = joyride_game == 2 ? 8 : 6;
+    if (bx < 0) bx = 0; if (bx > 255) bx = 255;
+    if (by < 0) by = 0; if (by > 255) by = 255;
+    if (pref_z < 0) pref_z = 0; if (pref_z >= max_z) pref_z = max_z - 1;
+
+    if (g_road3d[pref_z][by][bx] == 2 && g_edge_mask[pref_z][by][bx] != 0) {
+        *ox = bx; *oy = by; *oz = pref_z;
+        return 1;
+    }
+
+    /* Pass 1: strictly match the actual deck elevation pref_z first (keeps overpasses & underpasses separate) */
+    int best_sc = 0x3FFFFFFF, best_x = bx, best_y = by, best_z = pref_z;
+    for (int rad = 0; rad <= 12; rad++) {
+        for (int dy = -rad; dy <= rad; dy++) {
+            for (int dx = -rad; dx <= rad; dx++) {
+                if (rad > 0 && abs(dx) != rad && abs(dy) != rad) continue;
+                int nx = bx + dx, ny = by + dy;
+                if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
+                /* Check pref_z with zero elevation penalty, and other decks only with strong Z penalty */
+                for (int z = 0; z < max_z; z++) {
+                    uint8_t r = g_road3d[z][ny][nx];
+                    if (r == 0 || g_edge_mask[z][ny][nx] == 0) continue;
+                    int dz = abs(z - pref_z);
+                    if (rad <= 4 && dz > 0 && best_sc < 400) continue;
+                    int sc = (dx * dx + dy * dy) * 8 + dz * 260 + (r == 2 ? 0 : 48);
+                    if (sc < best_sc) {
+                        best_sc = sc;
+                        best_x = nx; best_y = ny; best_z = z;
+                    }
+                }
+            }
+        }
+        if (best_sc < 120 && rad >= 2) break;
+    }
+    if (best_sc < 0x3FFFFFFF) {
+        *ox = best_x; *oy = best_y; *oz = best_z;
+        return 1;
+    }
+    *ox = bx; *oy = by; *oz = pref_z;
+    return 0;
+}
+
+/* Generation-stamped 3D (8 x 256 x 256 = 524,288 nodes) A* workspace (zero memset per run) */
+static uint32_t g_ast_seen[524288];
+static uint32_t g_ast_closed[524288];
+static uint32_t g_ast_g[524288];
+static uint32_t g_ast_par[524288];
+static uint8_t  g_ast_dir[524288];
 static uint32_t g_ast_gen = 1;
-typedef struct { uint32_t f; uint16_t idx; } heap_node_t;
+typedef struct { uint32_t f; uint32_t idx; } heap_node_t;
 static heap_node_t g_heap[65536];
 
-static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, float tgt_u, float tgt_v) {
+static inline uint32_t ast_key(int x, int y, int z) {
+    return ((uint32_t)z << 16) | ((uint32_t)y << 8) | (uint32_t)x;
+}
+
+static void run_astar(int sx, int sy, int sz, int gx, int gy, int gz,
+                      float pl_u, float pl_v, float tgt_u, float tgt_v) {
     g_nroute = 0;
     g_nturns = 0;
-    int rsx, rsy, rgx, rgy;
-    if (!snap_to_road(sx, sy, &rsx, &rsy) || !snap_to_road(gx, gy, &rgx, &rgy)) return;
-    if (rsx == rgx && rsy == rgy) return;
+    int rsx, rsy, rsz, rgx, rgy, rgz;
+    if (!snap_to_road_3d(sx, sy, sz, &rsx, &rsy, &rsz) ||
+        !snap_to_road_3d(gx, gy, gz, &rgx, &rgy, &rgz)) return;
+    if (rsx == rgx && rsy == rgy && rsz == rgz) return;
 
     if (++g_ast_gen == 0u) {
         memset(g_ast_seen, 0, sizeof g_ast_seen);
@@ -1149,23 +1420,25 @@ static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, fl
         g_ast_gen = 1u;
     }
     uint32_t gen = g_ast_gen;
-    uint16_t start = (uint16_t)(rsy * 256 + rsx);
-    uint16_t goal  = (uint16_t)(rgy * 256 + rgx);
+    uint32_t start = ast_key(rsx, rsy, rsz);
+    uint32_t goal  = ast_key(rgx, rgy, rgz);
 
     int hsz = 0;
     g_ast_seen[start] = gen;
     g_ast_g[start] = 0;
     g_ast_par[start] = start;
     g_ast_dir[start] = 4;
-    g_heap[hsz++] = (heap_node_t){ (uint32_t)(10 * (abs(rgx - rsx) + abs(rgy - rsy))), start };
+    g_heap[hsz++] = (heap_node_t){
+        (uint32_t)(10 * (abs(rgx - rsx) + abs(rgy - rsy)) + 20 * abs(rgz - rsz)), start
+    };
 
     static const int kdx[4] = { 0, 1, 0, -1 };
     static const int kdy[4] = { -1, 0, 1, 0 };
     int found = 0, expanded = 0;
-    uint16_t best_node = start;
-    int best_h = abs(rgx - rsx) + abs(rgy - rsy);
+    uint32_t best_node = start;
+    int best_h = abs(rgx - rsx) + abs(rgy - rsy) + 6 * abs(rgz - rsz);
 
-    while (hsz > 0 && expanded < 28000) {
+    while (hsz > 0 && expanded < 36000) {
         heap_node_t top = g_heap[0];
         g_heap[0] = g_heap[--hsz];
         int i = 0;
@@ -1177,31 +1450,35 @@ static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, fl
             heap_node_t tmp = g_heap[i]; g_heap[i] = g_heap[sm]; g_heap[sm] = tmp;
             i = sm;
         }
-        uint16_t u = top.idx;
+        uint32_t u = top.idx;
         if (g_ast_closed[u] == gen) continue;
         g_ast_closed[u] = gen;
         expanded++;
         if (u == goal) { found = 1; best_node = u; break; }
-        int ux = u & 255, uy = u >> 8;
-        int hu = abs(rgx - ux) + abs(rgy - uy);
+        int ux = (int)(u & 255u), uy = (int)((u >> 8) & 255u), uz = (int)((u >> 16) & 7u);
+        int hu = abs(rgx - ux) + abs(rgy - uy) + 6 * abs(rgz - uz);
         if (hu < best_h) { best_h = hu; best_node = u; }
         uint32_t gu = g_ast_g[u];
         uint8_t pdir = g_ast_dir[u];
+        uint8_t emask = g_edge_mask[uz][uy][ux];
         for (int d = 0; d < 4; d++) {
+            if (!(emask & (1u << d))) continue;
             int nx = ux + kdx[d], ny = uy + kdy[d];
-            if (nx < 0 || nx > 255 || ny < 0 || ny > 255) continue;
-            uint8_t rd = g_road[ny][nx];
+            int nz = (int)g_edge_dz[uz][uy][ux][d];
+            uint8_t rd = g_road3d[nz][ny][nx];
             if (rd == 0) continue;
-            uint16_t v = (uint16_t)(ny * 256 + nx);
+            uint32_t v = ast_key(nx, ny, nz);
             if (g_ast_closed[v] == gen) continue;
-            uint32_t step = (rd == 2 ? 10u : 34u) + ((pdir < 4 && pdir != (uint8_t)d) ? 3u : 0u);
+            uint32_t step = (rd == 2 ? 10u : 34u)
+                          + ((pdir < 4 && pdir != (uint8_t)d) ? 3u : 0u)
+                          + ((nz != uz) ? 2u : 0u);
             uint32_t ng = gu + step;
             if (g_ast_seen[v] != gen || ng < g_ast_g[v]) {
                 g_ast_seen[v] = gen;
                 g_ast_g[v] = ng;
                 g_ast_par[v] = u;
                 g_ast_dir[v] = (uint8_t)d;
-                uint32_t f = ng + (uint32_t)(10 * (abs(rgx - nx) + abs(rgy - ny)));
+                uint32_t f = ng + (uint32_t)(10 * (abs(rgx - nx) + abs(rgy - ny)) + 20 * abs(rgz - nz));
                 if (hsz < 65535) {
                     int c = hsz++;
                     g_heap[c] = (heap_node_t){ f, v };
@@ -1215,13 +1492,13 @@ static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, fl
             }
         }
     }
-    uint16_t end_node = found ? goal : best_node;
+    uint32_t end_node = found ? goal : best_node;
     if (end_node == start) return;
 
-    /* Backtrack raw cell path (reversed) */
-    static uint16_t raw[1024];
+    /* Backtrack raw 3D cell path (reversed) */
+    static uint32_t raw[1024];
     int nraw = 0;
-    uint16_t cur = end_node;
+    uint32_t cur = end_node;
     while (nraw < 1024) {
         raw[nraw++] = cur;
         if (cur == start) break;
@@ -1238,8 +1515,8 @@ static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, fl
     int prev_dx = 0, prev_dy = 0;
     float accum_dist = 0.0f;
     for (int i = nraw - 2; i >= 0 && ncorn < 254; i--) {
-        int px0 = raw[i + 1] & 255, py0 = raw[i + 1] >> 8;
-        int cx = raw[i] & 255, cy = raw[i] >> 8;
+        int px0 = (int)(raw[i + 1] & 255u), py0 = (int)((raw[i + 1] >> 8) & 255u), pz0 = (int)((raw[i + 1] >> 16) & 7u);
+        int cx  = (int)(raw[i] & 255u),     cy  = (int)((raw[i] >> 8) & 255u);
         int dx = cx - px0, dy = cy - py0;
         accum_dist += 1.0f;
         if ((prev_dx || prev_dy) && (dx != prev_dx || dy != prev_dy)) {
@@ -1247,10 +1524,13 @@ static void run_astar(int sx, int sy, int gx, int gy, float pl_u, float pl_v, fl
             corners[ncorn][1] = ((float)py0 + 0.5f) / 256.0f;
             ncorn++;
             if (g_nturns < 3 && accum_dist >= 1.5f && accum_dist <= 26.0f) {
+                float turn_wz = (joyride_game == 2)
+                    ? (float)pz0
+                    : ((float)((pz0 + 1) * 64 - 1) - (g_slope_dir[pz0][py0][px0] ? 24.0f : 0.0f));
                 g_turns[g_nturns++] = (joyride_turn_t){
                     (float)px0 + 0.5f, (float)py0 + 0.5f,
                     (float)prev_dx, (float)prev_dy,
-                    (float)dx, (float)dy, accum_dist
+                    (float)dx, (float)dy, accum_dist, turn_wz
                 };
             }
         }
@@ -1318,18 +1598,20 @@ void joyride_gps_step(void) {
     }
     int sx = (int)(pl[0] * 256.0f), sy = (int)(pl[1] * 256.0f);
     int gx = (int)(tgt_u * 256.0f), gy = (int)(tgt_v * 256.0f);
+    int sz = current_player_deck_z();
+    int gz = current_target_deck_z(gx, gy, g_wp_active);
     uint64_t now = SDL_GetTicks();
     if (!g_gps_dirty && now - g_gps_last_ms < 320u &&
-        abs(sx - g_gps_last_sx) < 2 && abs(sy - g_gps_last_sy) < 2 &&
-        abs(gx - g_gps_last_gx) < 2 && abs(gy - g_gps_last_gy) < 2) {
+        abs(sx - g_gps_last_sx) < 2 && abs(sy - g_gps_last_sy) < 2 && sz == g_gps_last_sz &&
+        abs(gx - g_gps_last_gx) < 2 && abs(gy - g_gps_last_gy) < 2 && gz == g_gps_last_gz) {
         if (g_nroute > 0) { g_route[0][0] = pl[0]; g_route[0][1] = pl[1]; }
         return;
     }
     g_gps_dirty = 0;
     g_gps_last_ms = now;
-    g_gps_last_sx = sx; g_gps_last_sy = sy;
-    g_gps_last_gx = gx; g_gps_last_gy = gy;
-    run_astar(sx, sy, gx, gy, pl[0], pl[1], tgt_u, tgt_v);
+    g_gps_last_sx = sx; g_gps_last_sy = sy; g_gps_last_sz = sz;
+    g_gps_last_gx = gx; g_gps_last_gy = gy; g_gps_last_gz = gz;
+    run_astar(sx, sy, sz, gx, gy, gz, pl[0], pl[1], tgt_u, tgt_v);
 }
 
 int joyride_map_has_roof_above(int bx, int by, int player_z_px) {
