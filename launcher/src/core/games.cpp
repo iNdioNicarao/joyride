@@ -444,7 +444,32 @@ static bool installGta(const fs::path &src, std::string &err, const Log &log, co
             fs::path utmp = d / "unshield";
             fs::remove_all(utmp, ec);
             fs::create_directories(utmp, ec);
-            std::string bin = fs::exists("/opt/homebrew/bin/unshield") ? "/opt/homebrew/bin/unshield" : "unshield";
+            std::string bin;
+            {
+                std::string pathEnv = env("PATH");
+#ifdef _WIN32
+                const char sep = ';';
+                const char *exeName = "unshield.exe";
+#else
+                const char sep = ':';
+                const char *exeName = "unshield";
+#endif
+                std::stringstream pss(pathEnv);
+                std::string dir;
+                while (std::getline(pss, dir, sep)) {
+                    if (dir.empty()) continue;
+                    fs::path cand = fs::path(dir) / exeName;
+                    if (fs::is_regular_file(cand, ec)) { bin = cand.string(); break; }
+                }
+#ifndef _WIN32
+                if (bin.empty()) {
+                    for (const char *fb : { "/opt/homebrew/bin/unshield", "/usr/local/bin/unshield" }) {
+                        if (fs::is_regular_file(fb, ec)) { bin = fb; break; }
+                    }
+                }
+#endif
+                if (bin.empty()) bin = exeName;
+            }
             std::string cmd = "\"" + bin + "\" -d \"" + utmp.string() + "\" x \"" + cab.string() + "\" >/dev/null 2>&1";
             log("Trying unshield for InstallShield 6/7 cabinet");
             if (std::system(cmd.c_str()) != 0) { fs::remove_all(utmp, ec); err = c.error(); return false; }

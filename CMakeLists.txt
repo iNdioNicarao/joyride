@@ -36,17 +36,41 @@ find_package(SDL3 REQUIRED CONFIG)
 find_package(SDL3_ttf REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 
-# ffmpeg decodes the intro movie (Smacker). Optional: without it the game
-# skips the movie.
+# ffmpeg decodes the intro movie (Smacker) and GTA2 Bink videos. Optional:
+# without it the game skips the movies. On macOS, a static LGPLv2.1+ prefix
+# built by tools/build-ffmpeg-macos.sh avoids Homebrew's GPL/transitive dylibs.
 option(JOYRIDE_WITH_FFMPEG "Play the intro movie through ffmpeg" ON)
+set(JOYRIDE_FFMPEG_STATIC_ROOT "" CACHE PATH
+    "Static LGPL FFmpeg prefix containing include/ and lib/libav*.a")
+if(APPLE AND NOT JOYRIDE_FFMPEG_STATIC_ROOT AND EXISTS "${CMAKE_SOURCE_DIR}/build-deps/ffmpeg-macos-arm64/lib/libavcodec.a")
+    set(JOYRIDE_FFMPEG_STATIC_ROOT "${CMAKE_SOURCE_DIR}/build-deps/ffmpeg-macos-arm64")
+endif()
+set(JOYRIDE_FFMPEG_USE_STATIC OFF)
 if(JOYRIDE_WITH_FFMPEG)
-    find_package(PkgConfig)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavutil)
-    endif()
-    if(NOT FFMPEG_FOUND)
-        message(WARNING "ffmpeg (libavformat, libavcodec, libavutil) not found: the intro movie will be skipped")
-        set(JOYRIDE_WITH_FFMPEG OFF)
+    if(JOYRIDE_FFMPEG_STATIC_ROOT)
+        foreach(_fflib libavformat.a libavcodec.a libswresample.a libavutil.a)
+            if(NOT EXISTS "${JOYRIDE_FFMPEG_STATIC_ROOT}/lib/${_fflib}")
+                message(FATAL_ERROR "JOYRIDE_FFMPEG_STATIC_ROOT missing lib/${_fflib}: ${JOYRIDE_FFMPEG_STATIC_ROOT}")
+            endif()
+        endforeach()
+        set(JOYRIDE_FFMPEG_USE_STATIC ON)
+        set(JOYRIDE_FFMPEG_STATIC_INCLUDE "${JOYRIDE_FFMPEG_STATIC_ROOT}/include")
+        set(JOYRIDE_FFMPEG_STATIC_LIBS
+            "${JOYRIDE_FFMPEG_STATIC_ROOT}/lib/libavformat.a"
+            "${JOYRIDE_FFMPEG_STATIC_ROOT}/lib/libavcodec.a"
+            "${JOYRIDE_FFMPEG_STATIC_ROOT}/lib/libswresample.a"
+            "${JOYRIDE_FFMPEG_STATIC_ROOT}/lib/libavutil.a"
+            z bz2 iconv)
+        message(STATUS "Using static LGPL FFmpeg from ${JOYRIDE_FFMPEG_STATIC_ROOT}")
+    else()
+        find_package(PkgConfig)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavutil)
+        endif()
+        if(NOT FFMPEG_FOUND)
+            message(WARNING "ffmpeg (libavformat, libavcodec, libavutil) not found: the intro movie will be skipped")
+            set(JOYRIDE_WITH_FFMPEG OFF)
+        endif()
     endif()
 endif()
 
@@ -69,9 +93,15 @@ if(WIN32)
 elseif(APPLE)
     # Apple Clang defaults to -fno-common; keep tentative weak globals coalesced
     # across the lifted game files and runtime on Mach-O, and tune specifically
-    # for Apple M1 (arm64).
+    # for Apple M1 (arm64). Omit -flto=thin in JOYRIDE_RUNTIME_ONLY builds so
+    # prebuilt .a archives contain standard Mach-O objects linkable by any
+    # Xcode CLT clang version on end-user Macs.
     set(JOYRIDE_ONCE_FLAGS -fcommon)
-    set(JOYRIDE_M1_RT_FLAGS -O3 -mcpu=apple-m1 -flto=thin)
+    if(JOYRIDE_RUNTIME_ONLY)
+        set(JOYRIDE_M1_RT_FLAGS -O3 -mcpu=apple-m1)
+    else()
+        set(JOYRIDE_M1_RT_FLAGS -O3 -mcpu=apple-m1 -flto=thin)
+    endif()
     set(JOYRIDE_M1_GEN_FLAGS -O2 -mcpu=apple-m1)
 endif()
 
@@ -142,12 +172,18 @@ target_link_libraries(win32hle PUBLIC SDL3::SDL3 SDL3_ttf::SDL3_ttf Threads::Thr
 # GTA2's intro is a Bink movie: win32hle's bink.c plays it on ffmpeg (with
 # libswresample for its sound). GTA1's Smacker is joyride's own (smack.c).
 if(JOYRIDE_WITH_FFMPEG)
-    pkg_check_modules(SWRESAMPLE IMPORTED_TARGET libswresample)
-    if(SWRESAMPLE_FOUND)
+    if(JOYRIDE_FFMPEG_USE_STATIC)
         target_compile_definitions(win32hle PRIVATE HLE_WITH_FFMPEG)
-        target_link_libraries(win32hle PUBLIC PkgConfig::FFMPEG PkgConfig::SWRESAMPLE)
+        target_include_directories(win32hle SYSTEM PRIVATE "${JOYRIDE_FFMPEG_STATIC_INCLUDE}")
+        target_link_libraries(win32hle PUBLIC ${JOYRIDE_FFMPEG_STATIC_LIBS})
     else()
-        message(WARNING "libswresample not found: GTA2's Bink movies will be skipped")
+        pkg_check_modules(SWRESAMPLE IMPORTED_TARGET libswresample)
+        if(SWRESAMPLE_FOUND)
+            target_compile_definitions(win32hle PRIVATE HLE_WITH_FFMPEG)
+            target_link_libraries(win32hle PUBLIC PkgConfig::FFMPEG PkgConfig::SWRESAMPLE)
+        else()
+            message(WARNING "libswresample not found: GTA2's Bink movies will be skipped")
+        endif()
     endif()
 endif()
 
@@ -235,7 +271,12 @@ endif()
 target_link_libraries(joyride_runtime PUBLIC win32hle)
 if(JOYRIDE_WITH_FFMPEG)
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_WITH_FFMPEG)
-    target_link_libraries(joyride_runtime PUBLIC PkgConfig::FFMPEG)
+    if(JOYRIDE_FFMPEG_USE_STATIC)
+        target_include_directories(joyride_runtime SYSTEM PRIVATE "${JOYRIDE_FFMPEG_STATIC_INCLUDE}")
+        target_link_libraries(joyride_runtime PUBLIC ${JOYRIDE_FFMPEG_STATIC_LIBS})
+    else()
+        target_link_libraries(joyride_runtime PUBLIC PkgConfig::FFMPEG)
+    endif()
 endif()
 if(NOT JOYRIDE_RUNTIME_ONLY)
     add_executable(joyride $<TARGET_OBJECTS:joyride_gen> $<$<BOOL:${WIN32}>:$<TARGET_OBJECTS:joyride_icon>>)

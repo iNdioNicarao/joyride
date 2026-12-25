@@ -214,9 +214,11 @@ static void g_RemoveFontResourceA(void) { RET(1, 1); }
 const char *hle_font_file(const char *face, int bold, int italic) {
     static char path[512];
     for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;   /* ponytail: one file per face, its style whatever bold asks */
-    const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
+    const char *family = "Liberation Sans";
     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
+#ifndef __APPLE__
+    const char *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
     char cmd[256];
     snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s:style=%s' 2>/dev/null", family, style);
     FILE *p = popen(cmd, "r");
@@ -240,6 +242,7 @@ const char *hle_font_file(const char *face, int bold, int italic) {
         snprintf(path, sizeof path, "%s%s", dirs[i], bold ? "DejaVuSans-Bold.ttf" : "DejaVuSans.ttf");
         if (access(path, R_OK) == 0) return path;
     }
+#endif
     /* macOS has the faces Liberation stands in for */
     const char *mac = strstr(family, "Serif") ? "Times New Roman" : strstr(family, "Mono") ? "Courier New" : "Arial";
     snprintf(path, sizeof path, "/System/Library/Fonts/Supplemental/%s%s.ttf", mac,
